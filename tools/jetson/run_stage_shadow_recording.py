@@ -90,9 +90,9 @@ def nvr_logout(nvr_ip: str, token: str) -> None:
 
 def run_stage_shadow_recorder(
     duration_seconds: float = 1800.0,
-    output_mp4: str = "/home/joseph1/stage_shadow_rehearsal.mp4",
-    config_path: str = "/home/joseph1/box2-stream/config.json",
-    status_path: str = "/home/joseph1/box2-stream/status.json",
+    output_mp4: str = os.path.expanduser("~/stage_shadow_rehearsal.mp4"),
+    config_path: str = os.path.expanduser("~/box2-stream/config.json"),
+    status_path: str = os.path.expanduser("~/box2-stream/status.json"),
     target_width: int = 1280,
     target_height: int = 720,
 ) -> None:
@@ -111,7 +111,7 @@ def run_stage_shadow_recorder(
         cfg = json.load(f)
 
     # Resolve NVR IP from status.json or config
-    nvr_ip = "10.0.0.6"
+    nvr_ip = os.environ.get("BOX2_NVR_IP", "")
     if os.path.exists(status_path):
         try:
             with open(status_path, "r", encoding="utf-8") as f:
@@ -179,8 +179,6 @@ def run_stage_shadow_recorder(
         loss_hold_seconds=2.5,
         allow_proximity_reacquisition=True,
         max_performer_y=float(floor_cutoff_y),
-    )
-        allow_proximity_reacquisition=True,
     )
     adapter = StageFramingAdapter(
         config=framing_config,
@@ -374,7 +372,7 @@ def run_stage_shadow_recorder(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Live Stage Shadow Mode Recorder")
     parser.add_argument("--duration", type=float, default=1800.0, help="Recording duration in seconds (default: 30 min)")
-    parser.add_argument("--output", type=str, default="/home/joseph1/stage_shadow_rehearsal.mp4", help="Output MP4 path")
+    parser.add_argument("--output", type=str, default=os.path.expanduser("~/stage_shadow_rehearsal.mp4"), help="Output MP4 path")
     args = parser.parse_args()
 
     run_stage_shadow_recorder(

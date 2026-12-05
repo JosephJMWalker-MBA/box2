@@ -30,10 +30,10 @@ from stage_director.tracking import PerformerTracker
 
 def main():
     parser = argparse.ArgumentParser(description="Reframe recorded stage rehearsal")
-    parser.add_argument("--input", default="/home/joseph1/stage_shadow_rehearsal.mp4", help="Input rehearsal MP4")
-    parser.add_argument("--output", default="/home/joseph1/reframed_director_rehearsal.mp4", help="Output reframed MP4")
+    parser.add_argument("--input", default=os.path.expanduser("~/stage_shadow_rehearsal.mp4"), help="Input rehearsal MP4")
+    parser.add_argument("--output", default=os.path.expanduser("~/reframed_director_rehearsal.mp4"), help="Output reframed MP4")
     parser.add_argument("--max-frames", type=int, default=3000, help="Maximum frames to process (3000 = 120s @ 25fps)")
-    parser.add_argument("--stills-dir", default="/home/joseph1/stage-director/jetson/stills_v2", help="Directory for verification stills")
+    parser.add_argument("--stills-dir", default=os.path.expanduser("~/stage-director/jetson/stills_v2"), help="Directory for verification stills")
     args = parser.parse_args()
 
     os.makedirs(args.stills_dir, exist_ok=True)

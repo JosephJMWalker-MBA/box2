@@ -99,7 +99,7 @@ def audit_live_service_baseline() -> Dict[str, Any]:
     except Exception as e:
         audit["ps_error"] = str(e)
 
-    status_file = "/home/joseph1/box2-stream/status.json"
+    status_file = os.path.expanduser("~/box2-stream/status.json")
     if os.path.exists(status_file):
         try:
             with open(status_file, "r", encoding="utf-8") as f:

@@ -103,7 +103,7 @@ def audit_live_service_baseline() -> Dict[str, Any]:
         audit["ps_error"] = str(e)
 
     # Check status.json for safe telemetry fields only
-    status_file = "/home/joseph1/box2-stream/status.json"
+    status_file = os.path.expanduser("~/box2-stream/status.json")
     if os.path.exists(status_file):
         try:
             with open(status_file, "r", encoding="utf-8") as f:

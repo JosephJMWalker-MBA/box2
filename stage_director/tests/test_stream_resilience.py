@@ -20,7 +20,7 @@ def _load_b2s():
         return b2s
     except ImportError:
         import sys
-        sys.path.insert(0, "/home/joseph1/box2-stream")
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "jetson"))
         import box2_stream as b2s
         return b2s
 
@@ -65,7 +65,7 @@ class StreamResilienceTests(unittest.TestCase):
     def test_dynamic_token_url_generation(self):
         """Verifies that dynamic token renewal seamlessly updates camera URLs."""
         current_token = "token_initial_123"
-        ip = "10.0.0.6"
+        ip = "192.0.2.10"
         cfg = {"nvr_channel": 0, "nvr_stream": "sub"}
 
         def get_token():
@@ -709,7 +709,7 @@ class StreamResilienceTests(unittest.TestCase):
         pol = AudioAuthorityPolicy(
             room_id="box2_stage",
             preferred_usb_alsa_match="StageMic",
-            authorized_nvr_mac="ec:71:db:bb:69:56",
+            authorized_nvr_mac="02:00:5e:00:53:01",
             authorized_nvr_channel=0,
             expected_osd_name="Camera1",
             mic_stall_timeout_s=2.5,
@@ -717,8 +717,8 @@ class StreamResilienceTests(unittest.TestCase):
 
         # 1. Verified CH 0 stage mic -> AUTHORIZED
         v_ok = verify_audio_provenance(
-            pol, source_kind="nvr_channel", source_id="nvr://10.0.0.6/ch0",
-            nvr_mac="ec:71:db:bb:69:56", nvr_channel=0, osd_name="Camera1", last_audio_age_s=0.1,
+            pol, source_kind="nvr_channel", source_id="nvr://192.0.2.10/ch0",
+            nvr_mac="02:00:5e:00:53:01", nvr_channel=0, osd_name="Camera1", last_audio_age_s=0.1,
         )
         self.assertTrue(v_ok.authorized)
         self.assertFalse(v_ok.fail_closed)
@@ -726,8 +726,8 @@ class StreamResilienceTests(unittest.TestCase):
         # 2. Reception desk (CH 5) or Parking Lot (CH 1) -> strictly REJECTED (fail-closed!)
         for wrong_ch, wrong_osd in ((5, "reception 1"), (1, "parking lot center"), (4, "recording booth 1")):
             v_bad = verify_audio_provenance(
-                pol, source_kind="nvr_channel", source_id=f"nvr://10.0.0.6/ch{wrong_ch}",
-                nvr_mac="ec:71:db:bb:69:56", nvr_channel=wrong_ch, osd_name=wrong_osd, last_audio_age_s=0.1,
+                pol, source_kind="nvr_channel", source_id=f"nvr://192.0.2.10/ch{wrong_ch}",
+                nvr_mac="02:00:5e:00:53:01", nvr_channel=wrong_ch, osd_name=wrong_osd, last_audio_age_s=0.1,
             )
             self.assertFalse(v_bad.authorized)
             self.assertTrue(v_bad.fail_closed)
@@ -735,8 +735,8 @@ class StreamResilienceTests(unittest.TestCase):
 
         # 3. Disconnected / stalled stage mic (>2.5s) -> fails closed as STAGE_MIC_INTERRUPTED
         v_stall = verify_audio_provenance(
-            pol, source_kind="nvr_channel", source_id="nvr://10.0.0.6/ch0",
-            nvr_mac="ec:71:db:bb:69:56", nvr_channel=0, osd_name="Camera1", last_audio_age_s=3.4,
+            pol, source_kind="nvr_channel", source_id="nvr://192.0.2.10/ch0",
+            nvr_mac="02:00:5e:00:53:01", nvr_channel=0, osd_name="Camera1", last_audio_age_s=3.4,
         )
         self.assertFalse(v_stall.authorized)
         self.assertTrue(v_stall.fail_closed)

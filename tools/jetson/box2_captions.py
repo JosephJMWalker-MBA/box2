@@ -619,12 +619,15 @@ class LiveCaptionOverlay:
     def __init__(
         self,
         engine: LiveCaptionEngine,
-        config_path: str = "/home/joseph1/box2-stream/ticker.json",
-        state_path: str = "/home/joseph1/box2-stream/state.json",
+        config_path: str = os.path.expanduser("~/box2-stream/ticker.json"),
+        state_path: str = os.path.expanduser("~/box2-stream/state.json"),
         base_w: int = 1280,
         base_h: int = 720,
     ):
         self.engine = engine
+        # config.json `live_captions_enabled` is the ceiling: ticker/state may switch speech
+        # recognition off, never on when the owner configured it off.
+        self._engine_allowed = bool(engine.enabled)
         self.config_path = config_path
         self.state_path = state_path
         self.base_w = int(base_w)
@@ -676,7 +679,7 @@ class LiveCaptionOverlay:
                 pass
 
         self.enabled = enabled
-        self.engine.enabled = enabled
+        self.engine.enabled = enabled and self._engine_allowed
 
     def _get_font(self, px_size: int):
         if not HAS_PIL:

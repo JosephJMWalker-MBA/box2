@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 
 # Ensure stage-director is importable
-STAGE_DIR = "/home/joseph1/stage-director"
+STAGE_DIR = os.path.expanduser("~/stage-director")
 if STAGE_DIR not in sys.path:
     sys.path.insert(0, STAGE_DIR)
 
@@ -44,12 +44,14 @@ def get_nvr_token(ip, cfg):
 
 
 def main():
-    cfg_path = "/home/joseph1/box2-stream/config.json"
+    cfg_path = os.path.expanduser("~/box2-stream/config.json")
     with open(cfg_path) as f:
         cfg = json.load(f)
 
-    nvr_ip = "10.0.0.6"
-    print(f"Connecting to NVR at {nvr_ip}...")
+    nvr_ip = os.environ.get("BOX2_NVR_IP", "")
+    if not nvr_ip:
+        raise SystemExit("Set BOX2_NVR_IP to the NVR's LAN address (kept out of Git).")
+    print("Connecting to NVR...")
     token = get_nvr_token(nvr_ip, cfg)
     source = f"http://{nvr_ip}/flv?port=1935&app=bcs&stream=channel{cfg['nvr_channel']}_{cfg['nvr_stream']}.bcs&token={token}"
     target = f"{cfg['twitch_server'].rstrip('/')}/{cfg['twitch_key']}?bandwidthtest=true"

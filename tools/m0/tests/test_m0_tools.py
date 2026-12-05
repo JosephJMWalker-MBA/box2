@@ -101,11 +101,15 @@ class CaptureSandboxTests(unittest.TestCase):
         self.bin = self.tmp / "bin"
         for d in (self.box2, self.stage, self.clips / "ring", self.clips / "saved", self.bin):
             d.mkdir(parents=True)
+        # Deploy committed bytes (HEAD), so the drift test is independent of uncommitted edits.
+        def committed(path):
+            return subprocess.run(["git", "-C", str(REPO), "cat-file", "blob", f"HEAD:{path}"],
+                                  capture_output=True, check=True).stdout
         for name in ("box2_stream.py", "box2_radio.py", "box2_captions.py", "config.json.example"):
-            shutil.copy(REPO / "tools/jetson" / name, self.box2 / name)
+            (self.box2 / name).write_bytes(committed(f"tools/jetson/{name}"))
         (self.box2 / "box2_radio.py").write_text("# locally modified on device\n")
         (self.box2 / "device_only_patch.py").write_text("print('hotfix')\n")
-        shutil.copy(REPO / "stage_director/core.py", self.stage / "core.py")
+        (self.stage / "core.py").write_bytes(committed("stage_director/core.py"))
         cfg = {"nvr_user": "admin", "nvr_password": FAKE_SECRETS["password"], "twitch_key": FAKE_SECRETS["stream_key"],
                "twitch_server": "rtmp://live.twitch.tv/app", "nvr_mac": FAKE_SECRETS["mac"], "stream_mode": "director",
                "mute_mic_in_privacy": True}

@@ -1,16 +1,14 @@
-name: Stage Director offline tests
+name: BOX2 Python tests
 
+# Runs on every pull request and on pushes to the working branches. There is no
+# path filter: a change to tools/jetson (the production service) must run the
+# same privacy and lifecycle tests as a change to stage_director.
 on:
   pull_request:
-    paths:
-      - "stage_director/**"
-      - ".github/workflows/stage-director-tests.yml"
   push:
     branches:
       - "feature/stage-director-antigravity-kickoff"
-    paths:
-      - "stage_director/**"
-      - ".github/workflows/stage-director-tests.yml"
+      - "claude/**"
 
 permissions:
   contents: read
@@ -18,12 +16,21 @@ permissions:
 jobs:
   unit:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Unit tests
-        run: python -m unittest discover -s stage_director/tests -v
+          python-version: "3.12"
+      - name: System packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - name: Python packages (pinned; OpenCV 4.x)
+        run: python -m pip install -r tools/jetson/requirements-ci.txt
+      - name: Compile every Python file
+        run: python -m compileall -q stage_director tools
+      - name: Shell syntax
+        run: for f in tools/jetson/*.sh; do bash -n "$f"; done
+      - name: All test suites (any skip fails the build)
+        run: python tools/ci/run_tests.py
       - name: Deterministic synthetic simulation
         run: python -m stage_director.simulate

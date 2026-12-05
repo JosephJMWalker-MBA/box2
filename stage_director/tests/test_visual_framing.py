@@ -31,10 +31,17 @@ class VisualFramingTests(unittest.TestCase):
         if not HAS_PIL:
             return
         from stage_director.test_pattern import generate_synthetic_stage_test_pattern
-        cls.fixtures_dir = "stage_director/fixtures"
-        os.makedirs(cls.fixtures_dir, exist_ok=True)
+        # Render into a temporary folder so the suite never rewrites tracked fixtures.
+        import shutil
+        import tempfile
+        cls.fixtures_dir = tempfile.mkdtemp(prefix="sd-visual-")
+        cls.addClassCleanup(shutil.rmtree, cls.fixtures_dir, True)
+        tracked = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fixtures",
+                               "synthetic_stage_4k.png")
         cls.pattern_path = os.path.join(cls.fixtures_dir, "synthetic_stage_4k.png")
-        if not os.path.exists(cls.pattern_path):
+        if os.path.exists(tracked):
+            shutil.copy(tracked, cls.pattern_path)
+        else:
             generate_synthetic_stage_test_pattern(output_path=cls.pattern_path)
 
     def test_synthetic_4k_test_pattern_attributes(self):

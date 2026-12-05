@@ -24,6 +24,10 @@ Core commands:
   box2-stream clip [dur|--last-set] [label]   save lossless .mp4 clip without dropping stream
   box2-stream clips                     list recent detected sets and saved .mp4 clips
   box2-stream run                       the service loop (systemd runs this)
+  box2-stream preflight [--json]        read-only installation check (no camera, NVR or Twitch access)
+  box2-stream dry-run [--seconds N] [--view stage|privacy] [--keep]
+                                        full pipeline on a synthetic source into a local file
+                                        (no camera, microphone, NVR, Twitch, Spotify or network)
 
 Secrets (NVR login, Twitch key) live only in config.json (mode 600) and in
 process memory; nothing here prints or logs them.
@@ -38,6 +42,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import signal
 import ssl
 import subprocess
@@ -54,12 +59,23 @@ try:
 except ImportError:
     HAS_PIL = False
 
-HOME = Path(__file__).resolve().parent
+# Code and data locations. Production keeps both in ~/box2-stream (the script's own folder);
+# BOX2_HOME moves the data files (config, state, status, ticker, jokes, audit) for tests and dry runs.
+CODE_DIR = Path(__file__).resolve().parent
+HOME = Path(os.environ.get('BOX2_HOME') or CODE_DIR).expanduser()
 CONFIG, STATE, STATUS = HOME / 'config.json', HOME / 'state.json', HOME / 'status.json'
 JOKES_FILE = HOME / 'jokes.json'
+TICKER_FILE = HOME / 'ticker.json'
 STALL_SECONDS = 20
-FFMPEG = '/usr/bin/ffmpeg'
-FFPROBE = '/usr/bin/ffprobe'
+
+
+def _find_tool(name):
+    default = f'/usr/bin/{name}'
+    return default if os.path.exists(default) else (shutil.which(name) or default)
+
+
+FFMPEG = _find_tool('ffmpeg')
+FFPROBE = _find_tool('ffprobe')
 
 DEFAULT_SSD_ROOT = Path('/mnt/ssd')
 DEFAULT_CLIP_BASE = (DEFAULT_SSD_ROOT / 'box2-clips') if DEFAULT_SSD_ROOT.exists() else (HOME / 'clips')
@@ -68,8 +84,8 @@ DEFAULT_STAGE_BEDS_DIR = (DEFAULT_SSD_ROOT / 'media' / 'box2-stage-beds') if DEF
 DEFAULT_ADS_DIR = (DEFAULT_SSD_ROOT / 'media' / 'box2-ads') if DEFAULT_SSD_ROOT.exists() else (HOME / 'ads')
 AUDIO_EXTS = ('.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.opus', '.mp4')
 
-if str(HOME) not in sys.path:
-    sys.path.insert(0, str(HOME))
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
 
 try:
     import box2_radio
@@ -87,7 +103,28 @@ except ImportError:
     from tools.jetson import box2_captions
 
 # Stage Director integration
-STAGE_DIR = Path("/home/joseph1/stage-director")
+
+
+def resolve_stage_dir():
+    """Folder that contains the `stage_director` package.
+
+    Order: BOX2_STAGE_DIR, a copy installed beside this script (install_service.sh),
+    the repository root when run from a checkout, then the legacy ~/stage-director.
+    """
+    candidates = []
+    if os.environ.get('BOX2_STAGE_DIR'):
+        candidates.append(Path(os.environ['BOX2_STAGE_DIR']).expanduser())
+    candidates.append(CODE_DIR)
+    if CODE_DIR.parent.name == 'tools':
+        candidates.append(CODE_DIR.parent.parent)
+    candidates.append(Path.home() / 'stage-director')
+    for cand in candidates:
+        if (cand / 'stage_director' / '__init__.py').exists():
+            return cand
+    return Path.home() / 'stage-director'
+
+
+STAGE_DIR = resolve_stage_dir()
 if str(STAGE_DIR) not in sys.path:
     sys.path.insert(0, str(STAGE_DIR))
 
@@ -277,7 +314,7 @@ def view_policy(now_epoch=None, state_data=None):
     return 'auto'
 
 
-def desired_view(ticker_path="/home/joseph1/box2-stream/ticker.json", now_dt=None, start_hour=21, end_hour=2, now_epoch=None):
+def desired_view(ticker_path=str(TICKER_FILE), now_dt=None, start_hour=21, end_hour=2, now_epoch=None):
     """Resolve active view ('privacy' vs 'stage') from explicit overrides, timed rehearsal, or 9PM-2AM schedule."""
     try:
         if ticker_path and os.path.exists(ticker_path):
@@ -705,10 +742,14 @@ class BroadcastAudioMixer:
         onstage_getter=None,
         caption_engine=None,
         secrets=None,
-        ticker_path="/home/joseph1/box2-stream/ticker.json",
+        ticker_path=str(TICKER_FILE),
     ):
         self.cfg = cfg or {}
         self.ip = ip
+        # Off switches (default on). A dry run turns both off so it can never touch the production
+        # Spotify Connect speaker, MPRIS players, the PipeWire DJ bus or the stage microphone.
+        self.radio_control_enabled = bool(self.cfg.get("radio_control_enabled", True))
+        self.stage_mic_enabled = bool(self.cfg.get("stage_mic_enabled", True))
         self.cam0_url_getter = cam0_url_getter
         self.view_getter = view_getter or (lambda: "stage")
         self.policy_getter = policy_getter or (lambda: "auto")
@@ -721,7 +762,7 @@ class BroadcastAudioMixer:
         self.audio_policy = AudioAuthorityPolicy(
             room_id="box2_stage",
             preferred_usb_alsa_match=self.cfg.get("usb_stage_mic_match", "StageMic"),
-            authorized_nvr_mac=str(self.cfg.get("nvr_mac", "ec:71:db:bb:69:56")),
+            authorized_nvr_mac=str(self.cfg.get("nvr_mac", "")),
             authorized_nvr_channel=int(self.cfg.get("nvr_channel", 0)),
             expected_osd_name=str(self.cfg.get("expected_stage_osd", "Camera1")),
             mic_stall_timeout_s=float(self.cfg.get("mic_stall_timeout_s", 3.0)),
@@ -812,8 +853,9 @@ class BroadcastAudioMixer:
         self._radio_decision = box2_radio.TrackDecision(action="idle", reason="init")
         self._radio_ctrl = box2_radio.MprisRadioController(
             allowed_spotify_artists=self.cfg.get("allowed_spotify_artists", box2_radio.DEFAULT_ALLOWED_SPOTIFY_ARTISTS)
-        )
-        box2_radio.ensure_pipewire_dj_bus()
+        ) if self.radio_control_enabled else None
+        if self.radio_control_enabled:
+            box2_radio.ensure_pipewire_dj_bus()
 
         self.stats = {
             "audio_mixer": "active",
@@ -941,7 +983,7 @@ class BroadcastAudioMixer:
             # "auto": play Spotify/YurrMom.Com in privacy standby (2 AM - 9 PM) and Stage Groove bed during 9 PM - 2 AM showtime.
             self._music_desired_now = (cur_pol != "rehearse")
 
-        if force or (now_mono - self._last_mpris_poll >= 1.0):
+        if self._radio_ctrl is not None and (force or (now_mono - self._last_mpris_poll >= 1.0)):
             self._last_mpris_poll = now_mono
             try:
                 dec, _ = self._radio_ctrl.poll_and_step(
@@ -1000,6 +1042,9 @@ class BroadcastAudioMixer:
         2. Otherwise binds strictly to verified NVR `CH 0` (`Box 2 Stage`, never `CH 1-7` other rooms).
         3. Fails closed if provenance fails or audio disconnects (`STAGE_MIC_INTERRUPTED`).
         """
+        if not self.stage_mic_enabled:
+            log("Stage mic disabled by configuration (stage_mic_enabled=false); not opened")
+            return
         use_rtsp = bool(self.ip and self.cfg.get("nvr_user") and self.cfg.get("nvr_password"))
         auth_ch = int(self.audio_policy.authorized_nvr_channel)
         fail_streak = 0
@@ -1098,7 +1143,8 @@ class BroadcastAudioMixer:
     def _dj_bus_reader_worker(self):
         """Capture stereo 48kHz PCM from PipeWire virtual sink `box2_dj_bus.monitor`."""
         while not self._stop_event.is_set():
-            if not self._music_desired_now or self._effective_dj_mode in ("house", "beds"):
+            if (not self.radio_control_enabled or not self._music_desired_now
+                    or self._effective_dj_mode in ("house", "beds")):
                 with self._dj_bus_lock:
                     self._dj_bus_queue.clear()
                 time.sleep(0.4)
@@ -1586,7 +1632,7 @@ class BroadcastAudioMixer:
 class PrimaryCameraReader:
     """Dedicated background reader for NVR Channel 0 so DirectorStream never blocks on TCP stalls."""
 
-    def __init__(self, initial_url, url_getter=None, on_reconnect=None):
+    def __init__(self, initial_url, url_getter=None, on_reconnect=None, pace_fps=None):
         self.url_getter = url_getter or (lambda: initial_url)
         self.on_reconnect = on_reconnect
         self._lock = threading.Lock()
@@ -1594,6 +1640,8 @@ class PrimaryCameraReader:
         self.latest_frame = None
         self.last_frame_mono = 0.0
         self.frame_seq = 0
+        # File sources (dry run) decode faster than real time; live cameras pace themselves.
+        self.pace_s = (1.0 / float(pace_fps)) if pace_fps else 0.0
 
         cap = self._open_capture(initial_url)
         if not cap.isOpened():
@@ -1641,6 +1689,8 @@ class PrimaryCameraReader:
                         self.latest_frame = frame
                         self.last_frame_mono = time.monotonic()
                         self.frame_seq += 1
+                    if self.pace_s:
+                        time.sleep(self.pace_s)
                     continue
                 fail_count += 1
 
@@ -2000,7 +2050,7 @@ class TickerOverlay:
     centered STAGE STANDBY badge, and optional warnings when 3-hour VOD mode is active.
     """
 
-    def __init__(self, config_path="/home/joseph1/box2-stream/ticker.json", top_h=110, refresh_hours=0, jokes_path=None):
+    def __init__(self, config_path=str(TICKER_FILE), top_h=110, refresh_hours=0, jokes_path=None):
         self.config_path = config_path
         self.jokes_path = str(jokes_path or JOKES_FILE)
         self.top_h = top_h
@@ -2433,7 +2483,7 @@ class ShowtimeCountdownOverlay:
 
     def __init__(
         self,
-        config_path="/home/joseph1/box2-stream/ticker.json",
+        config_path=str(TICKER_FILE),
         jokes_path=None,
         base_w=1280,
         base_h=720,
@@ -2733,7 +2783,7 @@ class ShowtimeCountdownOverlay:
 class WallOverlay:
     """Subtle painted wall branding displayed on the dark stage wall when stage is empty."""
 
-    def __init__(self, config_path="/home/joseph1/box2-stream/ticker.json", base_w=1280, base_h=720):
+    def __init__(self, config_path=str(TICKER_FILE), base_w=1280, base_h=720):
         self.config_path = config_path
         self.w = base_w
         self.h = base_h
@@ -2881,7 +2931,7 @@ class WallOverlay:
 class CameraFeedWallOverlay:
     """Live secondary camera feed (Parking Lot Center) projected onto dark stage wall or privacy PIP."""
 
-    def __init__(self, cam_url, config_path="/home/joseph1/box2-stream/ticker.json", base_w=1280, base_h=720):
+    def __init__(self, cam_url, config_path=str(TICKER_FILE), base_w=1280, base_h=720):
         self.cam_url_getter = cam_url if callable(cam_url) else (lambda: cam_url)
         self.config_path = config_path
         self.base_w = base_w
@@ -3166,22 +3216,23 @@ class DirectorStream:
         out_scale = self.out_h / 720.0
         self.top_matte_h = cfg.get("top_matte_h", int(round(110 * out_scale)))
         refresh_hours = effective_refresh_hours(cfg)
-        self.ticker = TickerOverlay(config_path="/home/joseph1/box2-stream/ticker.json", top_h=self.top_matte_h, refresh_hours=refresh_hours)
+        self.ticker = TickerOverlay(config_path=str(TICKER_FILE), top_h=self.top_matte_h, refresh_hours=refresh_hours)
         self.countdown_overlay = ShowtimeCountdownOverlay(
-            config_path="/home/joseph1/box2-stream/ticker.json",
+            config_path=str(TICKER_FILE),
             base_w=self.out_w,
             base_h=self.out_h,
             start_hour=self.show_start_hour,
             end_hour=self.show_end_hour,
         )
         self.chessheat_overlay = box2_chessheat.ChessHeatLiveOverlay(
-            config_path="/home/joseph1/box2-stream/ticker.json",
+            start_worker=bool(cfg.get("chessheat_enabled", True)),
+            config_path=str(TICKER_FILE),
             card_w=self.countdown_overlay.card_w,
             card_h=int(round(362 * out_scale)),
             x=self.countdown_overlay.x,
             y=int(round(148 * out_scale)),
         )
-        self.wall_overlay = WallOverlay(config_path="/home/joseph1/box2-stream/ticker.json", base_w=self.out_w, base_h=self.out_h)
+        self.wall_overlay = WallOverlay(config_path=str(TICKER_FILE), base_w=self.out_w, base_h=self.out_h)
         self.caption_engine = box2_captions.LiveCaptionEngine(
             enabled=bool(cfg.get("live_captions_enabled", True)),
             model_name=str(cfg.get("asr_model", "base.en")),
@@ -3189,20 +3240,21 @@ class DirectorStream:
         )
         self.caption_overlay = box2_captions.LiveCaptionOverlay(
             engine=self.caption_engine,
-            config_path="/home/joseph1/box2-stream/ticker.json",
+            config_path=str(TICKER_FILE),
             state_path=str(STATE),
             base_w=self.out_w,
             base_h=self.out_h,
         )
 
         cam2_getter = self.get_cam2_url if (self.ip and self.token) else cam2_url
-        self.cam2_overlay = CameraFeedWallOverlay(cam2_getter, config_path="/home/joseph1/box2-stream/ticker.json", base_w=self.out_w, base_h=self.out_h) if (cam2_url or self.ip) else None
+        self.cam2_overlay = CameraFeedWallOverlay(cam2_getter, config_path=str(TICKER_FILE), base_w=self.out_w, base_h=self.out_h) if (cam2_url or self.ip) else None
 
         initial_url = self.get_cam0_url() if (self.ip and self.token) else source
         self.cam_reader = PrimaryCameraReader(
             initial_url=initial_url,
             url_getter=(self.get_cam0_url if self.ip else (lambda: source)),
             on_reconnect=(self._renew_nvr_token if self.ip else None),
+            pace_fps=cfg.get("source_pace_fps"),
         )
         test_frame, _ = self.cam_reader.get_frame()
         src_h, src_w = test_frame.shape[:2]
@@ -4042,6 +4094,338 @@ def run():
     write_json(STATUS, {**status, 'state': 'stopped', 'updated': now()})
 
 
+# ----- installation checks (read-only) and a local dry run ---------------------------------------
+PREFLIGHT_REQUIRED_KEYS = ('nvr_mac', 'nvr_user', 'nvr_password', 'nvr_channel', 'nvr_stream',
+                           'twitch_server', 'twitch_key')
+PREFLIGHT_SECRET_KEYS = ('nvr_password', 'twitch_key')
+
+
+def _home_relative(path):
+    """Display form of a path that does not reveal the account name."""
+    text = str(path)
+    home = str(Path.home())
+    return '~' + text[len(home):] if home and text.startswith(home) else text
+
+
+def _is_placeholder(value):
+    text = str(value)
+    return (not text.strip()) or 'YOUR' in text.upper() or 'XXXX' in text.upper()
+
+
+def preflight_checks(config_path=None, code_dir=None):
+    """Read-only checks of this installation. Returns [(PASS|WARN|FAIL|INFO, name, detail)].
+
+    Never contacts the NVR, the cameras, Twitch, Spotify or any network host, never opens a
+    microphone, never writes a file, and never prints a credential.
+    """
+    config_path = Path(config_path or CONFIG)
+    code_dir = Path(code_dir or CODE_DIR)
+    out = []
+    add = lambda status, name, detail: out.append((status, name, detail))
+
+    vi = sys.version_info
+    add('PASS' if vi >= (3, 10) else 'FAIL', 'python', f'{vi.major}.{vi.minor}.{vi.micro} (need >= 3.10)')
+    try:
+        import numpy as _np
+        add('PASS', 'numpy', _np.__version__)
+    except Exception as exc:
+        add('FAIL', 'numpy', f'not importable: {type(exc).__name__}')
+    try:
+        import cv2 as _cv2
+        major = int(_cv2.__version__.split('.')[0])
+        ok = major == 4 and hasattr(_cv2, 'CascadeClassifier')
+        add('PASS' if ok else 'FAIL', 'opencv', f'{_cv2.__version__} (need 4.x with CascadeClassifier)')
+    except Exception as exc:
+        add('FAIL', 'opencv', f'not importable: {type(exc).__name__}')
+    add('PASS' if HAS_PIL else 'FAIL', 'pillow', 'importable' if HAS_PIL else 'not importable')
+    add('PASS' if STAGE_DIRECTOR_AVAILABLE else 'FAIL', 'stage_director',
+        f'package at {_home_relative(STAGE_DIR)}' if STAGE_DIRECTOR_AVAILABLE else
+        f'not importable from {_home_relative(STAGE_DIR)} (re-run install_service.sh)')
+    for opt, why in (('faster_whisper', 'live captions'), ('chess', 'ChessHeat standby card')):
+        try:
+            __import__(opt)
+            add('PASS', f'optional:{opt}', 'importable')
+        except Exception:
+            add('WARN', f'optional:{opt}', f'not installed; {why} disabled')
+
+    for name, path in (('ffmpeg', FFMPEG), ('ffprobe', FFPROBE)):
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            add('FAIL', name, f'not found ({path})')
+            continue
+        try:
+            ver = subprocess.run([path, '-hide_banner', '-version'], capture_output=True, text=True,
+                                 timeout=10).stdout.splitlines()
+            add('PASS', name, ver[0] if ver else path)
+        except Exception as exc:
+            add('FAIL', name, f'does not run: {type(exc).__name__}')
+    if os.path.isfile(FFMPEG):
+        try:
+            muxers = subprocess.run([FFMPEG, '-hide_banner', '-muxers'], capture_output=True, text=True, timeout=10).stdout
+            encoders = subprocess.run([FFMPEG, '-hide_banner', '-encoders'], capture_output=True, text=True, timeout=10).stdout
+            need = {'tee muxer': re.search(r'\btee\b', muxers), 'flv muxer': re.search(r'\bflv\b', muxers),
+                    'segment muxer': re.search(r'\bsegment\b', muxers),
+                    'libx264 encoder': 'libx264' in encoders, 'aac encoder': re.search(r'\baac\b', encoders)}
+            missing = [k for k, v in need.items() if not v]
+            add('FAIL' if missing else 'PASS', 'ffmpeg-features', ('missing: ' + ', '.join(missing)) if missing
+                else 'tee, flv, segment, libx264, aac')
+        except Exception as exc:
+            add('WARN', 'ffmpeg-features', f'not checked: {type(exc).__name__}')
+
+    cascade = '/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml'
+    if not os.path.exists(cascade):
+        try:
+            cascade = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+        except Exception:
+            cascade = ''
+    add('PASS' if cascade and os.path.exists(cascade) else 'FAIL', 'face-cascade',
+        'found' if cascade and os.path.exists(cascade) else 'haarcascade_frontalface_default.xml missing')
+
+    cfg = {}
+    if not config_path.exists():
+        add('FAIL', 'config.json', f'missing at {_home_relative(config_path)} (copy config.json.example, chmod 600)')
+    else:
+        try:
+            cfg = json.loads(config_path.read_text())
+            if not isinstance(cfg, dict):
+                raise ValueError('not a JSON object')
+            add('PASS', 'config.json', 'valid JSON')
+        except (OSError, ValueError) as exc:
+            add('FAIL', 'config.json', f'unreadable: {type(exc).__name__}')
+            cfg = {}
+        try:
+            mode = config_path.stat().st_mode & 0o777
+            add('WARN' if mode & 0o077 else 'PASS', 'config.json-permissions',
+                f'{mode:03o}' + (' (readable by other accounts; run chmod 600)' if mode & 0o077 else ''))
+        except OSError:
+            pass
+    if cfg:
+        missing = [k for k in PREFLIGHT_REQUIRED_KEYS if k not in cfg]
+        placeholders = [k for k in PREFLIGHT_REQUIRED_KEYS if k in cfg and _is_placeholder(cfg[k])]
+        if missing or placeholders:
+            add('FAIL', 'config-keys', '; '.join(filter(None, [
+                ('missing ' + ', '.join(missing)) if missing else '',
+                ('placeholder/empty ' + ', '.join(placeholders)) if placeholders else ''])))
+        else:
+            add('PASS', 'config-keys', 'all required keys set (values not shown)')
+        if str(cfg.get('twitch_server', '')).startswith('rtmp://') is False and 'twitch_server' in cfg:
+            add('WARN', 'twitch_server', 'does not start with rtmp://')
+
+    for name, path, required in (('ticker.json', TICKER_FILE, False), ('jokes.json', JOKES_FILE, False),
+                                 ('state.json', STATE, False)):
+        if not path.exists():
+            add('WARN' if name != 'state.json' else 'INFO', name, 'absent (defaults apply)')
+            continue
+        try:
+            data = json.loads(path.read_text())
+            add('PASS', name, 'valid JSON')
+            if name == 'state.json' and isinstance(data, dict):
+                add('INFO', 'desired', f"desired={data.get('desired', 'off')} view={data.get('view', 'auto')}")
+        except (OSError, ValueError) as exc:
+            add('FAIL', name, f'invalid: {type(exc).__name__}')
+
+    clip_base = Path(cfg.get('clip_dir', str(DEFAULT_CLIP_BASE)))
+    if clip_base.exists():
+        writable = os.access(clip_base, os.W_OK)
+        try:
+            free_gb = shutil.disk_usage(clip_base).free / 1e9
+        except OSError:
+            free_gb = -1
+        status = 'FAIL' if not writable else ('WARN' if 0 <= free_gb < 20 else 'PASS')
+        add(status, 'clip-storage', f'{_home_relative(clip_base)} writable={writable} free={free_gb:.1f} GB')
+    else:
+        add('WARN', 'clip-storage', f'{_home_relative(clip_base)} absent (created at start; check the SSD is mounted)')
+    music_dir = Path(cfg.get('music_dir', str(DEFAULT_MUSIC_DIR)))
+    n_tracks = len([q for q in music_dir.iterdir() if q.suffix.lower() in AUDIO_EXTS]) if music_dir.is_dir() else 0
+    add('PASS' if n_tracks else 'WARN', 'music-library', f'{n_tracks} local tracks in {_home_relative(music_dir)}')
+
+    provenance = code_dir / 'INSTALLED_FROM.txt'
+    if provenance.exists():
+        drift = []
+        checked = 0
+        for line in provenance.read_text().splitlines():
+            if not line.strip() or line.startswith('#'):
+                continue
+            digest, _, rel = line.partition('  ')
+            local = code_dir / (rel[len('tools/jetson/'):] if rel.startswith('tools/jetson/') else rel)
+            checked += 1
+            try:
+                import hashlib
+                if hashlib.sha256(local.read_bytes()).hexdigest() != digest.strip():
+                    drift.append(rel)
+            except OSError:
+                drift.append(rel + ' (missing)')
+        add('WARN' if drift else 'PASS', 'installed-files',
+            (f'{len(drift)} of {checked} differ from INSTALLED_FROM.txt: ' + ', '.join(drift[:6])) if drift
+            else f'{checked} files match INSTALLED_FROM.txt')
+    else:
+        add('INFO', 'installed-files', 'no INSTALLED_FROM.txt (not installed by install_service.sh)')
+    return out
+
+
+def run_preflight(args):
+    results = preflight_checks()
+    if '--json' in args:
+        print(json.dumps([{'status': s, 'check': n, 'detail': d} for s, n, d in results], indent=2))
+    else:
+        for status, name, detail in results:
+            print(f'{status:<5} {name:<24} {detail}')
+    failed = [n for s, n, _ in results if s == 'FAIL']
+    if '--json' not in args:
+        print(f"\npreflight: {'FAIL (' + ', '.join(failed) + ')' if failed else 'PASS'} (read-only; nothing was changed)")
+    return 1 if failed else 0
+
+
+DRY_RUN_DISABLE = {
+    # Never reach production devices or services from a dry run.
+    'radio_control_enabled': False,   # Spotify Connect speaker, MPRIS players, PipeWire DJ bus
+    'stage_mic_enabled': False,       # USB stage receiver or NVR microphone
+    'chessheat_enabled': False,       # local Stockfish worker (CPU)
+    'live_captions_enabled': False,   # faster-whisper model (download and CPU)
+}
+DRY_RUN_DROP_KEYS = ('nvr_mac', 'nvr_user', 'nvr_password', 'twitch_key', 'twitch_server')
+
+
+def _parse_flag(args, name, default=None, cast=str):
+    if name in args:
+        i = args.index(name)
+        if i + 1 < len(args):
+            return cast(args[i + 1])
+    return default
+
+
+def run_dry_run(args):
+    """Parent: build an isolated BOX2_HOME with a synthetic source and re-run this script inside it."""
+    seconds = max(5.0, min(600.0, _parse_flag(args, '--seconds', 20.0, float)))
+    view = _parse_flag(args, '--view', None)
+    if view not in (None, 'stage', 'privacy'):
+        sys.exit('--view must be stage or privacy')
+    work = Path(tempfile.mkdtemp(prefix='box2-dryrun-'))
+    os.chmod(work, 0o700)
+    base_cfg = _read_json_file(CONFIG) or _read_json_file(CODE_DIR / 'config.json.example')
+    cfg = {k: v for k, v in base_cfg.items() if k not in DRY_RUN_DROP_KEYS}
+    cfg.update(DRY_RUN_DISABLE)
+    cfg.update(stream_mode='director', clip_dir=str(work / 'clips'), clip_segment_wrap=64, source_pace_fps=10)
+    for key, default in (('music_dir', DEFAULT_MUSIC_DIR), ('ads_dir', DEFAULT_ADS_DIR),
+                         ('stage_beds_dir', DEFAULT_STAGE_BEDS_DIR)):
+        # Local media is read, never written; a folder that does not exist is not created outside `work`.
+        if not Path(cfg.get(key, str(default))).is_dir():
+            cfg[key] = str(work / 'media' / key)
+    write_json(work / 'config.json', cfg)
+    for name in ('ticker.json', 'jokes.json'):
+        src = HOME / name
+        data = _read_json_file(src) if src.exists() else None
+        if data is not None:
+            if name == 'ticker.json':
+                data.setdefault('live_captions', {})
+                if isinstance(data['live_captions'], dict):
+                    data['live_captions']['enabled'] = False
+            write_json(work / name, data)
+    state = dict(read_state())
+    state['desired'] = 'on'
+    state['captions'] = {'enabled': False}
+    if view == 'stage':
+        state.update(view='stage', view_until=None)
+    elif view == 'privacy':
+        state.update(view='privacy', view_until=None)
+    state = {k: v for k, v in state.items() if v is not None}
+    write_json(work / 'state.json', state)
+
+    source = work / 'synthetic_source.mp4'
+    gen = subprocess.run(
+        [FFMPEG, '-hide_banner', '-loglevel', 'error', '-nostdin',
+         '-f', 'lavfi', '-i', f'testsrc2=size=1280x720:rate=10:duration={seconds + 15:.0f}',
+         '-f', 'lavfi', '-i', f'sine=frequency=330:sample_rate=48000:duration={seconds + 15:.0f}',
+         '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '20',
+         '-c:a', 'aac', '-shortest', '-y', str(source)],
+        capture_output=True, text=True, timeout=120)
+    if gen.returncode != 0:
+        sys.exit(f'dry-run: could not generate the synthetic source: {gen.stderr.strip()[-300:]}')
+
+    env = dict(os.environ, BOX2_HOME=str(work), BOX2_DRY_RUN='1')
+    child = subprocess.run([sys.executable, str(Path(__file__).resolve()), 'dry-run-child',
+                            '--seconds', str(seconds), '--work', str(work)], env=env)
+    report_path = work / 'dry_run_report.json'
+    report = _read_json_file(report_path) or {'result': 'FAIL', 'reason': f'child exited {child.returncode}'}
+    keep = '--keep' in args
+    report['work_dir'] = _home_relative(work) if keep else 'removed (use --keep to inspect)'
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    print(json.dumps(report, indent=2))
+    return 0 if report.get('result') == 'PASS' else 1
+
+
+def _read_json_file(path):
+    try:
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def run_dry_run_child(args):
+    """Child: run DirectorStream on the synthetic source into a local FLV file and the local ring."""
+    seconds = float(_parse_flag(args, '--seconds', 20.0, float))
+    work = Path(_parse_flag(args, '--work', ''))
+    if os.environ.get('BOX2_DRY_RUN') != '1' or not work.is_dir() or HOME.resolve() != work.resolve():
+        sys.exit('dry-run-child is internal; run "box2_stream.py dry-run"')
+    cfg = json.loads(CONFIG.read_text())
+    for key, val in DRY_RUN_DISABLE.items():
+        if cfg.get(key) != val:
+            sys.exit(f'dry-run safety check failed: {key} is not {val}')
+    source = str(work / 'synthetic_source.mp4')
+    target = str(work / 'dry_run_output.flv')
+    if '://' in target or not STAGE_DIRECTOR_AVAILABLE:
+        sys.exit('dry-run: stage_director unavailable or non-local target')
+    report = {'result': 'FAIL', 'seconds_requested': seconds, 'network': 'none (local files only)',
+              'disabled': sorted(DRY_RUN_DISABLE)}
+    stream = None
+    t0 = time.monotonic()
+    try:
+        stream = DirectorStream(source, target, [], cfg, cam2_url=None, ip=None, token=None)
+        views = set()
+        while time.monotonic() - t0 < seconds:
+            if stream.proc.poll() is not None:
+                report['reason'] = 'encoder exited early: ' + (stream.errors[-1] if stream.errors else str(stream.proc.returncode))
+                break
+            views.add(stream.stats.get('view'))
+            time.sleep(0.5)
+        report['views_seen'] = sorted(v for v in views if v)
+        report['encoder_frames'] = stream.stats.get('frame', 0)
+    except Exception as exc:
+        report['reason'] = f'{type(exc).__name__}: {exc}'
+    finally:
+        if stream is not None:
+            stream.stop()
+    report['elapsed_s'] = round(time.monotonic() - t0, 1)
+    if Path(target).exists():
+        probe = subprocess.run([FFPROBE, '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height',
+                                '-show_entries', 'format=duration', '-of', 'json', target],
+                               capture_output=True, text=True, timeout=60)
+        try:
+            info = json.loads(probe.stdout or '{}')
+        except ValueError:
+            info = {}
+        streams = info.get('streams', [])
+        duration = float(info.get('format', {}).get('duration') or 0.0)
+        report['output'] = {
+            'bytes': Path(target).stat().st_size,
+            'duration_s': round(duration, 2),
+            'streams': [{k: s_.get(k) for k in ('codec_type', 'codec_name', 'width', 'height') if s_.get(k)} for s_ in streams],
+        }
+        ring = sorted((work / 'clips' / 'ring').glob('seg_*.ts'))
+        report['ring_segments'] = len(ring)
+        has_v = any(s_.get('codec_type') == 'video' for s_ in streams)
+        has_a = any(s_.get('codec_type') == 'audio' for s_ in streams)
+        if has_v and has_a and duration >= 0.5 * seconds and 'reason' not in report:
+            report['result'] = 'PASS'
+        elif 'reason' not in report:
+            report['reason'] = f'output video={has_v} audio={has_a} duration={duration:.1f}s'
+    elif 'reason' not in report:
+        report['reason'] = 'no output file'
+    write_json(work / 'dry_run_report.json', report)
+    return 0 if report['result'] == 'PASS' else 1
+
+
 def _handle_music_cli(args):
     st = read_state()
     m_cfg = dict(st.get('music', {})) if isinstance(st.get('music'), dict) else {}
@@ -4364,6 +4748,12 @@ def main():
             print('{"state": "unknown: service has not written a status yet"}')
     elif command == 'run':
         run()
+    elif command == 'preflight':
+        sys.exit(run_preflight(sys.argv[2:]))
+    elif command == 'dry-run':
+        sys.exit(run_dry_run(sys.argv[2:]))
+    elif command == 'dry-run-child':
+        sys.exit(run_dry_run_child(sys.argv[2:]))
     else:
         sys.exit(__doc__)
 

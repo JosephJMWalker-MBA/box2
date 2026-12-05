@@ -1,0 +1,8 @@
+# Runtime Python packages for the BOX2 stream service (tools/jetson/box2_stream.py).
+#
+# On the Jetson these come from apt instead (JetPack's NumPy/OpenCV builds):
+#   sudo apt-get install -y ffmpeg python3-numpy python3-opencv python3-pil
+# Keep OpenCV on 4.x: OpenCV 5 removed cv2.CascadeClassifier, which live face detection uses.
+numpy>=1.21,<3
+opencv-python-headless>=4.5,<5
+Pillow>=9

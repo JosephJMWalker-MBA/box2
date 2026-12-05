@@ -36,7 +36,7 @@ class AudioAuthorityPolicy:
     # Preferred dedicated USB/XLR/wireless stage receiver match substring in /proc/asound/cards
     preferred_usb_alsa_match: Optional[str] = "StageMic"
     # Pinned NVR hardware MAC + strict single channel index (CH 0 = Box 2 Stage RLC-823A)
-    authorized_nvr_mac: str = "ec:71:db:bb:69:56"
+    authorized_nvr_mac: str = ""  # set from config.json nvr_mac; empty rejects NVR audio (fail-closed)
     authorized_nvr_channel: int = 0
     expected_osd_name: str = "Camera1"
     # Explicitly forbidden NVR channels (Parking Lot, Lesson Rooms, Recording Booth, Reception Desk)
@@ -153,14 +153,15 @@ def verify_audio_provenance(
     if source_kind == "nvr_channel":
         mac_norm = (nvr_mac or "").strip().lower()
         expected_mac = policy.authorized_nvr_mac.strip().lower()
-        if expected_mac and mac_norm != expected_mac:
+        if not expected_mac or mac_norm != expected_mac:
+            # Fail closed: an unconfigured NVR identity never authorizes room audio.
             return ProvenanceVerdict(
                 authorized=False,
                 fail_closed=True,
                 source_kind=source_kind,
                 source_id=source_id,
                 status_code="WRONG_ROOM_REJECTED",
-                reason=f"nvr_mac_mismatch:{mac_norm or 'missing'}",
+                reason=("nvr_mac_not_configured" if not expected_mac else f"nvr_mac_mismatch:{mac_norm or 'missing'}"),
             )
         if nvr_channel is None or int(nvr_channel) != int(policy.authorized_nvr_channel) or int(nvr_channel) in policy.forbidden_nvr_channels:
             return ProvenanceVerdict(

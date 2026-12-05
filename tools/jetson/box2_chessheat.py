@@ -53,7 +53,7 @@ except ImportError:
 
 
 STOCKFISH_CANDIDATES = (
-    "/home/joseph1/.local/bin/stockfish",
+    os.path.expanduser("~/.local/bin/stockfish"),
     "/usr/games/stockfish",
     "/usr/bin/stockfish",
     "/opt/homebrew/bin/stockfish",
@@ -442,13 +442,14 @@ class ChessHeatLiveOverlay:
 
     def __init__(
         self,
-        config_path="/home/joseph1/box2-stream/ticker.json",
+        config_path=os.path.expanduser("~/box2-stream/ticker.json"),
         card_w=382,
         card_h=362,
         x=872,
         y=148,
         move_interval_s=2.6,
         layer_cycle_plies=8,
+        start_worker=True,
     ):
         self.config_path = config_path
         self.card_w = int(card_w)
@@ -472,7 +473,7 @@ class ChessHeatLiveOverlay:
         self._use_live_sim = False  # alternates False (Historical) -> True (Live Sim) -> False ...
         self._layer_idx = 0
 
-        if HAS_CHESS and HAS_PIL and HAS_NUMPY:
+        if start_worker and HAS_CHESS and HAS_PIL and HAS_NUMPY:
             self._thread = threading.Thread(target=self._worker, daemon=True)
             self._thread.start()
         else:

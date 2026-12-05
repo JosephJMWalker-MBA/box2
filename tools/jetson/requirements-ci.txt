@@ -1,0 +1,2 @@
+# Exactly what CI installs so that no test is skipped for a missing dependency.
+-r requirements.txt
