@@ -485,5 +485,98 @@ class CliTests(unittest.TestCase):
         self.assertEqual(state["subject_select"]["rule"], "left")
 
 
+
+def _pre_m2_view_policy(st, now_epoch):
+    """`view_policy` verbatim from production commit 41a3122 (before M2), with the state passed in."""
+    v = st.get('view', 'auto')
+    until = st.get('view_until')
+    if until is not None:
+        cur_ts = float(now_epoch)
+        try:
+            if cur_ts >= float(until):
+                return 'auto'
+        except (TypeError, ValueError):
+            return 'auto'
+    if v in ('privacy', 'standby', 'brb'):
+        return 'privacy'
+    if v == 'rehearse':
+        return 'rehearse'
+    if v == 'stage':
+        return 'stage'
+    return 'auto'
+
+
+def _pre_m2_desired_view(st, now_epoch, inside_nightly_window):
+    """The rest of 41a3122 `desired_view`: anything not privacy/stage/rehearse follows the 9 PM-2 AM schedule."""
+    pol = _pre_m2_view_policy(st, now_epoch)
+    if pol == 'privacy':
+        return 'privacy'
+    if pol in ('stage', 'rehearse'):
+        return 'stage'
+    return 'stage' if inside_nightly_window else 'privacy'
+
+
+class RollbackCompatibilityTests(unittest.TestCase):
+    """A rollback to the pre-M2 service must never turn PRIVATE into the live stage."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="box2-m2rollback-"))
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def cli(self, *args):
+        env = dict(os.environ, BOX2_HOME=str(self.home))
+        out = subprocess.run([sys.executable, str(STREAM), *args], capture_output=True, text=True,
+                             timeout=60, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out
+
+    def state(self):
+        return json.loads((self.home / "state.json").read_text())
+
+    def mode(self):
+        return json.loads(self.cli("mode").stdout)["mode"]
+
+    def test_private_state_reads_as_standby_in_pre_m2_code_inside_the_nightly_window(self):
+        self.cli("on")
+        self.cli("private")
+        st = self.state()
+        self.assertEqual(st["view"], "privacy")
+        self.assertIs(st["private"], True)
+        self.assertEqual(self.mode(), "private")
+        now = time.time()
+        self.assertEqual(_pre_m2_desired_view(st, now, inside_nightly_window=True), "privacy")
+        # The plain {"view": "private"} form would have gone live on stage after a rollback.
+        self.assertEqual(_pre_m2_desired_view({"view": "private"}, now, inside_nightly_window=True), "stage")
+
+    def test_every_other_view_command_leaves_private(self):
+        expected = {"auto": None, "standby": "standby", "stage": "public_stage",
+                    "rehearse": "public_rehearsal", "showtime": "public_stage", "on": None}
+        for command, mode in expected.items():
+            with self.subTest(command=command):
+                self.cli("on")
+                self.cli("private")
+                self.assertEqual(self.mode(), "private")
+                self.cli(*((command, "5") if command == "rehearse" else (command,)))
+                self.assertNotIn("private", self.state())
+                now_mode = self.mode()
+                self.assertNotEqual(now_mode, "private")
+                if mode is not None:
+                    self.assertEqual(now_mode, mode)
+
+    def test_off_then_on_follows_the_schedule_as_before(self):
+        self.cli("on")
+        self.cli("private")
+        self.cli("off")
+        self.assertEqual(self.mode(), "off")
+        self.assertNotIn("private", self.state())
+        # `on` means "live with the nightly schedule", as it did before M2.
+        self.cli("on")
+        self.assertIn(self.mode(), ("standby", "public_stage"))
+
+    def test_legacy_private_view_value_is_still_honoured(self):
+        (self.home / "state.json").write_text(json.dumps({"desired": "on", "view": "private"}))
+        self.assertEqual(self.mode(), "private")
+
+
 if __name__ == "__main__":
     unittest.main()

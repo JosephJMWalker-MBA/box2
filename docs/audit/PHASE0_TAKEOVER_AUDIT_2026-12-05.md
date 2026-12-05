@@ -381,13 +381,18 @@ Target, from the owner requirement: a spontaneous stage riff is automatically tr
 
 ## 13. Proposed implementation milestones (cumulative, prioritized)
 
-**Recommended order after the 2026-12-05 owner decisions:** M0 → M1 → M2 → **MV** → M3 → M4 → M5 → M6 → M7 → M8 → M9 → M10 → M11. MV does not depend on M3 or M4, so it can move if the owner prefers.
+**Order after the owner's 2026-12-05 directions:** M0 → M1 → M2 → **M5** → M3 → M4 → M6 → **MV** → M7 → M8 → M9 → M10 → M11.
+
+- The owner authorized M0 → M1 → M2. All three are implemented on `claude/practical-gates-mq8k03` and **not deployed**: M0 `a278e68`, M1 `53b69a7`, M2 `5786283`. Evidence: `docs/audit/M1_EVIDENCE_2026-12-05.md`, `docs/audit/M2_EVIDENCE_2026-12-05.md`.
+- M5 moves up. The owner's direction: "Do not prioritize MV ahead of independent Director operation and durable creative capture." The owner must be able to enter rehearsal mode, record a set, retrieve a complete transcript and restore standby without a development agent.
+- MV becomes the first slice of a shared audience command gateway. It is designed now (`docs/design/MUSIC_CATALOG_AND_AUDIENCE_GATEWAY.md`) and built after M5, because chat commands should run through the same command layer and audit as the owner's commands. MV does not need M3, M4 or M6, so it can move ahead of them once M5 is done.
+- Every milestone still needs separate owner authorization before it is deployed (`docs/runbooks/DEPLOYMENT_M1_M2.md`).
 
 Each milestone keeps all prior behavior that the owner chooses to keep. It must pass its acceptance tests in CI with dependencies installed (0 skipped) and in a sandbox before any device step, and it needs explicit owner authorization for any production change.
 
-**M0 — Evidence capture and preservation (owner-run, read-only; §14).** Bundle the Antigravity workspace and Jetson trees, compare the hash manifest, capture logs and telemetry, inventory recordings, confirm credential rotation. *Exit:* drift report; every BLOCKED item in §6 either resolved or still explicitly blocked.
+**M0 — Evidence capture and preservation (owner-run, read-only; §14).** *Implemented in `a278e68` (tools in `tools/m0/`); the owner runs it.* Bundle the Antigravity workspace and Jetson trees, compare the hash manifest, capture logs and telemetry, inventory recordings, confirm credential rotation. *Exit:* drift report; every BLOCKED item in §6 either resolved or still explicitly blocked.
 
-**M1 — Repository truth and reproducibility.**
+**M1 — Repository truth and reproducibility.** *Implemented in `53b69a7`; one CI failure fixed in `5786283`. Not deployed.*
 - Reconcile deployed bytes into a branch.
 - Package the service (one install tree, no hardcoded `/home/<user>`), with pinned dependencies (OpenCV 4.x, faster-whisper, python-chess) and install scripts for optional components.
 - CI installs dependencies, removes the path filter gap, and fails on skips. Tests stop writing tracked fixtures.
@@ -395,7 +400,7 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 
 *Acceptance:* a fresh container install plus a dry-run service start, with the DR guide verified step by step.
 
-**M2 — Privacy and authorization kernel (P0).**
+**M2 — Privacy and authorization kernel (P0).** *Implemented in `5786283`. Not deployed. Owner guide: `docs/runbooks/OPERATING_MODES.md`.*
 - Replace synthetic consent with explicit operator modes and **separate authorities**: `broadcast_output`, `room_capture`, `local_recording`, `asr`, `exterior_camera`. Each defaults to fail-closed.
 - Model the nightly 21:00–02:00 live stage as the owner's standing, logged authorization (owner decision 2026-12-05), not as a fabricated performer booking with invented consent flags. Booked performers' consents (M7) layer on top, and a private booking always overrides to private.
 - `PRIVATE` stops acquisition of room audio and video, not just gating.
@@ -407,16 +412,16 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 
 *Acceptance:* counted mock source and sink show **0 reads/writes** in private; revocation mid-set; restart, fault and reboot never resume room capture; Tuesday/DST/exception tests; ambiguous reacquisition denied.
 
-**MV — Chat music vote (owner request 2026-12-05).** A narrow first slice of the M9 chat gateway.
+**MV — Chat music vote (owner request 2026-12-05).** The first slice of the shared audience command gateway (M9). Design: `docs/design/MUSIC_CATALOG_AND_AUDIENCE_GATEWAY.md`. Built after M5.
 - **When it applies:** only while music is the active programming (standby, breaks, after-hours). During a performer's set, votes pause and nothing changes the audio (Issue #10: protect active sets; chat never overrides consent).
-- **Skip:** `!skip` passes when skip votes exceed half of the *active chatters*, with at least 2 votes, inside a 60-second window. Active chatters are unique, non-bot accounts that sent a message in the last 10 minutes. At most one skip per song, with a cooldown. Defaults are configurable (decision 14).
+- **Skip:** `!skip` passes when skip votes exceed half of the *active chatters*, with at least 2 votes, inside a 60-second window. Active chatters are unique, non-bot accounts that sent a message in the last 10 minutes. At most one skip per song, with a cooldown. These are initial defaults. Each is configurable per operating mode, per command, for subscribers and for moderators (owner direction 2026-12-05).
 - **Choose the next song:** during each song the overlay shows 3 candidates from the allowlisted catalog. Chat votes `!1`, `!2` or `!3`, and the most votes plays next. A tie goes to the earliest leader; no votes means the normal rotation continues. An optional `!request <title>` matches only the allowlisted catalog.
 - **Fairness and control:** one vote per account per round. Roles come from Twitch-supplied badges, never from message text. Moderators can veto or force-skip. The owner has a kill switch (config plus CLI). Rate limits and an audit log of each round, with configurable retention.
 - **Honest display:** the on-screen tally shows the real count against the real threshold (e.g. "Skip 3/5"), never invented numbers (AGENTS.md).
-- **Playback adapters:** (a) a local cleared catalog: owned masters, YurrMom.com tracks, Suno output under a plan that grants commercial use, licensed stream-safe libraries (recommended). (b) Spotify Premium through the existing go-librespot speaker (`send_librespot_command` → `/player/next`, `queue_librespot_uri` → `/player/add_to_queue`), limited to tracks on an owner-confirmed allowlist and subject to the terms note in §15.1. Premium Individual plays on one device at a time, so a separate account for the stream keeps the owner's own listening from stopping the broadcast music.
-- **Needs:** a Twitch bot account and token (decision 8), the catalog choice (decision 13), and the vote rules (decision 14).
+- **Provider-independent catalog and playback (owner direction 2026-12-05):** votes choose catalog entries, never provider tracks directly. Each entry carries its rights basis and is eligible only while the owner has cleared it for broadcast. Authorized YurrMom.com music and local audio files come first and need no outside service. Spotify is an optional adapter, never required. A Premium subscription is not treated as a broadcast right (§15.1). No second Spotify account: the owner listens through the stream, the chat commands or YouTube.
+- **Needs:** a Twitch bot account and token (decision 8), and the owner's per-track broadcast clearance in the catalog (decision 13).
 
-*Acceptance:* simulated chat with no Twitch connection covers majority math, quorum, one vote per account, de-duplication, role claims in message text ignored, votes ignored during a set, moderator veto, kill switch, and an on-screen tally that matches the ledger. A mock player receives exactly one `next` or `queue` call per decided round. Then a dry run against a local mock player. Production enablement needs separate owner authorization.
+*Acceptance:* simulated chat with no Twitch connection covers majority math, quorum, one vote per account, de-duplication, role claims in message text ignored, votes ignored during a set, moderator veto, kill switch, and an on-screen tally that matches the ledger. A mock player receives exactly one `next` or `queue` call per decided round. Entries not cleared for broadcast are never offered or played. Then a dry run against a local mock player. Production enablement needs separate owner authorization.
 
 **M3 — Delivery observability and recording continuity (fix #1).**
 - Independent ring recorder and publisher.
@@ -434,7 +439,7 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 
 *Acceptance:* the whip-saw simulation and new torso and dark-scene simulations become regression tests; replay of authorized archived media (owner-supplied) shows bounded shot changes.
 
-**M5 — Independent Director Operation (P1).**
+**M5 — Independent Director Operation and durable creative capture (P1; next after M2 by owner direction 2026-12-05).**
 - Deterministic command layer and an installed `box2` CLI with verbs: `status`, `standby`, `rehearse --public|--private`, `record start|stop`, `save`, `sessions`, `transcripts list|show|export`, `restore-standby`, `stop`.
 - Session ledger (SQLite) with provenance. Immutable raw ASR plus derived filtered text. Configurable retention.
 - Clean performance master recorded separately from the broadcast composite when authorized.
@@ -501,9 +506,9 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 9. **Identifier cleanup:** remove the LAN address and MAC going forward only, or also rewrite history on the feature branch? A history rewrite needs explicit approval.
 10. **Branch strategy:** split PR #9 into (a) the `stage_director` library and (b) a production service PR? Path to review, merge and deploy PR #1/#5 as the booking source of truth?
 11. **Credential hygiene:** confirm rotation of the NVR account exposed in earlier transcripts (Issue #2), and of any stream key ever pasted in chats.
-12. **Implementation authorization:** approve M0 → M1 → M2 (and the M3/M4 order) before any code change. *Still open after 2026-12-05.*
-13. **Music source for the chat vote:** (a) a local cleared catalog only (recommended); (b) Spotify Premium limited to an owner-confirmed cleared allowlist, accepting the Spotify-terms risk; or (c) Spotify Premium unrestricted (not recommended: Twitch lists channel suspension for radio-style broadcasts). The Apple/Spotify preview-clip catalog and the "DMCA shield" follow the same choice.
-14. **Vote rules:** confirm or change the MV defaults: who counts as "people in chat" (active chatters in the last 10 minutes, or everyone connected, which lurkers make hard to reach), the quorum, the window, the cooldown, and whether subscribers or moderators get anything beyond the moderator veto.
+12. *(Answered 2026-12-05, §15.1.)* **Implementation authorization:** M0 → M1 → M2 authorized and implemented; production deployment needs a separate authorization. The order after M2 starts with M5 (§13). Authorization to start M5 is the next open item.
+13. *(Partly answered 2026-12-05, §15.1: provider-independent catalog, authorized YurrMom.com music and local files first, Spotify optional; open: which tracks the owner clears for broadcast, and whether the Apple/Spotify preview clips stay.)* **Music source for the chat vote:** (a) a local cleared catalog only (recommended); (b) Spotify Premium limited to an owner-confirmed cleared allowlist, accepting the Spotify-terms risk; or (c) Spotify Premium unrestricted (not recommended: Twitch lists channel suspension for radio-style broadcasts). The Apple/Spotify preview-clip catalog and the "DMCA shield" follow the same choice.
+14. *(Partly answered 2026-12-05, §15.1: the defaults stand as initial values and stay configurable by operating mode, command, subscriber privilege and moderator authority; open: the starting values.)* **Vote rules:** confirm or change the MV defaults: who counts as "people in chat" (active chatters in the last 10 minutes, or everyone connected, which lurkers make hard to reach), the quorum, the window, the cooldown, and whether subscribers or moderators get anything beyond the moderator veto.
 15. **Private guests and the parking-lot feed:** while a private booking's arrival window is active, keep the feed, swap in house programming, or delay it? The canon promises that BOX2 transmissions will not reveal a private guest's presence. Not needed until private guests are booked.
 
 ### 15.1 Owner decisions recorded 2026-12-05
@@ -513,6 +518,11 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 | 1 | **Keep the nightly 9 PM–2 AM live stage running.** | None (the current behavior continues) | Until M2, anyone on stage from 9 PM to 2 AM goes live, is face-tracked, is recorded to the SSD ring and is captioned. No private option exists in that window, so a performer who wants privacy cannot use it yet. Tuesday also goes live under the current code. M2 keeps the window as an explicit owner authorization (§13). |
 | 2 | **Keep the parking-lot camera on.** The owner's rationale: the lot is the psychological entry point. Performers arrive through it, and the audience sees a performer arrive. | None | Consistent with Issue #10 ("preserve … parking-lot overlays"). R3 re-rated from P0 to P1. Residual: a private guest's arrival would be shown, and neighbors' areas are in frame (decision 15). |
 | 3 | **Spotify Premium is available. Chat should choose what plays by voting, and skip a song when a majority of chat votes for it.** | None yet | Premium ends the ad-interception problem, because there are no ads to replace. It does not grant broadcast rights. Twitch's Music Guidelines prohibit radio-style broadcasts of recorded music without a live visual performance unless you own the rights and have Twitch's prior written authorization, and they list channel suspension as a penalty. Spotify's terms grant personal, non-commercial use. A chat-voted jukebox during standby is the radio-style case, so the track list decides the risk, not the subscription. Issue #10 already calls for "licensed music selection". Planned as milestone MV (§13); open questions are decisions 13 and 14. |
+
+| 4 | **Proceed with M0 → M1 → M2 under the existing preservation and deployment safeguards.** Preserve the continuous broadcast and the owner-authorized nightly programming. | None. Implemented on the branch only; production deployment needs a separate authorization. | Implemented as `a278e68`, `53b69a7`, `5786283` (§13). M2 keeps the every-night 9 PM–2 AM live stage as the owner's standing authorization and keeps the parking-lot camera on in every mode. |
+| 5 | **Music voting uses a provider-independent catalog and playback interface.** Authorized YurrMom.com music and local audio come first. Spotify is not a required dependency, and subscription access is not assumed to give rebroadcast rights. No second Spotify account: the owner listens through the stream, the chat commands or YouTube. | None | Design: `docs/design/MUSIC_CATALOG_AND_AUDIENCE_GATEWAY.md`. Replaces the earlier suggestion of a separate Spotify account for the stream. |
+| 6 | **Vote rules are reasonable initial defaults**, configurable by operating mode, command, subscriber privilege and moderator authority. Build toward a shared audience command gateway for music, camera selection, animated graphics, visible chat messages, advertising, performer show information and ticket promotions. | None | Same design document; MV is its first slice. |
+| 7 | **Do not prioritize MV ahead of independent Director operation and durable creative capture.** The owner must be able to enter rehearsal mode, record a set, retrieve a complete transcript and restore standby without a development agent. | None | M5 moved to directly after M2; MV after M5 (§13). |
 
 Sources consulted for decision 3: [Twitch Music Guidelines](https://legal.twitch.com/legal/music/), [Twitch reporting process for participating music rights holders](https://legal.twitch.com/legal/dmca-guidelines/music-reporting-process), [Spotify Terms of Use](https://www.spotify.com/legal/end-user-agreement/). Check the current versions before relying on penalty details.
 

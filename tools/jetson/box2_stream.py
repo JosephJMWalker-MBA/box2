@@ -333,7 +333,7 @@ def view_policy(now_epoch=None, state_data=None):
     """Return ('privacy' | 'stage' | 'rehearse' | 'auto'). Timed rehearse overrides auto-expire."""
     st = state_data if state_data is not None else read_state()
     v = st.get('view', 'auto')
-    if v == 'private':
+    if box2_authority.is_private_state(st):
         return 'private'  # private never expires on a timer
     until = st.get('view_until')
     if until is not None:
@@ -4666,10 +4666,13 @@ def run_dry_run(args):
     state = dict(read_state())
     state['desired'] = 'on'
     state['captions'] = {'enabled': False}
+    state.pop('private', None)
     if view == 'stage':
         state.update(view='stage', view_until=None)
-    elif view in ('privacy', 'private'):
-        state.update(view=view, view_until=None)
+    elif view == 'privacy':
+        state.update(view='privacy', view_until=None)
+    elif view == 'private':
+        state.update(view='privacy', private=True, view_until=None)
     state = {k: v for k, v in state.items() if v is not None}
     write_json(work / 'state.json', state)
 
@@ -5035,24 +5038,25 @@ def main():
     live_desired = cur_desired if cur_desired in ('on', 'test') else 'on'
 
     if command in ('on', 'test', 'off'):
-        update_state(desired=command, view='auto', view_until=None)
+        update_state(desired=command, view='auto', view_until=None, private=None)
         _audit_command(command)
         print({'on': 'Going live (uninterrupted broadcast + nightly stage schedule): streaming to Twitch.',
                'test': 'Twitch bandwidth test: the Orin streams to Twitch without going live.',
                'off': 'Stream off.'}[command])
     elif command in ('auto', 'done'):
-        update_state(desired=live_desired, view='auto', view_until=None)
+        update_state(desired=live_desired, view='auto', view_until=None, private=None)
         _audit_command(command)
         decision, auths, schedule, _ = current_decision()
         print(f'Auto schedule ON (live stage {schedule.describe()}; standby otherwise). Now: {_describe_mode(decision, auths)}.')
     elif command in ('privacy', 'standby', 'brb'):
-        update_state(desired=live_desired, view='privacy', view_until=None)
+        update_state(desired=live_desired, view='privacy', view_until=None, private=None)
         _audit_command(command)
         print('STANDBY: house programming on air; the room camera stays on, framed on the BOX 2 wall sign '
               '(preset 17), with the parking-lot picture-in-picture. For no room camera or microphone at all, '
               'run "box2-stream private". Run "box2-stream auto" to resume the schedule.')
     elif command == 'private':
-        update_state(desired=live_desired, view='private', view_until=None)
+        # "privacy" + flag: a pre-M2 rollback reads this as standby, never as the schedule (see is_private_state).
+        update_state(desired=live_desired, view='privacy', private=True, view_until=None)
         _audit_command(command)
         st = read_state()
         print('PRIVATE: the room camera and microphone are not acquired and nothing from the room goes on air or '
@@ -5080,7 +5084,7 @@ def main():
         for entry in box2_authority.AuditLog(AUDIT_FILE).tail(n):
             print(json.dumps(entry))
     elif command == 'stage':
-        update_state(desired=live_desired, view='stage', view_until=None)
+        update_state(desired=live_desired, view='stage', view_until=None, private=None)
         _audit_command(command)
         print('PUBLIC STAGE: stage camera (preset 16), Stage Director and stage mic ON AIR. '
               'Run "box2-stream auto" to resume the schedule.')
@@ -5088,7 +5092,8 @@ def main():
         mins = float(sys.argv[2]) if len(sys.argv) > 2 else 120.0
         until_ts = time.time() + max(5.0, mins * 60.0)
         until_str = datetime.fromtimestamp(until_ts, box2_authority.ZoneInfo(box2_authority.DEFAULT_TZ)).strftime('%I:%M %p').lstrip('0')
-        update_state(desired=live_desired, view='rehearse', view_until=until_ts, manual_set_start_epoch=time.time())
+        update_state(desired=live_desired, view='rehearse', view_until=until_ts, manual_set_start_epoch=time.time(),
+                     private=None)
         _audit_command(command, minutes=mins, until_epoch=round(until_ts, 1))
         print(f'PUBLIC REHEARSAL until {until_str}: the stage camera and microphone are ON AIR to Twitch '
               '(background music quiet). Run "box2-stream clip" after a run-through or "box2-stream done" when finished.')
@@ -5097,7 +5102,7 @@ def main():
         m_cfg = dict(st.get('music', {})) if isinstance(st.get('music'), dict) else {}
         if m_cfg.get('mode') == 'off':
             m_cfg['mode'] = 'auto'
-        update_state(desired=live_desired, view='stage', view_until=None, music=m_cfg)
+        update_state(desired=live_desired, view='stage', view_until=None, music=m_cfg, private=None)
         _audit_command(command)
         print('SHOWTIME ON: stage camera ON AIR + warm-up music with auto-ducking whenever you take the stage or speak into the mic!')
     elif command == 'marathon':

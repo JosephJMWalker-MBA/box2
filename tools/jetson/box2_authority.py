@@ -269,6 +269,16 @@ class ModeDecision:
 
 PRIVATE_VIEWS = ("private",)
 STANDBY_VIEWS = ("privacy", "standby", "brb")
+
+
+def is_private_state(state: Mapping[str, Any]) -> bool:
+    """True when the operator put the service in PRIVATE.
+
+    `private` writes {"view": "privacy", "private": true}. Code from before M2 (a rollback) ignores the
+    flag and reads "privacy" as its standby, so a rollback can never turn private into the live stage.
+    The older {"view": "private"} form is still honoured.
+    """
+    return state.get("private") is True or str(state.get("view", "") or "") in PRIVATE_VIEWS
 MANUAL_STAGE_HOLD = timedelta(hours=12)
 
 
@@ -285,7 +295,7 @@ def resolve_mode(
     view = str(state.get("view", "auto") or "auto")
     if desired not in ("on", "test"):
         return ModeDecision(OperatingMode.OFF, f"desired={desired}", "none")
-    if view in PRIVATE_VIEWS:
+    if is_private_state(state):
         # Never expires on its own: only an explicit operator command leaves private mode.
         return ModeDecision(OperatingMode.PRIVATE, "operator_private", "operator")
     if ticker_privacy_forced:

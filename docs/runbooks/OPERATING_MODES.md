@@ -123,6 +123,8 @@ audit log at every start:
   command), not with a perpetual seven-day synthetic consent.
 - Standby no longer opens the room microphone by default (it used to open it and mute it).
 - `private` is new. It is stricter than standby: the room camera is not opened at all.
+- `private` is stored in `state.json` as `"view": "privacy"` plus `"private": true`. If the service is ever
+  rolled back to the previous version, that version reads it as standby, never as the live stage.
 - `ticker.json` can no longer change microphone privacy while running.
 - `live_captions_enabled: false` in `config.json` now really turns speech recognition off.
 - The raw passthrough mode (`"stream_mode": "passthrough"`), which bypasses every privacy control,
