@@ -24,6 +24,11 @@ jobs:
           python-version: "3.12"
       - name: System packages
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - uses: shivammathur/setup-php@v2  # the website Director add-on is tested against the real booking site
+        with:
+          php-version: "8.3"
+          extensions: pdo_sqlite, mbstring, fileinfo
+          coverage: none
       - name: Python packages (pinned; OpenCV 4.x)
         run: python -m pip install -r tools/jetson/requirements-ci.txt
       - name: Compile every Python file

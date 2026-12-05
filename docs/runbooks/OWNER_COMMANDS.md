@@ -550,6 +550,45 @@ box2-stream gateway on
 ```
 `--source twitch` or `--command view.private` pauses one source or one command.
 
+### The website link (Director page on the booking site)
+
+The Jetson can poll the website admin **outbound**, so the host can use the Director page from anywhere.
+Nothing on the Jetson listens for the website. The website shows only what the Jetson reports, and every
+command it queues still passes the gateway above.
+
+<!-- verify: run -->
+```bash
+box2-stream link
+box2-stream link key list
+```
+These show whether the link is on, which key it uses, the last contact, and the last error.
+
+To set it up, outside show hours:
+
+<!-- verify: run -->
+```bash
+box2-stream link key new
+```
+
+1. Run the command above. It prints a secret **once** and keeps it in `~/box2-stream/link_secret.json`
+   (mode 600). The secret goes into the website's private configuration (`web/director/INSTALL.md`). Never
+   put it in chat or email.
+2. In `config.json`, set `"link": {"enabled": true, "url": "https://box2.yurrmom.com/director/api/poll"}` and
+   `"gateway": {"sources": {"website": {"enabled": true}}}`.
+3. Test one round trip, then keep it running:
+
+<!-- verify: syntax -->
+```bash
+box2-stream link once
+cp ~/box2-stream/box2-link.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now box2-link.service
+```
+
+- `link once` prints `OK` or `NOT CONNECTED`, with the reason.
+- Commands queued on the website expire after 90 seconds if the Jetson does not fetch them. They are never
+  executed late.
+- `box2-stream link key revoke k1` stops a leaked or old key at once. Remove it from the website too.
+- `box2-stream gateway off --source website` pauses the website without touching the link or the key.
+
 ## 11. Health checks (safe at any time; they change nothing)
 
 <!-- verify: run -->

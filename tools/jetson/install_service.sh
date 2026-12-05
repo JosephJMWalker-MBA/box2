@@ -67,6 +67,7 @@ RUNTIME_FILES=(
     box2_camera_probe.py
     box2_gateway.py
     box2_gateway_cli.py
+    box2_link.py
     box2_console.py
     console/console.css
     console/console.js
@@ -174,9 +175,10 @@ for f in "${RUNTIME_FILES[@]}"; do
     run install -D -m 0644 "${SCRIPT_DIR}/${f}" "${TARGET_DIR}/${f}"
 done
 run chmod 0755 "${TARGET_DIR}/box2_stream.py"
-# box2-console.service is copied for reference only; the installer never enables or starts the console.
+# box2-console.service and box2-link.service are copied for reference only; the installer never enables or
+# starts either.
 for f in config.json.example ticker.json.example requirements.txt requirements-optional.txt box2-stream.service \
-         box2-console.service; do
+         box2-console.service box2-link.service; do
     run install -m 0644 "${SCRIPT_DIR}/${f}" "${TARGET_DIR}/${f}"
 done
 run rm -rf "${TARGET_DIR}/stage_director.new"

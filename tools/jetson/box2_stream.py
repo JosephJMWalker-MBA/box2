@@ -31,6 +31,7 @@ Core commands:
   box2-stream sign [status|preview|save|list|restore V|clear]   wall-sign calibration (never moves the camera)
   box2-stream camera-probe [--json] [--raw] [--out FILE]   read-only NVR/camera capabilities (presets, focus, light)
   box2-stream gateway [status|off|on|grant|revoke|grants|capabilities|try]   website/chat/agent command policy
+  box2-stream link [status|once|run] | link key [new|list|revoke K]   outbound website link (no open port)
   box2-stream console-password          set the Director Console password (scrypt hash, mode 600)
   box2-stream console [--bind A --port N]   run the Director Console (127.0.0.1:8765 by default)
   box2-stream auto | done               resume the nightly schedule (9PM-2AM stage, otherwise standby)
@@ -5537,6 +5538,16 @@ def main():
             from tools.jetson import box2_gateway_cli
         try:
             sys.exit(box2_gateway_cli.main(sys.argv[2:], box2_control.Control(PATHS, origin='cli')))
+        except box2_control.CommandError as exc:
+            print(f"Refused: {exc}", file=sys.stderr)
+            sys.exit(exc.code)
+    elif command == 'link':
+        try:
+            import box2_link
+        except ImportError:  # pragma: no cover
+            from tools.jetson import box2_link
+        try:
+            sys.exit(box2_link.main(sys.argv[2:], box2_control.Control(PATHS, origin='cli')))
         except box2_control.CommandError as exc:
             print(f"Refused: {exc}", file=sys.stderr)
             sys.exit(exc.code)

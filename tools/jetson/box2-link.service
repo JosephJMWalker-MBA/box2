@@ -1,0 +1,14 @@
+[Unit]
+Description=BOX2 website link (outbound poll to the website admin; not started by the installer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/box2-stream/box2_stream.py link run
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
