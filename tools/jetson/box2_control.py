@@ -260,6 +260,13 @@ class Control:
         box2_authority.AuditLog(self.paths.audit).record("operator_command", command=command, origin=self.origin,
                                                          operator=self.operator, **details)
 
+    @staticmethod
+    def ended_note(s: Dict[str, Any], label: str = "Session") -> str:
+        """One line on how a session ended; says plainly when nothing was recorded."""
+        if s.get("state") == box2_sessions.FAILED:
+            return f"{label} {s['id']} ended: NOTHING WAS RECORDED ({s.get('end_reason') or 'no media'})."
+        return f"{label} {s['id']} finished (recording kept; transcript {s.get('transcript_state', '?')})."
+
     def _live_desired(self, st: Dict[str, Any]) -> str:
         cur = st.get("desired", "off")
         return cur if cur in ("on", "test") else "on"
@@ -282,7 +289,7 @@ class Control:
         updates.update(extra or {})
         update_state(self.paths, **updates)
         if not quiet_audit:
-            self.audit(audit_as or command, **({"ended_session": ended} if ended else {}))
+            self.audit(audit_as or command, **({"ended_session": ended["id"]} if ended else {}))
         if command == "auto":
             decision, auths, schedule, _ = current_decision(self.paths)
             msg = (f'Auto schedule ON (live stage {schedule.describe()}; standby otherwise). '
@@ -290,7 +297,7 @@ class Control:
         else:
             msg = VIEW_MESSAGES[command]
         if ended:
-            msg = f"Private rehearsal {ended} finished (recording kept). " + msg
+            msg = self.ended_note(ended, "Private rehearsal") + " " + msg
         return msg
 
     def rehearse_public(self, minutes: float) -> str:
@@ -300,21 +307,21 @@ class Control:
         update_state(self.paths, desired=self._live_desired(st), view="rehearse", view_until=until_ts,
                      manual_set_start_epoch=self.clock(), private=None, private_rehearsal=None)
         self.audit("rehearse", public=True, minutes=minutes, until_epoch=round(until_ts, 1),
-                   **({"ended_session": ended} if ended else {}))
+                   **({"ended_session": ended["id"]} if ended else {}))
         until_str = box2_sessions.local_time(until_ts, "%I:%M %p").lstrip("0")
-        return (f'PUBLIC REHEARSAL until {until_str}: the stage camera and microphone are ON AIR to Twitch '
+        return ((self.ended_note(ended, "Private rehearsal") + " " if ended else "") +
+                f'PUBLIC REHEARSAL until {until_str}: the stage camera and microphone are ON AIR to Twitch '
                 '(background music quiet). For a rehearsal that is NOT broadcast, use '
                 '"box2-stream rehearse --private". Run "box2-stream done" when finished.')
 
-    def _end_rehearsal_for_view_change(self, command: str) -> Optional[str]:
+    def _end_rehearsal_for_view_change(self, command: str) -> Optional[Dict[str, Any]]:
         st = read_state(self.paths)
         req = active_request(st)
         if not req or req[0] != box2_sessions.KIND_PRIVATE_REHEARSAL:
             return None
         sid = req[1]
         update_state(self.paths, private_rehearsal=None)
-        self._await_or_finish(sid, reason=f"operator changed mode ({command})")
-        return sid
+        return self._await_or_finish(sid, reason=f"operator changed mode ({command})") or {"id": sid}
 
     # ----- private rehearsal ---------------------------------------------------------------------
     def rehearsal_start(self, minutes: Optional[float] = None, title: str = "", guest_consent: str = "") -> Tuple[Dict[str, Any], str]:
@@ -355,8 +362,8 @@ class Control:
         self.audit("rehearse", private=True, session_id=session["id"], minutes=minutes, subject=subject,
                    **({"consent_ref": consent} if consent else {}))
         until_str = box2_sessions.local_time(until, "%I:%M %p").lstrip("0")
-        msg = (f"PRIVATE REHEARSAL {session['id']} until {until_str}: the stage camera and microphone are recorded "
-               "ON THIS DEVICE ONLY" + (" and transcribed" if policy.session_transcription else "") +
+        msg = (f"PRIVATE REHEARSAL {session['id']} until {until_str}: the stage camera's picture and sound are "
+               "recorded ON THIS DEVICE ONLY" + (" and transcribed" if policy.session_transcription else "") +
                ". Nothing from the room goes on air; Twitch keeps showing house programming. "
                "Finish: \"box2-stream finish\"; cancel: \"box2-stream cancel\".")
         if not service_alive(self.paths):
@@ -400,6 +407,9 @@ class Control:
         after = {"standby": "Standby (wall sign) is on air.", "auto": "Following the nightly schedule.",
                  "private": "Private room: no room camera or microphone."}[then] \
             if kind == box2_sessions.KIND_PRIVATE_REHEARSAL else "The public stage continues."
+        if s["state"] == box2_sessions.FAILED:
+            return s, (f"{self.ended_note(s, 'Session')} {after} "
+                       f"\"box2-stream sessions show {sid}\" lists what happened.")
         return s, (f"Finished {sid}: {box2_sessions.hms(summary['recorded_s'])} recorded in {summary['segments']} "
                    f"segment(s); transcript {summary['transcript_state']}. {after} "
                    f"Keep it with \"box2-stream save {sid}\".")
@@ -462,8 +472,8 @@ class Control:
         update_state(self.paths, public_recording={"session_id": session["id"], "started_epoch": now,
                                                    "authorized_by": self.operator, "origin": self.origin})
         self.audit("record_start", session_id=session["id"])
-        return session, (f"RECORDING public performance {session['id']} (clean camera and microphone, on this "
-                         "device). It stops with \"box2-stream record stop\" or when the public mode ends.")
+        return session, (f"RECORDING public performance {session['id']} (the stage camera's own picture "
+                         "and sound, without overlays, on this device). It stops with \"box2-stream record stop\" or when the public mode ends.")
 
     def record_stop(self) -> Tuple[Dict[str, Any], str]:
         st = read_state(self.paths)
@@ -481,8 +491,8 @@ class Control:
                 update_state(self.paths, public_recording=None)
             else:
                 update_state(self.paths, private_rehearsal=None)
-            s = self._await_or_finish(req[1], "restore standby")
-            notes.append(f"Session {req[1]} finished (kept; transcript {s.get('transcript_state', '?')}).")
+            s = self._await_or_finish(req[1], "restore standby") or {"id": req[1]}
+            notes.append(self.ended_note(s))
         msg = self.set_view("standby", quiet_audit=True)
         self.audit("restore-standby", **({"ended_session": req[1]} if req else {}))
         return " ".join(notes + [msg])

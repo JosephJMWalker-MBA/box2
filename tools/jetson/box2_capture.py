@@ -242,6 +242,8 @@ class CaptureController:
         self._failures = 0
         self._next_start = 0.0
         self._transcribers: Dict[str, Any] = {}
+        self._deferred: List[str] = []             # sessions waiting for the one transcription slot
+        self._next_purge = 0.0
         self._last_launch: Dict[str, float] = {}
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -306,6 +308,7 @@ class CaptureController:
             self._ensure_recording(req, decision, policy, now)
         self._close_orphans(req, now)
         self._tend_transcription(now)
+        self._purge_cancelled(now)
         self._write_status(req[1] if (req and authorized) else None, recording=self.recorder is not None
                            and self.recorder.running)
 
@@ -551,6 +554,13 @@ class CaptureController:
             return
         if not force and now - self._last_launch.get(sid, 0.0) < 20.0:
             return
+        if any(getattr(p, "poll", lambda: None)() is None for k, p in self._transcribers.items() if k != sid):
+            # One transcription at a time: the speech model shares the CPU with the broadcast encoder.
+            if sid not in self._deferred:
+                self._deferred.append(sid)
+            return
+        if sid in self._deferred:
+            self._deferred.remove(sid)
         self._last_launch[sid] = now
         try:
             self._transcribers[sid] = self.transcribe_launcher(sid)
@@ -565,6 +575,22 @@ class CaptureController:
                 self.store.refresh_transcript_state(sid)
                 if self.store.pending_asr_segments(sid):
                     self._maybe_transcribe(sid, now)
+        if self._deferred and not any(getattr(p, "poll", lambda: None)() is None for p in self._transcribers.values()):
+            nxt = self._deferred[0]
+            self._maybe_transcribe(nxt, now, force=True)
+            if nxt in self._deferred:
+                self._deferred.remove(nxt)  # nothing left to transcribe there (or it cannot run): next one
+
+    def _purge_cancelled(self, now: float) -> None:
+        """Cancelled sessions are removed once their retention has passed (checked hourly)."""
+        if now < self._next_purge:
+            return
+        self._next_purge = now + 3600.0
+        hours = self.settings["cancelled_retention_hours"]
+        purged = self.store.purge_cancelled(hours * 3600.0, now=now)
+        if purged:
+            self.audit.record("sessions_purged", sessions=purged, retention_hours=hours)
+            self.log(f"capture: removed {len(purged)} cancelled session(s) older than {hours:g} hours")
 
     # ----- status --------------------------------------------------------------------------------
     def _write_status(self, sid: Optional[str], recording: bool) -> None:

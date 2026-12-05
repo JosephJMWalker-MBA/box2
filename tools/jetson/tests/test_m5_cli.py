@@ -93,7 +93,7 @@ class CliTests(unittest.TestCase):
         self.cli("rehearse", "--private", "15")
         out = self.cli("stage")
         self.assertIn("Private rehearsal", out.stdout)
-        self.assertIn("finished (recording kept)", out.stdout)
+        self.assertIn("NOTHING WAS RECORDED", out.stdout, "no service ran, so nothing was captured")
         self.assertEqual(self.mode()["mode"], "public_stage")
         self.assertNotIn("private_rehearsal", self.home.state())
 
@@ -106,7 +106,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("public mode", self.cli("record", "start", ok=False).stderr)
         self.cli("stage")
         self.assertIn("RECORDING public performance", self.cli("record", "start", "--title", "late").stdout)
-        self.assertIn("Finished", self.cli("record", "stop").stdout)
+        self.assertIn("NOTHING WAS RECORDED", self.cli("record", "stop").stdout)
         self.assertIn("STANDBY", self.cli("restore-standby").stdout)
         self.assertEqual(self.mode()["mode"], "standby")
 

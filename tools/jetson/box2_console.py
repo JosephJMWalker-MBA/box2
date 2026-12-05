@@ -603,7 +603,7 @@ class ConsoleApp:
             minutes = esc(int(box2_control.session_settings(self.paths.cfg())["default_minutes"]))
             session_html = (
                 "<section id=\"start\" class=\"card\"><h2>Private rehearsal</h2>"
-                "<p class=\"muted\">Records the stage camera and microphone on this device only, with a transcript. "
+                "<p class=\"muted\">Records the stage camera's picture and sound on this device only, with a transcript. "
                 "Twitch keeps showing house programming; nothing from the room goes on air.</p>"
                 f"<form method=\"post\" action=\"/action/rehearse-private\">{hidden}"
                 f"<label for=\"minutes\">Minutes</label><input id=\"minutes\" name=\"minutes\" type=\"number\" "

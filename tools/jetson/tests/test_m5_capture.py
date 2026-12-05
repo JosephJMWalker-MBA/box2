@@ -259,6 +259,53 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("public_recording_ended", [a["event"] for a in self.home.audit_events()])
         self.assert_media_intact(sid)
 
+    def test_one_transcription_at_a_time_and_hourly_purge_of_cancelled_sessions(self):
+        ctl = self.controller()
+        store = self.home.store()
+        sids = []
+        for i in range(4):
+            s = store.create_session(bs.KIND_PRIVATE_REHEARSAL, title=f"take {i}")
+            store.mark_recording(s["id"])
+            shutil.copyfile(self.short, store.media_dir(s) / "seg-00000.mp4")
+            store.add_segment(s["id"], 0, "seg-00000.mp4", 0.0, 3.0)
+            store.finish(s["id"], "test")
+            sids.append(s["id"])
+
+        class Proc:
+            rc = None
+
+            def poll(self):
+                return self.rc
+
+        procs = {}
+        ctl.transcribe_launcher = lambda sid: procs.setdefault(sid, Proc())
+        now = time.time()
+        for sid in sids[:3]:
+            ctl._maybe_transcribe(sid, now, force=True)
+        self.assertEqual(list(procs), sids[:1], "the others wait for the one transcription slot")
+        ctl._tend_transcription(now + 1)
+        self.assertEqual(list(procs), sids[:1])
+        procs[sids[0]].rc = 0
+        ctl._tend_transcription(now + 2)
+        self.assertEqual(list(procs), sids[:2], "the next waiting session starts when the slot frees")
+        procs[sids[1]].rc = 0
+        ctl._tend_transcription(now + 3)
+        self.assertEqual(list(procs), sids[:3], "then the last one")
+
+        store.cancel(sids[0], now=now - 30 * 3600)   # cancelled 30 hours ago
+        store.cancel(sids[3], now=now - 3600)        # cancelled an hour ago
+        store.save(sids[1])
+        ctl._next_purge = now + 10                   # a check has just run
+        ctl._purge_cancelled(now)
+        self.assertIsNotNone(store.get(sids[0]), "checked at most hourly")
+        ctl._purge_cancelled(now + 11)
+        self.assertIsNone(store.get(sids[0]), "removed after the 24-hour retention")
+        self.assertEqual(store.require(sids[3])["state"], bs.CANCELLED, "still restorable within the retention")
+        self.assertEqual(store.require(sids[1])["state"], bs.SAVED)
+        self.assertEqual(store.require(sids[2])["state"], bs.FINISHED, "finished sessions are never purged")
+        purges = [a for a in self.home.audit_events() if a["event"] == "sessions_purged"]
+        self.assertEqual([p["sessions"] for p in purges], [[sids[0]]])
+
     def test_recorder_command_and_error_text(self):
         rec = box2_capture.SessionRecorder(self.home.root / "m", "http://192.0.2.10/flv?token=hunter2", run=3,
                                            first_seq=7, segment_seconds=60, ffmpeg=sup.FFMPEG, secrets=["hunter2"])

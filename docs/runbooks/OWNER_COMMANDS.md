@@ -1,0 +1,628 @@
+# BOX2 owner command reference (M5)
+
+This is the complete set of commands for running BOX2 at the Jetson. You do not need a development agent,
+this repository's history or any other document to use it.
+
+**Status.** These commands belong to the M5 version on branch `claude/practical-gates-mq8k03`.
+The Jetson runs them only after that version has been installed (`DEPLOYMENT_M5.md`), and installing it
+needs your separate authorization. Until then the Jetson keeps its current version. That version has no
+private rehearsal, sessions or Director Console.
+
+**How this page is checked.** `tools/jetson/tests/test_owner_commands_doc.py` reads this file and does
+the following:
+
+1. It installs the program into a temporary home with `install_service.sh`.
+2. It runs every command marked as runnable, in the order shown, as `python3 ~/box2-stream/box2_stream.py …`.
+3. It checks that each command succeeds, or that it refuses when this page says it refuses.
+
+Commands that need the real camera, a person or a network (the console server, SSH, copying files off
+the device) are checked for spelling against the program's command list instead. The test does not show
+that the camera records. The capture tests and `capture-selftest` show that.
+
+---
+
+## 0. Before you start
+
+Log in to the Jetson (keyboard or SSH). Every command on this page is written as `box2-stream <command>`.
+It stands for:
+
+```
+python3 ~/box2-stream/box2_stream.py <command>
+```
+
+To type the short form, add the short name once. This is optional and only changes your own shell:
+
+<!-- verify: syntax -->
+```bash
+echo "alias box2-stream='python3 ~/box2-stream/box2_stream.py'" >> ~/.bashrc && source ~/.bashrc
+```
+
+**Rules every command follows:**
+
+- **Exit status 0 means done.** Status `2` means refused, and the message starts with `Refused:` and
+  says why. **A refused command changes nothing.**
+- A change takes effect within about half a second. The stream does not drop.
+- Every change is written to `~/box2-stream/audit.jsonl` with the time and the command.
+- No command prints a password, stream key or network address.
+
+## 1. The short card
+
+| You want to… | Command |
+|---|---|
+| see what is on air and what is allowed | `box2-stream mode` |
+| rehearse **without** going on air | `box2-stream rehearse --private 45 --title "new closer"` |
+| stop that rehearsal and keep it | `box2-stream finish` |
+| stop it and throw it away | `box2-stream cancel` |
+| rehearse **on air** | `box2-stream rehearse --public 30` |
+| record a public set | `box2-stream record start` … `box2-stream record stop` |
+| get back to the wall sign, whatever is happening | `box2-stream restore-standby` |
+| follow the nightly schedule again | `box2-stream auto` |
+| nothing from the room at all, now | `box2-stream private` |
+| read what was said | `box2-stream transcript last` |
+| find a line | `box2-stream search airline food` |
+| take a session off the device | `box2-stream export ID --zip` |
+| keep the last half hour of the broadcast | `box2-stream preserve 30` |
+
+`ID` is a session id such as `20261205-214501-pr-3f9a`. Instead of the full id you can type any part of
+it that matches only one session (`3f9a`), or `last` for the newest session with something recorded in it.
+
+## 2. What is happening now
+
+<!-- verify: run -->
+```bash
+box2-stream mode
+```
+Shows the following:
+
+- the operating mode (`standby`, `private`, `private_rehearsal`, `public_stage`, `public_rehearsal`,
+  `off`) and why it is in force;
+- what the mode allows: `room_video`, `room_audio`, `session_capture`, `session_transcription` and others;
+- what is on air;
+- the active session, and whether it is recording;
+- the next live window;
+- the free disk space for sessions.
+
+<!-- verify: run -->
+```bash
+box2-stream session
+```
+One line about the active rehearsal or recording: `RECORDING` or `NOT RECORDING`, time elapsed, time
+left, minutes recorded, and the transcript state. It also says what is on air: `house programming only`
+during a private rehearsal.
+
+<!-- verify: run -->
+```bash
+box2-stream status
+```
+The stream service's own report: live or not, the view, the audio mix and the clip buffer.
+
+<!-- verify: run -->
+```bash
+box2-stream audit 20
+```
+The last 20 audit entries: mode changes, permission changes, every command, and every session start and
+end.
+
+## 3. Operating modes
+
+| Mode | Started by | On air | Room camera and microphone used for |
+|---|---|---|---|
+| **Standby** | `auto` outside 9 PM–2 AM, `standby` | wall sign, music, ticker, overlays | camera framed on the wall sign; microphone off |
+| **Private room** | `private` | BOX 2 card, music, ticker | nothing: neither is opened |
+| **Private rehearsal** | `rehearse --private` | BOX 2 card, music, ticker, as in the private room | recording and transcription **on this device only** |
+| **Public stage** | `auto` 9 PM–2 AM, `stage`, `showtime` | stage camera and microphone | broadcast; recording only with `record start` |
+| **Public rehearsal** | `rehearse --public` | stage camera and microphone | broadcast; recording only with `record start` |
+| **Off** | `off` | nothing | nothing |
+
+Full detail: `docs/runbooks/OPERATING_MODES.md`.
+
+<!-- verify: run -->
+```bash
+box2-stream auto
+```
+Follow the schedule: the public stage from 9 PM to 2 AM (New York time), standby otherwise.
+
+<!-- verify: run -->
+```bash
+box2-stream standby
+```
+House programming now, until `auto`.
+
+<!-- verify: run -->
+```bash
+box2-stream private
+```
+Stop using the room camera and microphone now. Music, ticker and the parking-lot picture stay on air.
+Private mode never ends on a timer.
+
+**The service does not control the NVR.** If the NVR, a camera's SD card or a cloud plan records the
+room by itself, it keeps recording. Check those in the Reolink app, then record that you checked:
+
+<!-- verify: run -->
+```bash
+box2-stream nvr-ack
+```
+
+<!-- verify: run -->
+```bash
+box2-stream stage
+```
+Public stage now, until `auto`. `box2-stream showtime` does the same and turns the music on.
+
+<!-- verify: run -->
+```bash
+box2-stream select left
+```
+When two people are framed, the camera holds a wide shot until you choose `left`, `right`, `center` or
+`largest`. The choice applies once.
+
+<!-- verify: run -->
+```bash
+box2-stream off
+box2-stream on
+```
+`off` stops the stream. `on` starts it again and follows the schedule.
+
+## 4. Private rehearsal (recorded here, never broadcast)
+
+<!-- verify: run -->
+```bash
+box2-stream rehearse --private 45 --title "new closer"
+```
+
+- The stage camera's picture and sound are recorded **on this device only**, and transcribed.
+- Twitch shows house programming: the BOX 2 card, music and ticker. **Nothing from the room goes on air.**
+- The rehearsal ends after 45 minutes. Without a number it lasts 60 minutes; the most is 240.
+- When the time is up, the recording is finished and kept, and standby returns by itself.
+
+The command refuses, and changes nothing, in these cases:
+
+- a rehearsal or recording is already running;
+- the stream is `off`;
+- private rehearsal is switched off in `config.json`;
+- there is not enough disk space (4 GB by default).
+
+If the stream service is not running, the command says so: the request stands, and recording starts when
+the service runs.
+
+<!-- verify: refuses -->
+```bash
+box2-stream rehearse 30
+```
+**Refused on purpose.** A bare `rehearse` does not say whether you mean on air or not, so nothing happens.
+Always write `--private` or `--public`.
+
+**While it runs:**
+
+<!-- verify: run -->
+```bash
+box2-stream session
+```
+
+**End it and keep it:**
+
+<!-- verify: run -->
+```bash
+box2-stream finish
+```
+After a private rehearsal, standby goes on air. To go somewhere else, use `--then auto` (the schedule) or
+`--then private` (the private room):
+
+<!-- verify: syntax -->
+```bash
+box2-stream finish --then private
+```
+
+**Keep it for good:**
+
+- A finished session stays until you delete it, but marking it saved protects it from `sessions purge`.
+- With no ID, `save` saves the newest finished session.
+
+<!-- verify: run -->
+```bash
+box2-stream save --title "new closer, take 2" --note "tag lands better slower"
+```
+
+**Someone else's material.** A guest's rehearsal is only recorded with a consent reference: the number of
+a signed form, for example. The reference stays on this device and is never exported.
+
+<!-- verify: run -->
+```bash
+box2-stream rehearse --private 30 --guest-consent "form 2026-12-05 #3" --title "guest: Sam"
+```
+
+**Throw it away instead:**
+
+<!-- verify: run -->
+```bash
+box2-stream cancel
+```
+Cancel ends the rehearsal and marks it cancelled. The service removes it, media included, once 24 hours
+have passed. Until then you can bring it back:
+
+<!-- verify: syntax -->
+```bash
+box2-stream sessions restore 20261205-214501-pr-3f9a
+```
+
+**Any mode command ends a private rehearsal.** `stage`, `standby`, `private`, `auto` and
+`rehearse --public` all end it first, and keep its recording.
+
+## 5. Public rehearsal and public recording
+
+<!-- verify: run -->
+```bash
+box2-stream rehearse --public 30
+```
+**On air.** The stage camera and microphone go to Twitch for 30 minutes (background music quiet), then the
+schedule resumes. End it early with `box2-stream auto`.
+
+<!-- verify: run -->
+```bash
+box2-stream record start --title "late show"
+```
+<!-- verify: run -->
+```bash
+box2-stream record stop
+```
+
+- `record start` records the stage camera's own picture and sound, without overlays, as a
+  public-performance session on this device.
+- It works only in a public mode. When the public mode ends (2 AM, `standby`, `private`, and so on), the
+  recording stops and is kept.
+
+## 6. Back to standby, and the schedule
+
+<!-- verify: run -->
+```bash
+box2-stream restore-standby
+```
+This ends whatever is running: a private rehearsal, a public recording, a manual stage or a public
+rehearsal. Recordings are kept. Then it puts standby on air. **Use it whenever you are unsure.**
+
+<!-- verify: refuses -->
+```bash
+box2-stream record start
+```
+Refused in standby. Nothing from the room is on air, so there is nothing public to record. Use
+`rehearse --private`.
+
+<!-- verify: run -->
+```bash
+box2-stream auto
+```
+Back to the schedule: 9 PM to 2 AM public stage on show nights, standby otherwise. The nights, times and
+exceptions are in `config.json` (`show_schedule`). See `OPERATING_MODES.md`, "Schedule".
+
+## 7. Reviewing sessions
+
+<!-- verify: run -->
+```bash
+box2-stream sessions
+box2-stream sessions --all
+```
+
+- `sessions` lists the sessions, newest first, with their state, length and transcript state.
+- `--all` also lists cancelled ones, and failed ones (nothing was recorded; `sessions show ID` says why).
+
+<!-- verify: run -->
+```bash
+box2-stream sessions show last
+```
+The full record: segments with their offsets and hashes, transcript runs, events (gaps, disk, errors)
+and highlights. Add `--json` for the raw data.
+
+**The two transcript layers** are kept apart:
+
+- **Original:** what the speech recognizer produced, exactly. It is never edited.
+- **Filtered:** the same lines passed through the public caption filter.
+
+<!-- verify: run -->
+```bash
+box2-stream transcript last
+box2-stream transcript last --format srt
+box2-stream transcript last --filtered
+```
+
+- Each line of the plain format is `[m:ss] text`, timed from the start of the session.
+- `--format srt` or `--format vtt` gives a subtitle file. `--format jsonl` gives the raw observations,
+  original layer only.
+
+<!-- verify: run -->
+```bash
+box2-stream search airline food
+```
+Searches the original transcripts of every session. Each hit is printed as `ID  m:ss  text`.
+
+<!-- verify: run -->
+```bash
+box2-stream highlight last 0:15 0:42 "airline food tag" --note "slow down here"
+box2-stream highlights last
+```
+Highlights are your own marks. They never change a transcript. Remove one with
+`box2-stream highlight last --remove 1`.
+
+**Transcription** runs by itself, at low priority and one session at a time: while a session records,
+and after it ends. To run it again by hand:
+
+<!-- verify: syntax -->
+```bash
+box2-stream transcribe last
+box2-stream transcribe last --retry-failed
+```
+
+- `--retry-failed` tries again the segments that failed.
+- Each run adds new original rows. It never replaces earlier ones.
+- The transcript state can be:
+
+| State | Meaning |
+|---|---|
+| `pending` | not run yet |
+| `running` | in progress |
+| `complete` | done |
+| `partial` | some segments failed |
+| `failed` | every segment failed |
+| `unavailable` | no speech model on this device, or transcription switched off |
+| `none` | nothing to transcribe |
+| `disabled` | transcription was switched off when the session started |
+
+**In a browser:** the Director Console (section 10) shows the same sessions. It also plays the media with
+the transcript beside it, and clicking a line jumps to it.
+
+## 8. Taking a session off the device (export)
+
+<!-- verify: run -->
+```bash
+box2-stream export 20261205-214501-pr-3f9a --dest ~/box2-exports
+box2-stream verify-export ~/box2-exports/20261205-214501-pr-3f9a
+```
+
+- `export` writes one folder: the media, both transcript layers (as text, SRT, VTT and JSON lines), the
+  highlights, the events and a manifest. A `SHA256SUMS` file covers all of them.
+- `--zip` delivers the same folder as a single `<ID>.zip` file instead. `--no-media` leaves the video out.
+- An earlier export is never overwritten: the next export of the same session is named `<ID>-2`.
+- Without `--dest` the folder goes next to the sessions folder: `/mnt/ssd/box2-exports` on the Jetson.
+- `verify-export` checks every file again.
+
+The format is described in `docs/design/SESSION_EXPORT_FORMAT.md`. Any program can read it, and BOX2 is
+not needed to open it.
+
+<!-- verify: run -->
+```bash
+box2-stream export 20261205-214501-pr-3f9a --dest ~/box2-exports --zip --no-media
+```
+
+To check a copy on another computer, then copy it there from that computer:
+
+<!-- verify: syntax -->
+```bash
+cd 20261205-214501-pr-3f9a && sha256sum -c SHA256SUMS
+```
+<!-- verify: syntax -->
+```bash
+scp -r jetson:/mnt/ssd/box2-exports/20261205-214501-pr-3f9a ~/Desktop/
+```
+
+An export records when this device captured the media. It does **not** prove who wrote the material, that
+this was its first performance, or that anyone copied it.
+
+## 9. Keeping earlier material (preservation)
+
+The broadcast ring buffer keeps roughly the last 12 hours of what went on air, then overwrites it. To
+keep part of it as a session that never expires:
+
+<!-- verify: run -->
+```bash
+box2-stream preserve 30 --title "Friday late set"
+```
+
+- This keeps the last 30 minutes. For an earlier window, add `--ending-minutes-ago`. For example,
+  `preserve 20 --ending-minutes-ago 90` keeps 20 minutes that ended an hour and a half ago.
+- The ring holds **the broadcast**: the picture and sound that were on air, with overlays. It never holds
+  private-room or private-rehearsal media, because none of that goes on air.
+- The session records which modes were on air during the window, taken from the audit log.
+- If the window starts before the audit log does (for example, just after the first M5 installation),
+  the command refuses. Add `--accept-unaudited` only if you know that window was authorized. That
+  confirmation is recorded.
+
+<!-- verify: run -->
+```bash
+box2-stream import-clips
+```
+Registers the clips saved earlier with `box2-stream clip` as sessions, so they can be searched, reviewed
+and exported. The files stay where they are, unchanged. A clip's `.srt` captions become its filtered
+layer.
+
+## 10. The Director Console (phone or laptop)
+
+The console is a web page for the same controls:
+
+- the mode, the session timers, and recording and transcription status;
+- start, finish, save and cancel a rehearsal;
+- return to standby or to the schedule;
+- the session archive, with playback, transcript, search, highlights and export.
+
+It needs a password. Only one person signs in, as `owner`.
+
+**Set or change the password** (at least 10 characters). Changing it signs out every browser:
+
+<!-- verify: syntax -->
+```bash
+box2-stream console-password
+```
+
+**Run it.** By default it listens only on the Jetson itself (`127.0.0.1:8765`). Stop it with Ctrl-C.
+
+<!-- verify: syntax -->
+```bash
+box2-stream console
+```
+
+**Reach it from a laptop** without opening anything to the network. Use an SSH tunnel, then open
+`http://localhost:8765/` on the laptop:
+
+<!-- verify: syntax -->
+```bash
+ssh -L 8765:127.0.0.1:8765 jetson
+```
+
+**Reach it from a phone on the venue network.** This needs an encrypted connection. Make a certificate once:
+
+<!-- verify: syntax -->
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=box2-console" -keyout ~/box2-stream/console-key.pem -out ~/box2-stream/console-cert.pem && chmod 600 ~/box2-stream/console-key.pem
+```
+
+Then add this to `~/box2-stream/config.json`:
+
+```json
+"console": {"bind": "0.0.0.0", "port": 8765,
+            "tls_cert": "~/box2-stream/console-cert.pem", "tls_key": "~/box2-stream/console-key.pem"}
+```
+
+- Open `https://<the Jetson's address>:8765/`. The phone warns once about the self-made certificate.
+- Reaching it by a name other than its address or the Jetson's own hostname? Add that name to
+  `"allowed_hosts"`.
+- The console refuses to listen on the network without a certificate, unless you set
+  `"allow_insecure_lan": true`. That sends the password unencrypted.
+
+**Behaviour you should know:**
+
+- Five wrong passwords from one address lock that address out for 15 minutes.
+- A sign-in ends after 30 minutes idle or 12 hours in all.
+- Restarting the console signs everyone out.
+
+**Keep it running after you log out (optional).** `install_service.sh` copies
+`~/box2-stream/box2-console.service` but never enables it. Enabling it is your decision:
+
+<!-- verify: syntax -->
+```bash
+cp ~/box2-stream/box2-console.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now box2-console.service
+```
+
+## 11. Health checks (safe at any time; they change nothing)
+
+<!-- verify: run -->
+```bash
+box2-stream preflight
+```
+This checks the installation and settings without touching the camera, NVR or Twitch. It covers
+Python, ffmpeg, the config keys and permissions, the schedule, the storage, the session settings and the
+speech model.
+
+- Each line is `PASS`, `INFO`, `WARN` or `FAIL`. The last line is the verdict.
+- Add `--json` for machine-readable output.
+
+<!-- verify: run -->
+```bash
+box2-stream dry-run --seconds 20 --view private-rehearsal
+```
+
+- This runs the whole broadcast pipeline, and the session recorder beside it, on a synthetic test
+  picture. It writes to a temporary folder and deletes it.
+- It reports `"result": "PASS"` and `"room_camera_opens": 0`, and the session reports at least one
+  segment.
+- The views `stage`, `privacy` and `private` also work.
+- It uses about one CPU core. Run it outside show hours.
+
+<!-- verify: run -->
+```bash
+box2-stream capture-selftest --seconds 8
+```
+This runs the real session recorder on a synthetic camera in a temporary folder: record, finish, return
+to standby, check the media and export. It ends with `capture self-test: PASS`.
+
+<!-- verify: syntax -->
+```bash
+box2-stream capture-selftest --asr
+```
+Also loads the speech model from disk, never from the network. If that check fails, the model is
+missing; see section 12.
+
+## 12. When something goes wrong
+
+| What you see | What it means | What to do |
+|---|---|---|
+| Unsure what is on air | — | `box2-stream restore-standby`, then `box2-stream mode` |
+| Room must be off air **and** not acquired, now | — | `box2-stream private`. If in doubt, `box2-stream off` stops the stream. |
+| `session` says `NOT RECORDING (stream service not attached)` | the service is stopped or restarting | `systemctl --user status box2-stream.service --no-pager`. Recording starts when it runs. |
+| Session marked `interrupted` | the camera feed dropped or the service restarted during it | Nothing is lost. The recording continues in new segments, and `sessions show ID` lists the gap. |
+| Session `failed` | nothing was recorded (reason in `sessions show ID`) | Usually the service was not running, or disk space was too low to start. |
+| `rehearse --private` refused for disk space | less than 4 GB free | `df -h /mnt/ssd`. Export and delete old sessions, or `sessions purge`. |
+| Rehearsal ended by itself, mode now `private` | disk fell below 1.5 GB during it | The recording up to that point is kept. The room stays private so nothing goes on air unasked. |
+| Transcript `unavailable` | no speech model, or switched off | `box2-stream preflight` (line `session-asr`). Install the model, then `transcribe ID`. |
+| Transcript `partial` or `failed` | some segments could not be transcribed | `box2-stream transcribe ID --retry-failed`. The media is unaffected. |
+| Console: "Too many failed sign-ins" | five wrong passwords | Wait 15 minutes, or run `box2-stream console-password` at the Jetson. |
+| Forgot the console password | — | `box2-stream console-password` sets a new one. |
+
+**Speech model.** Session transcription and live captions share one local model folder,
+`/mnt/ssd/models/box2-asr` (`base.en` by default). Nothing is ever downloaded during a show:
+`asr_allow_download` is `false`. If the live captions already work on the Jetson, the model is already
+there.
+
+## 13. Deleting
+
+<!-- verify: refuses -->
+```bash
+box2-stream sessions delete 20261205-214501-pr-3f9a
+```
+Refused without confirmation. **Deleting is permanent:** the media, both transcript layers and the
+highlights all go. To confirm, type the full id twice:
+
+<!-- verify: run -->
+```bash
+box2-stream sessions delete 20261205-214501-pr-3f9a --confirm 20261205-214501-pr-3f9a
+```
+
+<!-- verify: run -->
+```bash
+box2-stream sessions purge
+```
+This removes cancelled sessions older than the retention time (24 hours): their media, transcripts and
+records. The service does the same by itself once an hour. Saved and finished sessions are never purged.
+
+## 14. Where things are
+
+| What | Where |
+|---|---|
+| Program | `~/box2-stream/` (`box2_stream.py` and the modules beside it) |
+| Settings | `~/box2-stream/config.json` (mode 600). Sections `sessions`, `private_rehearsal`, `console` |
+| Current mode request | `~/box2-stream/state.json` |
+| Audit log | `~/box2-stream/audit.jsonl` |
+| Console password hash | `~/box2-stream/console_auth.json` (mode 600) |
+| Sessions (media and database) | `/mnt/ssd/box2-sessions/`. `sessions.db` is the index; each session has a folder. |
+| Exports (default) | `/mnt/ssd/box2-exports/` |
+| Broadcast ring buffer and saved clips | `/mnt/ssd/box2-clips/` |
+| Service | `systemctl --user status box2-stream.service` |
+
+**Settings and their defaults:**
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `private_rehearsal.enabled` | `true` | `false` refuses every private rehearsal |
+| `private_rehearsal.max_minutes` | `240` | the longest a rehearsal may run |
+| `private_rehearsal.default_minutes` | `60` | the length when no number is given |
+| `sessions.dir` | `/mnt/ssd/box2-sessions` | where sessions are stored |
+| `sessions.min_free_gb_to_start` | `4` | free disk space needed to start a session |
+| `sessions.stop_free_gb` | `1.5` | a session stops below this |
+| `sessions.segment_seconds` | `60` | length of each media file |
+| `sessions.source_stream` | `sub` | `main` records the camera's full-resolution stream |
+| `sessions.transcription` | `true` | `false` turns transcription off |
+| `sessions.public_capture` | `true` | `false` refuses `record start` |
+| `sessions.asr_engine` | `faster-whisper` | `none` turns transcription off |
+| `sessions.asr_model` | `base.en` | the speech model name |
+| `sessions.cancelled_retention_hours` | `24` | how long cancelled media is kept |
+
+The service reads `config.json` when it starts. A change takes effect after
+`systemctl --user restart box2-stream.service`, which interrupts the broadcast briefly; do it outside show
+hours.
+
+## 15. What these commands do not do
+
+- **They do not control the NVR, camera SD cards or cloud recording.** Check those yourself
+  (`nvr-ack`).
+- **They do not send anything off the device.** There are no uploads, and Big Joke is not connected.
+  Exports stay where you put them.
+- **Session audio is the camera's audio channel** (from the NVR), not the stage USB microphone, which the
+  broadcast mixer uses exclusively.
+- **Transcript times are accurate to about half a second.** They are not frame-accurate edit points.

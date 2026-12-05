@@ -1,5 +1,9 @@
 # Deploying M1 + M2 to the Jetson (awaiting owner authorization)
 
+> **M5 update (2026-12-05):** M1, M2 and M5 now go to production together. Follow
+> `DEPLOYMENT_M5.md`: one command (`tools/deploy/owner_stage_and_collect.py`) replaces stages 0 and 1
+> below. Stages 3–6 here still apply, with the M5 additions listed there.
+
 **Status: not authorized and not run.** This runbook describes the steps once the owner authorizes a
 production deployment. Nothing in it has been run on the Jetson. No development agent is needed: the
 owner runs each step at the Jetson (keyboard or SSH).
@@ -176,7 +180,8 @@ Full list: `docs/runbooks/OPERATING_MODES.md`, "What changed". The ones the owne
 - **Two people framed:** the camera holds a wide shot until `box2-stream select left|right|center|largest`.
 - **`ticker.json` no longer changes microphone privacy.**
 - **New commands:** `private`, `nvr-ack`, `select`, `mode`, `audit`.
-- **`rehearse` is labelled PUBLIC:** it goes on air. Private rehearsal recording is M5.
+- **`rehearse` needs `--public` (on air) or `--private` (M5: recorded on this device, never broadcast).**
+  A bare `rehearse` is refused.
 - **Starting in PRIVATE:** if the service starts in PRIVATE, the stage uses the sub stream until the next
   restart outside PRIVATE.
 

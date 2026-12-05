@@ -506,6 +506,9 @@ class ArchiveTests(unittest.TestCase):
         z = box2_archive.export_session(self.store, s["id"], self.home.root / "exports", make_zip=True)
         with zipfile.ZipFile(z) as zf:
             self.assertIn(f"{z.stem}/manifest.json", zf.namelist())
+        z2 = box2_archive.export_session(self.store, s["id"], self.home.root / "exports", make_zip=True)
+        self.assertNotEqual(z2, z, "a later zip export never overwrites an earlier one")
+        self.assertTrue(z.exists() and z2.exists())
         active = self.store.create_session(bs.KIND_PRIVATE_REHEARSAL)
         with self.assertRaises(box2_control.CommandError):
             box2_archive.export_session(self.store, active["id"], self.home.root / "exports")

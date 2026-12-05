@@ -293,7 +293,7 @@ def export_session(store: "box2_sessions.SessionStore", session_id: str, dest_di
     dest_dir.mkdir(parents=True, exist_ok=True)
     out = dest_dir / session_id
     n = 2
-    while out.exists():
+    while out.exists() or out.with_suffix(".zip").exists():  # never overwrite an earlier export
         out = dest_dir / f"{session_id}-{n}"
         n += 1
     out.mkdir()
