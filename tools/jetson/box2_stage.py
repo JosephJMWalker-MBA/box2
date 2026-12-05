@@ -54,6 +54,7 @@ CUE_TTL_S = 1.5        # a switch-on older than this is dropped by the cue worke
 MIN_TOGGLE_S = 2.0     # the light switches on no sooner than 2 s after its last change (at most 0.5 Hz)
 HEARTBEAT_S = 3.0      # no tick for this long: the cue worker switches everything off
 MAX_SET_S = 60 * 60.0  # no set is ever allotted more than an hour
+BUMPER_S = 10 * 60.0   # a finished performer's post-set promos stay up between sets, at most this long
 
 DEFAULTS: Dict[str, Any] = {
     "allotted_min": 10.0, "presence_s": 3.0, "speech_s": 1.0, "speech_window_s": 4.0, "speech_dbfs": -42.0,
@@ -395,6 +396,9 @@ class StageManager:
         self.ended_reason = ""
         self.restored = False
         self._seq = 0
+        # V6 post-set bumper: whose promos (looked up live, so a withdrawal or a stale line-up removes them)
+        self._bumper_ref: Optional[str] = None
+        self._bumper_until = 0.0
         # detection
         self._present_since: Optional[float] = None
         self._last_present: Optional[float] = None
@@ -476,6 +480,7 @@ class StageManager:
         if e is not None:
             e.state = "on_stage"
         self.ended_reason = ""
+        self._bumper_ref = None  # someone is on stage: the previous performer's bumper ends
         self.audit("stage_timer_started", how=how, allotted_s=self.allotted_s, resumed_from=round(self._frozen, 1))
 
     def _end(self, now: float, reason: str, at: Optional[float] = None) -> None:
@@ -488,6 +493,8 @@ class StageManager:
         e = self._entry(self.current)
         if e is not None and e.state == "on_stage":
             e.state = "done"
+        if e is not None and reason != "cancelled":
+            self._bumper_ref, self._bumper_until = e.ref, self.wall() + BUMPER_S
         self._clear_cues(reason)
         self.audit("stage_set_ended", reason=reason, elapsed_s=round(self._frozen, 1), allotted_s=self.allotted_s)
 
@@ -644,24 +651,37 @@ class StageManager:
 
     # ----- bookings (V6): replace the booking entries, keep walk-ups and everything already in progress
     def sync_bookings(self, rows: List[Dict[str, Any]]) -> int:
+        """Tonight's booked sets from the website line-up (V6, box2_promo.stage_rows): adds new ones, refreshes
+        approved names and promos, and takes a check-in made at the host desk. A set the website marks cancelled
+        (or a no-show) leaves the line-up at once: if it is armed or on stage, that set ends and every cue clears
+        (op_remove). A waiting set that merely drops out of the feed is removed; a set on stage is never ended
+        just because the feed no longer lists it (the host marked it performed, say)."""
         with self._lock:
             now = self.mono()
             incoming = {str(r["ref"]): r for r in rows if isinstance(r, dict) and r.get("ref")}
+            cancelled = {ref for ref, r in incoming.items() if r.get("cancelled") is True}
             for e in self.queue:
-                if e.source == "booking" and e.ref not in incoming and e.state in ("waiting", "checked_in"):
+                if e.source != "booking" or e.state in ("done", "noshow", "removed"):
+                    continue
+                if e.ref in cancelled or (e.ref not in incoming and e.state in ("waiting", "checked_in")):
                     if self.current == e.ref:
                         self.op_remove(now, e.ref)
                     e.state = "removed"
+            incoming = {ref: r for ref, r in incoming.items() if ref not in cancelled}
             known = {e.ref: e for e in self.queue}
             for ref, r in incoming.items():
                 fresh = Entry.from_dict({**r, "source": "booking"})
+                checked_in = r.get("checked_in") is True
                 if ref in known:
                     e = known[ref]
                     e.name, e.promos = fresh.name, fresh.promos
                     if e.state in ("waiting", "checked_in") and self.current != ref:
                         e.allotted_s = fresh.allotted_s
+                    if checked_in and e.state == "waiting":
+                        e.state, e.checked_in_epoch = "checked_in", self.wall()
                 else:
-                    fresh.state = "waiting"
+                    fresh.state = "checked_in" if checked_in else "waiting"
+                    fresh.checked_in_epoch = self.wall() if checked_in else None
                     self.queue.append(fresh)
             self._save()
             return len(incoming)
@@ -767,9 +787,16 @@ class StageManager:
                 state = "wrapup" if el >= self.allotted_s - self.s["wrap_warn_s"] else "performing"
                 return box2_presentation.StageView(state, name, el, self.allotted_s, nxt_name)
             if self.timer == "armed":
-                return box2_presentation.StageView("between", next_performer=name)
-            promos = list(e.promos) if (e is not None and self.timer == "stopped") else []
-            return box2_presentation.StageView("between", next_performer=nxt_name, promos=promos)
+                return box2_presentation.StageView("between", next_performer=name, promos=self._bumper())
+            return box2_presentation.StageView("between", next_performer=nxt_name, promos=self._bumper())
+
+    def _bumper(self) -> List[str]:
+        """The last finished performer's promos: only while current (BUMPER_S), never for a removed entry, and
+        as the latest line-up sync left them (a withdrawn or expired promotion has none)."""
+        if self._bumper_ref is None or self.wall() >= self._bumper_until:
+            return []
+        b = self._entry(self._bumper_ref)
+        return list(b.promos) if b is not None and b.state != "removed" else []
 
     def snapshot(self) -> Dict[str, Any]:
         """For status.json, the console, and the website (counts and opted-in names only; no booking contact)."""

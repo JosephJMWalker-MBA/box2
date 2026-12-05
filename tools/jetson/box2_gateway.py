@@ -718,11 +718,11 @@ class EnvelopeRejected(Exception):
 
 
 def open_envelope(env: Any, keys: Dict[str, bytes], purpose: str, *, now: float, ledger: Optional[Ledger] = None,
-                  audience: str = "box2-jetson", revoked: Iterable[str] = ()) -> Dict[str, Any]:
+                  audience: str = "box2-jetson", revoked: Iterable[str] = (), max_body: int = 16384) -> Dict[str, Any]:
     """Verify and parse. Raises EnvelopeRejected(reason) for: format, key, signature, audience, expired, replay."""
     if not isinstance(env, dict) or not all(isinstance(env.get(k), str) for k in ("kid", "body", "sig")):
         raise EnvelopeRejected("format", "not an envelope")
-    if len(env["body"]) > 16384:
+    if len(env["body"]) > max_body:
         raise EnvelopeRejected("format", "envelope too large")
     kid = env["kid"]
     if kid in set(revoked) or kid not in keys:

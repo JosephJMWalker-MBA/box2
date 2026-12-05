@@ -8,6 +8,8 @@ capabilities, expiry, replay ledger, kill switch, audit. Results go back with th
 * No listening port, no inbound connection, no credentials or private material leave the Jetson: the status
   carries the operating mode, on-air state, whether something is recording, the standby sign state and the
   gateway's pauses, never a session id, title, guest, consent reference, transcript or media.
+* With each poll the website also sends tonight's line-up (V6, box2_promo), signed for the purpose "lineup":
+  it is stored, never executed, and only an approved, current promotion is ever shown.
 * If the website is down, slow or wrong, nothing changes on the Jetson: the CLI and console keep working, and
   queued commands expire on the website (they are never executed late).
 * One shared secret per key id, stored in ``link_secret.json`` (mode 600) here and in the website's private
@@ -33,8 +35,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 try:
     import box2_control
     import box2_gateway as gw
+    import box2_promo
 except ImportError:  # pragma: no cover
-    from tools.jetson import box2_control, box2_gateway as gw  # type: ignore
+    from tools.jetson import box2_control, box2_promo, box2_gateway as gw  # type: ignore
 
 MAX_RESPONSE = 65536
 MAX_COMMANDS = 5
@@ -146,7 +149,8 @@ class Link:
         self.paths = paths
         self.clock = clock
         self.keys = KeyStore(paths.home / "link_secret.json")
-        self.gateway = gateway or gw.Gateway(paths, clock=clock)
+        self.gateway = gateway or gw.Gateway(paths, clock=clock, info_provider=box2_promo.info_provider(paths, clock))
+        self.lineup = box2_promo.cache_for(paths, clock)
         self._transport = transport
         self.state_file = paths.home / "link_status.json"
         st = box2_control.read_json(self.state_file)
@@ -220,20 +224,36 @@ class Link:
             if cid:
                 self.pending.append({"id": cid, "ok": res.ok, "reason": res.reason, "message": res.message[:300]})
             executed += 1
-        return self._record(now, ok=True, executed=executed, skew=skew)
+        lineup = self._take_lineup(reply["lineup"], ring, revoked, now) if "lineup" in reply else None
+        return self._record(now, ok=True, executed=executed, skew=skew, lineup=lineup)
+
+    def _take_lineup(self, env: Any, ring: Dict[str, bytes], revoked: List[str], now: float) -> str:
+        """Tonight's line-up (V6): verified with the "lineup" key, never executed, stored only if newer."""
+        try:
+            body = gw.open_envelope(env, ring, "lineup", now=now, revoked=revoked, max_body=box2_promo.MAX_BODY)
+        except gw.EnvelopeRejected as exc:
+            return f"refused ({exc.reason})"
+        if body.get("src") != "website" or not isinstance(body.get("rows"), list):
+            return "refused (format)"
+        try:
+            ok, why = self.lineup.store(body, now)
+        except OSError as exc:
+            return f"not stored ({type(exc).__name__})"
+        return why if ok else f"kept the stored one: {why}"
 
     def _record(self, now: float, ok: bool, error: str = "", executed: int = 0,
-                skew: Optional[float] = None) -> Dict[str, Any]:
+                skew: Optional[float] = None, lineup: Optional[str] = None) -> Dict[str, Any]:
         prev = box2_control.read_json(self.state_file)
         st = {"last_attempt_epoch": now, "last_ok_epoch": now if ok else prev.get("last_ok_epoch"),
               "last_error": "" if ok else error, "commands_total": int(prev.get("commands_total", 0) or 0) + executed,
               "clock_skew_s": skew if skew is not None else prev.get("clock_skew_s"),
+              "last_lineup": lineup if lineup is not None else prev.get("last_lineup"),
               "pending_results": self.pending}
         try:
             box2_control.write_json_atomic(self.state_file, st, mode=0o600)
         except OSError:
             pass
-        return {"ok": ok, "error": error, "executed": executed, "skew": skew}
+        return {"ok": ok, "error": error, "executed": executed, "skew": skew, "lineup": lineup}
 
     def run(self, stop: Optional[Callable[[], bool]] = None) -> None:
         backoff = 0.0
@@ -290,6 +310,13 @@ def main(argv: List[str], c: "box2_control.Control") -> int:
             print(f"Last contact: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last)) if last else 'never'}; "
                   f"commands received: {st.get('commands_total', 0)}"
                   + (f"; last error: {st['last_error']}" if st.get("last_error") else "."))
+        lu = link.lineup.summary()
+        if lu.get("present"):
+            print(f"Line-up: {lu['sets']} set(s), {lu['checked_in']} checked in, {lu['promoted']} promoted; "
+                  f"{lu['age_s']:.0f} s old" + ("" if lu["fresh"] else " (STALE: names and links are not used)")
+                  + (f"; last: {st['last_lineup']}" if st.get("last_lineup") else "") + ".")
+        else:
+            print("Line-up: none received (the website's promotion add-on sends it with each poll).")
         return 0
     if sub == "once":
         r = link.poll_once()

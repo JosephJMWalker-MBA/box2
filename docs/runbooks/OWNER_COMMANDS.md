@@ -701,6 +701,78 @@ box2-stream cue clear
   `!b2 clear` by default; anything else needs a named grant. Chat replies say only "Done." and never
   list the line-up.
 
+### Booked performers and their promotion (from the website)
+
+With the website link on and the promotion add-on installed on the booking site (`web/director/INSTALL.md`),
+each poll also brings **tonight's line-up**: the booked sets, their lengths, check-ins made at the host
+desk, cancellations, and (only for performers who opted in and whom you approved) a display name, social
+links, a next-show line and a ticket link you checked. Nothing else about a booking comes to the Jetson:
+no legal name, email, phone or teleprompter text.
+
+<!-- verify: run -->
+```bash
+box2-stream link status
+```
+Its last line shows the line-up: how many sets, how many are checked in and promoted, and how old it is.
+
+- **Booked sets join the stage manager by themselves.** A check-in at the website's host desk checks them
+  in here, so `lineup start` calls them up and their approved name goes on the lower third. Walk-ups still
+  use `lineup add`.
+- **A set cancelled on the website (or marked no-show) leaves the line-up at once.** If it is armed or on
+  stage, that set ends and the cues clear. A set on stage is never cut off because the website marked it
+  performed.
+- **After a set**, the ticker thanks the performer and names their platforms and next show, pointing to
+  `box2.yurrmom.com/lineup`. It never draws another website's address on air. The thank-you stays up
+  between sets for at most 10 minutes and ends when the next set starts.
+- **Promotion is separate from recording.** Promoting a performer never allows livestream, archive or
+  clips, and a recording choice never allows promotion.
+- **Only what is current is used.** If the website has not confirmed the line-up for 5 minutes (the link
+  is down), the sets stay but names and links are dropped until it is back, so a withdrawal is never
+  outrun by an old copy. A line-up older than 12 hours is ignored.
+- Approve, correct, check a ticket link, revoke and set expiry on the website's **Performer promotions**
+  page (host desk). Performers withdraw with the link shown once after they book.
+
+### Twitch chat commands (off until you set them up)
+
+An adapter reads #cantonrefinery chat and passes commands to the gateway. It only connects outward to
+Twitch's chat service.
+
+- `!time`, `!schedule`, `!next`, `!comic`, `!socials` and `!tickets` answer anyone, with cooldowns.
+  Performer details appear only on the public stage and only for promoted performers. Otherwise every
+  mode gives the same neutral answer, so chat never learns whether the room is in use.
+- `!b2 status`, `!b2 clear` (moderators by default) and other `!b2` words need capabilities. Grant them
+  to a person by their numeric Twitch user id; a role never gives capture, public visibility or private
+  recording.
+- A command more than 30 seconds old (after a reconnect) is never run. Replies are at most one every
+  2 seconds; a reply that would have to wait is dropped, never sent late. Refusals are answered only to
+  moderators and the broadcaster.
+- Other chat lines (for Issue #10's `!nuts`, music votes and chat overlays) are not commands; the
+  adapter hands them on untouched for those features to use later.
+
+<!-- verify: run -->
+```bash
+box2-stream twitch status
+```
+
+To set it up, outside show hours:
+
+1. Create (or choose) a bot account and get a chat token for it with the scopes `chat:read` and
+   `chat:edit`. Put only the token in `~/box2-stream/twitch_token` and make it private (below). Never put
+   it in `config.json`, chat or email.
+2. In `config.json`, set `"twitch": {"enabled": true, "nick": "<bot login>"}` and
+   `"gateway": {"sources": {"twitch": {"enabled": true}}}`.
+3. Check, then keep it running:
+
+<!-- verify: syntax -->
+```bash
+chmod 600 ~/box2-stream/twitch_token
+box2-stream twitch status
+cp ~/box2-stream/box2-twitch.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now box2-twitch.service
+```
+
+- `box2-stream gateway off --source twitch` pauses chat commands at once without disconnecting.
+- `"reply": false` in the `twitch` section keeps the commands but posts nothing in chat.
+
 ## 11. Health checks (safe at any time; they change nothing)
 
 <!-- verify: run -->
@@ -865,6 +937,8 @@ records. The service does the same by itself once an hour. Saved and finished se
 | Exports (default) | `/mnt/ssd/box2-exports/` |
 | Broadcast ring buffer and saved clips | `/mnt/ssd/box2-clips/` |
 | Service | `systemctl --user status box2-stream.service` |
+| Tonight's line-up from the website | `~/box2-stream/lineup.json` (mode 600) |
+| Twitch chat token | `~/box2-stream/twitch_token` (mode 600; you create it) |
 
 **Settings and their defaults:**
 

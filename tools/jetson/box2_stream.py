@@ -62,6 +62,7 @@ import collections
 import concurrent.futures
 import dataclasses
 from datetime import datetime, timezone, timedelta, time as dtime
+import hashlib
 import ipaddress
 import json
 import math
@@ -138,9 +139,10 @@ try:
     import box2_standby_cli
     import box2_presentation
     import box2_stage
+    import box2_promo
 except ImportError:  # pragma: no cover - package-style import in tests
     from tools.jetson import box2_control, box2_session_cli, box2_sessions, box2_standby, box2_standby_cli
-    from tools.jetson import box2_presentation, box2_stage
+    from tools.jetson import box2_presentation, box2_stage, box2_promo
 
 try:
     import box2_authority
@@ -3521,6 +3523,9 @@ class DirectorStream:
             self.stage_settings, self.stage_worker, path=PATHS.home / 'stage' / 'stage.json',
             audit=lambda event, **kw: self.audit.record(event, **kw))
         self._stage_seq = int(read_state().get('stage_seq', 0) or 0)
+        # Issue #11 V6: tonight's booked line-up from the website link (lineup.json); synced when it changes
+        self.lineup = box2_promo.cache_for(PATHS)
+        self._lineup_digest = None
         self._stage_presence = None
         self._stage_error_logged = False
         if getattr(actuator, 'physical', False):
@@ -4094,6 +4099,10 @@ class DirectorStream:
             self.stats['stage_manager'] = self.stage_manager.snapshot()
         except Exception:
             self.stats['stage_manager'] = {"state": "fault"}
+        try:
+            self.stats['lineup'] = self.lineup.summary()
+        except Exception:
+            self.stats['lineup'] = {"present": False}
         if prev is None or (prev.phase, prev.theme) != (plan.phase, plan.theme):
             if plan.theme_note and (prev is None or prev.theme_note != plan.theme_note):
                 log(f"Presentation: {plan.theme_note}")
@@ -4180,6 +4189,23 @@ class DirectorStream:
             threading.Thread(target=nvr_goto_preset, args=(self.ip, self.get_token(), self.privacy_preset_id),
                              kwargs={"settle_confirm": True}, daemon=True).start()
 
+    def _sync_lineup(self, now=None):
+        """Booked sets, check-ins, cancellations and approved promotions into the stage manager (V6). Only when
+        the line-up changed; a stale line-up keeps the sets but drops names and links (box2_promo)."""
+        try:
+            rows = self.lineup.stage_rows(time.time() if now is None else now)
+            if rows is None:
+                return False
+            digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+            if digest == self._lineup_digest:
+                return False
+            self.stage_manager.sync_bookings(rows)
+            self._lineup_digest = digest
+            return True
+        except Exception as exc:
+            log(f"Line-up sync: {type(exc).__name__}: {exc}")
+            return False
+
     def _poll_authority(self, cur_utc, cur_mono):
         """Re-resolve the operating mode; revoke first, then grant; audit every change."""
         st = read_state()
@@ -4193,6 +4219,7 @@ class DirectorStream:
             self._stage_seq = box2_stage.drain(self.stage_manager, PATHS.home, st, self._stage_seq)
         except Exception as exc:
             log(f"Stage inbox: {type(exc).__name__}: {exc}")
+        self._sync_lineup()
         sel = st.get('subject_select') if isinstance(st.get('subject_select'), dict) else None
         if sel and int(sel.get('seq', 0) or 0) > self._subject_select_seq and time.time() - float(sel.get('epoch', 0) or 0) <= 120.0:
             self._pending_select = sel
@@ -5799,6 +5826,16 @@ def main():
             from tools.jetson import box2_link
         try:
             sys.exit(box2_link.main(sys.argv[2:], box2_control.Control(PATHS, origin='cli')))
+        except box2_control.CommandError as exc:
+            print(f"Refused: {exc}", file=sys.stderr)
+            sys.exit(exc.code)
+    elif command == 'twitch':
+        try:
+            import box2_twitch
+        except ImportError:  # pragma: no cover
+            from tools.jetson import box2_twitch
+        try:
+            sys.exit(box2_twitch.main(sys.argv[2:], box2_control.Control(PATHS, origin='cli')))
         except box2_control.CommandError as exc:
             print(f"Refused: {exc}", file=sys.stderr)
             sys.exit(exc.code)

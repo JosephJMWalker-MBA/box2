@@ -1,0 +1,14 @@
+[Unit]
+Description=BOX2 Twitch chat commands (outbound to Twitch chat; off in config by default; not started by the installer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/box2-stream/box2_stream.py twitch run
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

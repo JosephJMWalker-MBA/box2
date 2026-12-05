@@ -59,10 +59,11 @@ try:
     import box2_control
     import box2_gateway
     import box2_presentation
+    import box2_promo
     import box2_sessions
 except ImportError:  # pragma: no cover
     from tools.jetson import (box2_archive, box2_authority, box2_capture, box2_control, box2_gateway,  # type: ignore
-                              box2_presentation, box2_sessions)
+                              box2_presentation, box2_promo, box2_sessions)
 
 STATIC_DIR = CODE_DIR / "console"
 STATIC_FILES = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8"}
@@ -371,7 +372,8 @@ class ConsoleApp:
         self.audit = box2_authority.AuditLog(paths.audit)
         # Issue #11 V2: the console's commands go through the shared gateway as a local owner principal; the
         # gateway acts through the same command layer the CLI uses.
-        self.gateway = box2_gateway.Gateway(paths, clock=clock, control_factory=self._gateway_control)
+        self.gateway = box2_gateway.Gateway(paths, clock=clock, control_factory=self._gateway_control,
+                                            info_provider=box2_promo.info_provider(paths, clock))
 
     # ----- helpers -------------------------------------------------------------------------------
     @property

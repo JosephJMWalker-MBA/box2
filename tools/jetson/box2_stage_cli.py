@@ -70,6 +70,11 @@ def status_text(c: "box2_control.Control") -> str:
              + f"; next {sm.get('next') or 'nobody'}.",
              f"Cues: light {'ON' if cue.get('light') else 'off'} ({cue.get('reason') or '-'}), chimes {cue.get('chimes', 0)}, "
              f"actuator {cue.get('actuator', '?')}" + (f", FAULT {cue['fault']}" if cue.get("fault") else "") + "."]
+    lu = box2_control.read_json(c.paths.status).get("lineup") or {}
+    if lu.get("present"):
+        lines.append(f"Website line-up: {lu.get('sets', 0)} set(s), {lu.get('checked_in', 0)} checked in, "
+                     f"{lu.get('promoted', 0)} promoted" + ("" if lu.get("fresh") else
+                                                            " (STALE: names and links are off until the link is back)") + ".")
     return "\n".join(lines)
 
 

@@ -72,6 +72,8 @@ RUNTIME_FILES=(
     box2_message_cli.py
     box2_stage.py
     box2_stage_cli.py
+    box2_promo.py
+    box2_twitch.py
     box2_console.py
     console/console.css
     console/console.js
@@ -179,10 +181,10 @@ for f in "${RUNTIME_FILES[@]}"; do
     run install -D -m 0644 "${SCRIPT_DIR}/${f}" "${TARGET_DIR}/${f}"
 done
 run chmod 0755 "${TARGET_DIR}/box2_stream.py"
-# box2-console.service and box2-link.service are copied for reference only; the installer never enables or
-# starts either.
+# box2-console.service, box2-link.service and box2-twitch.service are copied for reference only; the installer
+# never enables or starts any of them.
 for f in config.json.example ticker.json.example requirements.txt requirements-optional.txt box2-stream.service \
-         box2-console.service box2-link.service; do
+         box2-console.service box2-link.service box2-twitch.service; do
     run install -m 0644 "${SCRIPT_DIR}/${f}" "${TARGET_DIR}/${f}"
 done
 run rm -rf "${TARGET_DIR}/stage_director.new"

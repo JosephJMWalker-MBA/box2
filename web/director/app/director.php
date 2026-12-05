@@ -180,7 +180,8 @@ function director_poll(string $raw, ?int $now = null): array
     }
     $body = director_open($envelope, 'status', 'box2-website', $now);
     if (($body['src'] ?? null) !== 'jetson' || !is_array($body['status'] ?? null)) throw new DirectorRejected('format', 'not a Jetson status');
-    return transaction(function () use ($body, $now): array {
+    $kid = (string)$envelope['kid'];
+    return transaction(function () use ($body, $now, $kid): array {
         query('INSERT INTO director_status(id,body,received_at,issued_at) VALUES (1,?,?,?)
             ON CONFLICT(id) DO UPDATE SET body=excluded.body, received_at=excluded.received_at, issued_at=excluded.issued_at',
             [json_encode($body['status'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), utc(), (int)$body['iat']]);
@@ -195,9 +196,29 @@ function director_poll(string $raw, ?int $now = null): array
         query("UPDATE director_commands SET state='expired', completed_at=? WHERE state='queued' AND expires_at <= ?", [utc(), $now + 5]);
         $rows = query("SELECT id,kid,body,sig FROM director_commands WHERE state='queued' ORDER BY created_at LIMIT 5")->fetchAll();
         foreach ($rows as $row) query("UPDATE director_commands SET state='delivered', delivered_at=? WHERE id=?", [utc(), $row['id']]);
-        return ['commands' => array_map(fn(array $r): array => ['kid' => $r['kid'], 'body' => $r['body'], 'sig' => $r['sig']], $rows),
+        $reply = ['commands' => array_map(fn(array $r): array => ['kid' => $r['kid'], 'body' => $r['body'], 'sig' => $r['sig']], $rows),
             'server_time' => $now];
+        $lineup = director_lineup($kid, $now);
+        if ($lineup !== null) $reply['lineup'] = $lineup;
+        return $reply;
     });
+}
+
+/** Tonight's line-up for the Jetson (Issue #11 V6), signed for the purpose "lineup" with the key the Jetson just
+ *  used. Only when the promotion add-on is installed; a set's booking reference, length and check-in, and the
+ *  name and promotion only where the performer opted in and the host approved. Never contact details. */
+function director_lineup(string $kid, int $now): ?array
+{
+    if (!function_exists('promotion_lineup_payload')) return null;
+    try {
+        $rows = promotion_lineup_payload($now);
+    } catch (Throwable $exception) {
+        error_log('BOX2 lineup unavailable: ' . get_class($exception));
+        return null;
+    }
+    $body = ['v' => 1, 'typ' => 'lineup', 'aud' => 'box2-jetson', 'src' => 'website', 'id' => bin2hex(random_bytes(16)),
+        'iat' => $now, 'exp' => $now + 90, 'rows' => $rows];
+    return director_seal($kid, 'lineup', $body);
 }
 
 /** HTTP entry point for POST /director/api/poll (no session, no cookie: the signature is the authentication). */
