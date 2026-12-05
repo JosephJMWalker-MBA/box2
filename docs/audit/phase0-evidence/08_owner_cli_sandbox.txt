@@ -1,0 +1,168 @@
+### box2-stream status
+{"state": "unknown: service has not written a status yet"}
+[exit=0] state=
+### box2-stream auto
+Auto schedule ON (Stage Director 9:00 PM - 2:00 AM EST, Privacy Standby 2:00 AM - 9:00 PM EST). Current active view: privacy.
+[exit=0] state={'desired': 'on', 'view': 'auto'}
+### box2-stream rehearse 30
+Rehearsal mode ON: Camera switched to Stage Active (Preset 16 + Stage Director, background music quiet) until 6:39 AM — zero stream drop! Run "box2-stream clip" after a run-through or "box2-stream done" when finished.
+[exit=0] state={'desired': 'on', 'view': 'rehearse', 'view_until': 1796452762.531163}
+### box2-stream mark-set
+Set start marker recorded at 2026-12-05 06:09:22. Run "box2-stream clip [label]" right after your set!
+[exit=0] state={'desired': 'on', 'view': 'rehearse', 'view_until': 1796452762.531163}
+### box2-stream clip 60 riff_test
+{
+  "path": "<scratch>/cli/box2-stream/clips/saved/clip_20261205_060922_riff_test.mp4",
+  "srt_path": "<scratch>/cli/box2-stream/clips/saved/clip_20261205_060922_riff_test.srt",
+  "duration_s": 120.2,
+  "size_mb": 19.17,
+  "segments_used": 8,
+  "source": "last 3600s"
+}
+[exit=0] state={'desired': 'on', 'view': 'rehearse', 'view_until': 1796452762.531163}
+### box2-stream clips
+{
+  "ring_buffer_segments": 8,
+  "approx_ring_history_minutes": 2.0,
+  "recent_onstage_sets": [],
+  "saved_clips": [
+    {
+      "file": "<scratch>/cli/box2-stream/clips/saved/clip_20261205_060922_riff_test.mp4",
+      "size_mb": 19.17,
+      "created": "2026-12-05 06:09:23 AM"
+    }
+  ]
+}
+[exit=0] state={'desired': 'on', 'view': 'rehearse', 'view_until': 1796452762.531163}
+### box2-stream captions
+{
+  "captions_enabled": true,
+  "captions_engine": "ready",
+  "last_caption": "",
+  "captions_log": "<scratch>/cli/box2-stream/clips/captions.jsonl"
+}
+[exit=0] state={'desired': 'on', 'view': 'rehearse', 'view_until': 1796452762.531163}
+### box2-stream captions off
+Live onstage stand-up captions OFF (hot-reloaded with zero stream drop).
+[exit=0] state={'desired': 'on', 'view': 'rehearse', 'view_until': 1796452762.531163}
+### box2-stream captions on
+Live onstage stand-up captions ON (bottom-center punchy overlay + automatic .srt export on clips).
+[exit=0] state={'desired': 'on', 'view': 'rehearse', 'view_until': 1796452762.531163}
+### box2-stream integrity
+{
+  "state": null,
+  "view": null,
+  "shot": "wide",
+  "shot_reason": "",
+  "optical_zoom_pos": 5,
+  "slew_concealing": false,
+  "signal_integrity": {}
+}
+[exit=0] state={'desired': 'on', 'view': 'rehearse', 'view_until': 1796452762.531163}
+### box2-stream privacy
+Manual override: Privacy placeholder ON (Box 2 wall sign + bottom-left parking lot). Run "box2-stream auto" to resume 9PM-2AM schedule.
+[exit=0] state={'desired': 'on', 'view': 'privacy'}
+### box2-stream stage
+Manual override: Stage view ON (Preset 16 + Stage Director). Run "box2-stream auto" to resume 9PM-2AM schedule.
+[exit=0] state={'desired': 'on', 'view': 'stage'}
+### box2-stream done
+Auto schedule ON (Stage Director 9:00 PM - 2:00 AM EST, Privacy Standby 2:00 AM - 9:00 PM EST). Current active view: privacy.
+[exit=0] state={'desired': 'on', 'view': 'auto'}
+### box2-stream marathon
+Marathon mode ON: Uninterrupted continuous stream (3-hour VOD drops disabled; 12-hour SSD rolling clip buffer active).
+[exit=0] state={'desired': 'on', 'view': 'auto', 'cadence': 'marathon'}
+### box2-stream vod
+VOD mode ON: Stream will briefly refresh every 3 hours at the top of the hour for Twitch VOD archiving.
+[exit=0] state={'desired': 'on', 'view': 'auto', 'cadence': 'vod'}
+### box2-stream off
+Stream off.
+[exit=0] state={'desired': 'off', 'view': 'auto', 'cadence': 'vod'}
+### box2-stream dj
+{
+  "dj_config": {},
+  "pipewire_bus_ready": false,
+  "spotify_connect_speaker": {
+    "device_name": "BOX 2 Stream",
+    "daemon_listening": false,
+    "how_to_connect": "Open Spotify on your phone or Mac -> Devices icon -> select 'BOX 2 Stream'"
+  },
+  "spotify_artist_url": "https://open.spotify.com/artist/6C2jJcvEiE7iXnVY8H11LX",
+  "suno_discover_url": "https://suno.com/discover",
+  "detected_mpris_players": {},
+  "ads_dir": "<scratch>/cli/box2-stream/ads",
+  "ads_available": []
+}
+[exit=0] state={'desired': 'off', 'view': 'auto', 'cadence': 'vod'}
+### box2-stream music
+{
+  "music_state": {},
+  "dj_state": {},
+  "music_dir": "<scratch>/cli/box2-stream/music",
+  "tracks_available": [],
+  "ads_dir": "<scratch>/cli/box2-stream/ads",
+  "ads_available": []
+}
+[exit=0] state={'desired': 'off', 'view': 'auto', 'cadence': 'vod'}
+### box2-stream jokes
+{
+  "jokes_file": "<scratch>/cli/box2-stream/jokes.json",
+  "seasonal_greeting": "BLACK FRIDAY LIVE FROM BOX 2 & YURRMOM.COM",
+  "count": 10,
+  "jokes": [
+    "1. Happy Black Friday from Yurrmom.com -- 100% off bad vibes, zero trampling required.",
+    "2. Get your nuts from Yurrmom.com -- the only Black Friday doorbuster worth lining up for.",
+    "3. Nuts all over Yurrmom.com coming soon",
+    "4. Black Friday tip: you can't impulse-buy an 85-inch TV if both hands are holding a live mic at 9 PM.",
+    "5. People camped outside Best Buy at 4 AM to save $60. Meanwhile Box 2 comedy tonight at 9 PM is free and heated.",
+    "6. My bank account isn't calling it Black Friday -- it's calling it a crime scene with free two-day shipping.",
+    "7. I survived Thanksgiving dinner with my family, so bombing on an open mic tonight honestly feels like a spa day.",
+    "8. Every store emailed me 'OUR BIGGEST SALE EVER' at 5 AM. Buddy, it's 15% off socks -- calm down.",
+    "9. Doorbusters sell out in ten minutes, good nuts last all weekend -- get your nuts from Yurrmom.com.",
+    "10. Skip the mall parking lot Thunderdome tonight -- real Black Friday chaos hits the Box 2 stage at 9 PM."
+  ]
+}
+[exit=0] state={'desired': 'off', 'view': 'auto', 'cadence': 'vod'}
+### box2-stream bogus-cmd
+BOX2 stream box: NVR stage camera, stage mic + auto-ducking show mixer → Twitch + SSD clip buffer.
+
+Supports two streaming modes:
+1. "director" (default): Intelligent Stage Director AI framing, close-up tracking,
+   floor/pet rejection, Box 2 privacy standby, auto-ducking show audio mixer,
+   uninterrupted marathon streaming, and instant lossless SSD set clipping at 720p.
+2. "passthrough": Original untouched raw camera feed.
+
+Core commands:
+  box2-stream on | test | off           set desired stream state (kept across reboots)
+  box2-stream status                    show live stream, view, audio mix & clip status
+  box2-stream marathon | vod-mode       longest uninterrupted stream vs 3-hour VOD drops
+  box2-stream showtime                  9PM show mode: stage active + auto-ducking music
+  box2-stream rehearse [minutes]        stage active now for rehearsal (auto-reverts to schedule)
+  box2-stream auto | done               resume 9PM-2AM stage / 2AM-9PM privacy schedule
+  box2-stream stage | privacy           manual view lock without dropping stream
+  box2-stream music [auto|on|off|next|undertone|bed|walkup|vol <0..1>|onstage-vol <0..1>]   live music & mix control
+  box2-stream sync-catalog              pull any new YurrMom.Com releases into rotation live
+  box2-stream dj [status|spotify|rotate|suno|house|ad-every <m|off>|ad-now|skip-ad|launch]  Spotify Connect + Ad Scheduler
+  box2-stream joke [list|add "text"|remove <n>]   manage live rotating stream & ticker jokes
+  box2-stream theme [black_friday|thanksgiving|classic]   set broadcast seasonal theme live
+  box2-stream mark-set                  mark start of a comedy set right now
+  box2-stream clip [dur|--last-set] [label]   save lossless .mp4 clip without dropping stream
+  box2-stream clips                     list recent detected sets and saved .mp4 clips
+  box2-stream run                       the service loop (systemd runs this)
+
+Secrets (NVR login, Twitch key) live only in config.json (mode 600) and in
+process memory; nothing here prints or logs them.
+
+[exit=1] state={'desired': 'off', 'view': 'auto', 'cadence': 'vod'}
+
+# saved clip SRT
+1
+00:00:35,000 --> 00:00:40,000
+so what's funny anyway
+
+2
+00:00:55,000 --> 00:01:00,000
+my dog thinks he's the landlord
+
+3
+00:01:15,000 --> 00:01:20,000
+synthetic test utterance three

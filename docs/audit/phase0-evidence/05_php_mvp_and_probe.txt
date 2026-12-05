@@ -1,0 +1,40 @@
+# PHP MVP (PR #1 @044cd1e) and stacked PR #5 (@0f7de0e), PHP 8.3.6 CLI
+## mvp
+64 adjacent-block checks passed.
+PASS migration does not invent new consent acknowledgments
+PASS migration does not invent new consent acknowledgments
+PASS migration does not invent new consent acknowledgments
+PASS migration does not enqueue duplicate reminders
+65 migration/outbox checks passed.
+PASS local setup hashes host password, generates private secret/config, leaves launch gates closed, and reruns migrations
+78 checks passed. Synthetic database: <tmp>
+50 HTTP checks passed. Synthetic artifacts: <tmp>
+browser: 12 PASS lines, 0 FAIL
+## p5
+64 adjacent-block checks passed.
+PASS migration does not invent new consent acknowledgments
+PASS migration does not invent new consent acknowledgments
+PASS migration does not invent new consent acknowledgments
+PASS migration does not enqueue duplicate reminders
+65 migration/outbox checks passed.
+PASS local setup hashes host password, generates private secret/config, leaves launch gates closed, and reruns migrations
+PASS migration retains legacy records, preserves private occupancy, makes capture unverified, grants no new rights, and leaves launch/house gates disabled
+67 privacy/capture/editorial checks passed. Automated tests do not certify OBS or camera hardware.
+78 checks passed. Synthetic database: <tmp>
+67 HTTP checks passed. Synthetic artifacts: <tmp>
+browser: 17 PASS lines, 0 FAIL
+
+# jetson/obs-readonly-probe @3af98c1
+test_allowlist_is_get_only_and_excludes_secret_bearing_requests (test_obs_probe.ProbeTests.test_allowlist_is_get_only_and_excludes_secret_bearing_requests) ... ok
+test_auth_known_answer (test_obs_probe.ProbeTests.test_auth_known_answer) ... ok
+test_guard_refuses_write_requests_before_sending (test_obs_probe.ProbeTests.test_guard_refuses_write_requests_before_sending) ... ok
+test_large_fragmented_response_with_interleaved_ping (test_obs_probe.ProbeTests.test_large_fragmented_response_with_interleaved_ping) ... ok
+test_missing_password_noninteractive_exit_3 (test_obs_probe.ProbeTests.test_missing_password_noninteractive_exit_3) ... ok
+test_not_a_websocket_exit_2 (test_obs_probe.ProbeTests.test_not_a_websocket_exit_2) ... ok
+test_nothing_listening_exit_2 (test_obs_probe.ProbeTests.test_nothing_listening_exit_2) ... ok
+test_snapshot_json (test_obs_probe.ProbeTests.test_snapshot_json) ... ok
+test_snapshot_text (test_obs_probe.ProbeTests.test_snapshot_text) ... ok
+test_watch_filters_events_reconnects_and_reconciles (test_obs_probe.ProbeTests.test_watch_filters_events_reconnects_and_reconciles) ... ok
+test_wrong_password_exit_3 (test_obs_probe.ProbeTests.test_wrong_password_exit_3) ... ok
+Ran 11 tests in 2.934s
+OK

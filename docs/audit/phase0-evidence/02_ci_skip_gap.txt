@@ -1,0 +1,40 @@
+# Same suite without OpenCV (matches CI dependency gap)
+Capture off or emergency stop must yield a solid black frame (all zeros). ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+Transforms active crops and stage-wide to strictly 1920x1080 canvas. ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+A private booking must fail closed immediately with 0 reads and 0 writes. ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+Revoking consent mid-stream immediately halts acquisition and closes sink (0 reads/writes after). ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+Verifies genuine host-start, live framing, and emergency shutdown. ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+test_blending_affects_wall_roi (test_wall_overlay.CameraFeedWallOverlayTests.test_blending_affects_wall_roi) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_fade_in_on_empty_stage (test_wall_overlay.CameraFeedWallOverlayTests.test_fade_in_on_empty_stage) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_fade_out_on_performer_presence (test_wall_overlay.CameraFeedWallOverlayTests.test_fade_out_on_performer_presence) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_initialization_and_mask (test_wall_overlay.CameraFeedWallOverlayTests.test_initialization_and_mask) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+Motion-adaptive EMA damps small 4s H.264 I-frame jumps (>70%) while passing car motion crisply. ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_blending_affects_roi_and_preserves_black_background (test_wall_overlay.WallOverlayTests.test_blending_affects_roi_and_preserves_black_background) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_fade_in_when_stage_empty (test_wall_overlay.WallOverlayTests.test_fade_in_when_stage_empty) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_fade_out_when_performer_framed (test_wall_overlay.WallOverlayTests.test_fade_out_when_performer_framed) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_hot_reload_config (test_wall_overlay.WallOverlayTests.test_hot_reload_config) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_initialization_and_precomputation (test_wall_overlay.WallOverlayTests.test_initialization_and_precomputation) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+Ran 125 tests in 0.597s
+OK (skipped=15)
+
+# GitHub Actions job log for 41a3122 (unit job) — summary lines
+Capture off or emergency stop must yield a solid black frame (all zeros). ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+Transforms active crops and stage-wide to strictly 1920x1080 canvas. ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+A private booking must fail closed immediately with 0 reads and 0 writes. ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+Revoking consent mid-stream immediately halts acquisition and closes sink (0 reads/writes after). ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+Verifies genuine host-start, live framing, and emergency shutdown. ... skipped 'OpenCV and NumPy required for Jetson frame transformation tests'
+Verifies fast speech ducking, anti-pumping hold, onstage bed, and soft broadcast limiter. ... skipped 'numpy required for audio DSP test'
+Synthetic test pattern must be exact 3840x2160 native 16:9 RGB PNG. ... skipped 'Pillow required for visual framing image tests'
+Test and compare Strategies A, B, and C against a 1920x1080 canvas. ... skipped 'Pillow required for visual framing image tests'
+test_blending_affects_wall_roi (test_wall_overlay.CameraFeedWallOverlayTests.test_blending_affects_wall_roi) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_fade_in_on_empty_stage (test_wall_overlay.CameraFeedWallOverlayTests.test_fade_in_on_empty_stage) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_fade_out_on_performer_presence (test_wall_overlay.CameraFeedWallOverlayTests.test_fade_out_on_performer_presence) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_initialization_and_mask (test_wall_overlay.CameraFeedWallOverlayTests.test_initialization_and_mask) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+Motion-adaptive EMA damps small 4s H.264 I-frame jumps (>70%) while passing car motion crisply. ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_blending_affects_roi_and_preserves_black_background (test_wall_overlay.WallOverlayTests.test_blending_affects_roi_and_preserves_black_background) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_fade_in_when_stage_empty (test_wall_overlay.WallOverlayTests.test_fade_in_when_stage_empty) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_fade_out_when_performer_framed (test_wall_overlay.WallOverlayTests.test_fade_out_when_performer_framed) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_hot_reload_config (test_wall_overlay.WallOverlayTests.test_hot_reload_config) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+test_initialization_and_precomputation (test_wall_overlay.WallOverlayTests.test_initialization_and_precomputation) ... skipped 'OpenCV, NumPy, and PIL required for WallOverlay tests'
+Ran 125 tests in 0.025s
+OK (skipped=18)

@@ -1,0 +1,63 @@
+=================================================================
+  BOX2 STAGE DIRECTOR — MILESTONE 7 JETSON VALIDATION HARNESS    
+=================================================================
+
+[Step 1/6] Auditing baseline live service (read-only, sanitized)...
+  Live service detected: False (PID: None)
+  Architecture: unknown
+  Uptime: unknown, Restarts: 0
+  CPU: 0.0%, RSS: 0.0 MB
+
+[Step 2/6] Running decoupled OpenCV face detector benchmark...
+  Native 4K         : 229.99 ms (  4.3 FPS) | TP: 1 FP: 0 Miss: 0
+  1080p             :  67.70 ms ( 14.8 FPS) | TP: 1 FP: 0 Miss: 0
+  qHD 540p          :  19.44 ms ( 51.4 FPS) | TP: 1 FP: 0 Miss: 0
+  Sub-stream 360p   :  10.48 ms ( 95.5 FPS) | TP: 1 FP: 0 Miss: 0
+
+[Step 3/6] Generating 75.0s scripted scenario (50s stage booking)...
+
+[Step 4/6] Executing real-time paced JetsonFramePipeline (veryfast, 4500 kbps)...
+  Target sandboxed file: <scratch>/m7/m7.mp4
+  Simulation completed: 2250 timeline frames in 75.0s
+  Authorized source reads: 1950
+  Authorized sink writes:  1950
+  Dropped post-revoke reads:  300
+  Dropped post-revoke writes: 300
+  Final capture lifecycle:    stopped
+  SHA-256 Digest: c1c722a6b9e9690cec167cf40c801871aee695b2f3f8b6f2e1f691ae69147899
+
+[Step 5/6] Extracting verification transition stills...
+  Captured 01_arm_safe_wide_pre_start       (Frame 0015)
+  Captured 02_host_confirmed_medium_shot    (Frame 0120)
+  Captured 03_smooth_pacing_tracking        (Frame 0300)
+  Captured 04_offstage_bystander_rejected   (Frame 0700)
+  Captured 05_operator_switched_guest       (Frame 1050)
+  Captured 06_natural_warn_15_cue           (Frame 1140)
+  Captured 07_subject_loss_hold_position    (Frame 1180)
+  Captured 08_subject_loss_fallback_wide    (Frame 1300)
+  Captured 09_seamless_reacquisition        (Frame 1440)
+  Captured 10_natural_time_up_cue_wide      (Frame 1600)
+  Captured 11_post_set_safe_wide            (Frame 1900)
+
+[Step 6/6] Verifying audio/video with ffprobe and post-run live audit...
+  Live service completely uninterrupted: True (PID: None)
+  Dual-stream FFprobe valid: True
+  Video packets: 1950
+  Audio packets: 3047
+  A/V start drift: 21.33 ms
+  A/V end drift:   6.67 ms
+
+Saved structured benchmark results to: <scratch>/m7/m7.json
+
+real	1m23.055s
+user	1m4.328s
+sys	0m11.367s
+
+# Audit event log (x86 reproduction)
+{"event_index": 0, "timestamp_utc": "2026-11-10T00:00:03Z", "monotonic_seconds": 1003.0, "event_type": "host_confirmed_start", "capture_lifecycle": "live_public", "camera_action": "live", "remaining_seconds": 50, "cue": null, "source_reads_count": 90, "sink_writes_count": 90, "broadcast_audio_silent
+{"event_index": 1, "timestamp_utc": "2026-11-10T00:00:03Z", "monotonic_seconds": 1003.0, "event_type": "lifecycle_transition_to_live_public", "capture_lifecycle": "live_public", "camera_action": "track_face", "remaining_seconds": 50, "cue": null, "source_reads_count": 90, "sink_writes_count": 90, "b
+{"event_index": 2, "timestamp_utc": "2026-11-10T00:00:38Z", "monotonic_seconds": 1038.0, "event_type": "cue_warn_15", "capture_lifecycle": "live_public", "camera_action": "track_face", "remaining_seconds": 15, "cue": "warn_15", "source_reads_count": 1140, "sink_writes_count": 1140, "broadcast_audio_
+{"event_index": 3, "timestamp_utc": "2026-11-10T00:00:53Z", "monotonic_seconds": 1053.0, "event_type": "cue_time_up", "capture_lifecycle": "armed_public", "camera_action": "stage_wide", "remaining_seconds": 0, "cue": "time_up", "source_reads_count": 1590, "sink_writes_count": 1590, "broadcast_audio_
+{"event_index": 4, "timestamp_utc": "2026-11-10T00:00:53Z", "monotonic_seconds": 1053.0, "event_type": "lifecycle_transition_to_armed_public", "capture_lifecycle": "armed_public", "camera_action": "stage_wide", "remaining_seconds": 0, "cue": "time_up", "source_reads_count": 1590, "sink_writes_count"
+{"event_index": 5, "timestamp_utc": "2026-11-10T00:01:05Z", "monotonic_seconds": 1065.0, "event_type": "media_shutdown", "capture_lifecycle": "stopped", "camera_action": "capture_off", "remaining_seconds": null, "cue": null, "source_reads_count": 1950, "sink_writes_count": 1950, "broadcast_audio_sil
+{"event_index": 6, "timestamp_utc": "2026-11-10T00:01:05Z", "monotonic_seconds": 1065.0, "event_type": "lifecycle_transition_to_stopped", "capture_lifecycle": "stopped", "camera_action": "capture_off", "remaining_seconds": null, "cue": null, "source_reads_count": 1950, "sink_writes_count": 1950, "br

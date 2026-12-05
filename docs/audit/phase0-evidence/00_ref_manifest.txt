@@ -1,0 +1,16 @@
+8bac28867dbb01bb33ff56eb01ca25a62c196514 refs/remotes/origin/claude/practical-gates-mq8k03
+5309d6981a9fdc7cf08d1f5767a3160c814d2627 refs/remotes/origin/codex/obs-event-timeline-and-community-highlights
+0f7de0e2e9b4a85c9018cfef8ec97c50ae6836d0 refs/remotes/origin/codex/private-room-top5
+044cd1ee7bd1d75bbd7cfdb0bc0bf416b9d7c0d2 refs/remotes/origin/codex/secure-box2-mvp
+41a312292f3fbd85bca3fd3890fc48b6ef6d5184 refs/remotes/origin/feature/stage-director-antigravity-kickoff
+3af98c1b9bf11d54b9adb7ac825398e11903be30 refs/remotes/origin/jetson/obs-readonly-probe
+8bac28867dbb01bb33ff56eb01ca25a62c196514 refs/remotes/origin/main
+c48b33c936f4edc16763e6b07b19fe6b90bcb655 refs/remotes/origin/policy/curated-showcase-booking
+044cd1ee7bd1d75bbd7cfdb0bc0bf416b9d7c0d2 refs/remotes/origin/pr/1
+0f7de0e2e9b4a85c9018cfef8ec97c50ae6836d0 refs/remotes/origin/pr/5
+c48b33c936f4edc16763e6b07b19fe6b90bcb655 refs/remotes/origin/pr/6
+5309d6981a9fdc7cf08d1f5767a3160c814d2627 refs/remotes/origin/pr/7
+41a312292f3fbd85bca3fd3890fc48b6ef6d5184 refs/remotes/origin/pr/9
+
+bundle sha256 (scratch, not committed):
+c0fdb172a4b46e6246483bf743090529329a8e6b803b5f009109ed42cd754617  <scratch>/evidence/box2-all-refs-20261205T0600Z.bundle

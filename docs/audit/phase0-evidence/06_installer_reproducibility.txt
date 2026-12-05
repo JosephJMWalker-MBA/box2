@@ -1,0 +1,12 @@
+# Installer reproducibility (sandbox HOME, stubbed sudo/systemctl/loginctl, no network)
+[STUB sudo] apt-get update -qq
+[STUB sudo] apt-get install -y -qq python3-pip python3-opencv python3-pil python3-numpy
+[STUB loginctl] enable-linger sandbox
+[STUB systemctl] --user daemon-reload
+[STUB systemctl] --user enable box2-stream.service
+
+deployed files: box2_stream.py config.json ticker.json (no box2_radio/box2_chessheat/box2_captions/jokes.json)
+python3 ~/box2-stream/box2_stream.py status -> ModuleNotFoundError: No module named 'tools' (line 77, box2_radio import)
+after manual copy of 3 modules -> ModuleNotFoundError: No module named 'stage_director' (STAGE_DIR hardcoded /home/joseph1/stage-director)
+DR guide 'cd ~/stage-director; PYTHONPATH=. pytest tests' -> ERROR: file or directory not found: tests
+corrected 'pytest stage_director/tests' in deployed layout -> 12 failed, 103 passed, 10 skipped (ModuleNotFoundError: box2_stream / tools)

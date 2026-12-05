@@ -1,0 +1,107 @@
+"""Phase 0 audit simulation: does an optical zoom alone trigger a CLOSE_UP -> MEDIUM pullback?
+
+Drives the real stage_director.cinematography.ShotDirector at 41a3122 with a performer who
+never moves physically. Models the RLC-823A optical zoom as a radial scaling of the face box
+about the frame centre (k = focal-length ratio between zoom positions), applied after a short
+detection gap while the lens/AF settles (tracker 'holding' -> reacquired at the new position).
+This is a mechanism test, not a claim about the production camera's actual zoom ratios.
+"""
+import sys
+from stage_director.cinematography import ShotDirector, ShotVocabularyConfig, ShotType
+from stage_director.geometry import BoundingBox
+
+SRC_W, SRC_H = 1280, 720
+FPS = 10.0
+
+
+def run(offset_px: float, k: float, gap_s: float, normalize: bool):
+    sd = ShotDirector(ShotVocabularyConfig(), canvas_width=SRC_W)
+    sd.reset(0.0)
+    cx = SRC_W / 2
+    base_x = cx + offset_px            # face centre at optical "medium" position
+    w = h = 40.0
+    t = 0.0
+    zoom_k = 1.0                       # cumulative optical scale relative to medium framing
+    pending_k = None
+    gap_until = -1.0
+    events = []
+    held_box = None
+    while t < 60.0:
+        if pending_k is not None and t >= gap_until:
+            zoom_k = pending_k
+            pending_k = None
+        x = cx + (base_x - cx) * zoom_k
+        bw = w * zoom_k
+        in_gap = pending_k is not None
+        if normalize:
+            # Mechanism control: report the box in lens-independent coordinates
+            x = base_x
+            bw = w
+        if in_gap and held_box is not None:
+            box = held_box             # production passes tracker._held_subject while holding
+        else:
+            box = BoundingBox(x - bw / 2, 300.0, bw, bw)
+            held_box = box
+        d = sd.step(monotonic_seconds=t, tracking_state="holding" if in_gap else "tracking",
+                    face_box=box, is_speaking=True, recent_speech_age_s=0.0)
+        if d.reason not in ("steady",):
+            events.append((round(t, 1), d.shot.value, d.reason, d.desired_optical_zoom_pos))
+        if d.request_optical_move:
+            # Optical change requested: the face box shifts once the lens settles (gap_s later)
+            target = {ShotType.CLOSE_UP: k, ShotType.MEDIUM: 1.0, ShotType.ESTABLISHING_WIDE: 1.0 / k}[d.shot]
+            pending_k = target
+            gap_until = t + gap_s
+        t = round(t + 1.0 / FPS, 3)
+    return events
+
+
+if __name__ == "__main__":
+    print("Scenario: stationary, continuously speaking performer; only the lens moves.\n")
+    for normalize in (False, True):
+        for offset in (0.0, 120.0, 240.0):
+            for k in (1.3, 1.6):
+                ev = run(offset, k, gap_s=1.5, normalize=normalize)
+                pullbacks = [e for e in ev if e[2] == "physical_movement_pullback"]
+                closeups = [e for e in ev if e[1] == "close_up"]
+                label = "normalized-coords (control)" if normalize else "raw frame coords (as 41a3122)"
+                print(f"{label:32s} offset={offset:5.0f}px k={k}: close_ups={len(closeups)} "
+                      f"false_movement_pullbacks={len(pullbacks)} first_events={ev[:6]}")
+
+# ---- output (sweep) ----
+settle_gap_s offset_px k | raw: closeups/false_pullbacks | normalized control: closeups/false_pullbacks
+ 1.2   120 1.3 | (2, 0) | (2, 0)
+ 1.2   120 1.6 | (2, 0) | (2, 0)
+ 1.2   240 1.3 | (2, 0) | (2, 0)
+ 1.2   240 1.6 | (2, 0) | (2, 0)
+ 1.2   400 1.3 | (2, 0) | (2, 0)
+ 1.2   400 1.6 | (2, 0) | (2, 0)
+ 1.5   120 1.3 | (2, 0) | (2, 0)
+ 1.5   120 1.6 | (2, 0) | (2, 0)
+ 1.5   240 1.3 | (2, 0) | (2, 0)
+ 1.5   240 1.6 | (2, 0) | (2, 0)
+ 1.5   400 1.3 | (2, 0) | (2, 0)
+ 1.5   400 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 1.8   120 1.3 | (2, 0) | (2, 0)
+ 1.8   120 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 1.8   240 1.3 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 1.8   240 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 1.8   400 1.3 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 1.8   400 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.0   120 1.3 | (2, 0) | (2, 0)
+ 2.0   120 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.0   240 1.3 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.0   240 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.0   400 1.3 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.0   400 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.2   120 1.3 | (2, 0) | (2, 0)
+ 2.2   120 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.2   240 1.3 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.2   240 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.2   400 1.3 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.2   400 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.6   120 1.3 | (2, 0) | (2, 0)
+ 2.6   120 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.6   240 1.3 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.6   240 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.6   400 1.3 | (2, 2) | (2, 0)  <-- FALSE PULLBACK
+ 2.6   400 1.6 | (2, 2) | (2, 0)  <-- FALSE PULLBACK

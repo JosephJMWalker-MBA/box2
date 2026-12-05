@@ -1,0 +1,39 @@
+== 2026-12-05T05:59:28Z public read-only probes
+--- HEAD https://box2.yurrmom.com/
+HTTP/1.1 200 Connection Established
+
+HTTP/2 403 
+date: Sat, 05 Dec 2026 05:59:29 GMT
+server: LiteSpeed
+vary: User-Agent
+alt-svc: h3=":443"; ma=2592000, h3-29=":443"; ma=2592000
+
+--- HEAD https://yurrmom.com/
+HTTP/1.1 200 Connection Established
+
+HTTP/2 403 
+date: Sat, 05 Dec 2026 05:59:29 GMT
+server: LiteSpeed
+vary: User-Agent
+alt-svc: h3=":443"; ma=2592000, h3-29=":443"; ma=2592000
+
+--- HEAD https://www.twitch.tv/cantonrefinery
+HTTP/1.1 200 Connection Established
+
+HTTP/2 103 
+link: <https://assets.twitch.tv>; rel=preconnect
+link: <https://assets.twitch.tv>; rel=preconnect; crossorigin
+
+HTTP/2 405 
+allow: GET
+x-frame-options: SAMEORIGIN
+x-xss-protection: 1; mode=block
+x-content-type-options: nosniff
+strict-transport-security: max-age=31536000
+cache-control: private, max-age=0
+date: Sat, 05 Dec 2026 05:59:30 GMT
+set-cookie: twitch.lohp.countryCode=US; domain=.twitch.tv; path=/; expires=Thu, 30 Dec 2027 05:59:30 GMT;
+== 2026-12-05T05:59:45Z
+box2 GET status=403 size=1242 type=text/html redirect=
+http:// box2 status=403 redirect=
+Twitch public-metadata query: denied by session permission policy -> BLOCKED (not retried, not worked around).

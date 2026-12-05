@@ -1,0 +1,131 @@
+### run_stage_director_simulate.log
+{"mode": "armed", "camera_action": "stage_wide", "cue": null, "remaining_seconds": null, "reason": "awaiting_host_confirmed_start", "capture_lifecycle": "armed_public", "step": "arm"}
+{"mode": "live", "camera_action": "track_face", "cue": null, "remaining_seconds": 600, "reason": "host_confirmed_set_start", "capture_lifecycle": "live_public", "step": "host_start"}
+{"mode": "live", "camera_action": "track_face", "cue": null, "remaining_seconds": 500, "reason": "", "capture_lifecycle": "live_public", "step": "elapsed_100s"}
+{"mode": "live", "camera_action": "track_face", "cue": null, "remaining_seconds": 61, "reason": "", "capture_lifecycle": "live_public", "step": "elapsed_539s"}
+{"mode": "live", "camera_action": "track_face", "cue": "warn_60", "remaining_seconds": 59, "reason": "", "capture_lifecycle": "live_public", "step": "elapsed_541s"}
+{"mode": "live", "camera_action": "track_face", "cue": null, "remaining_seconds": 16, "reason": "", "capture_lifecycle": "live_public", "step": "elapsed_584s"}
+{"mode": "live", "camera_action": "track_face", "cue": "warn_15", "remaining_seconds": 14, "reason": "", "capture_lifecycle": "live_public", "step": "elapsed_586s"}
+{"mode": "finished", "camera_action": "stage_wide", "cue": "time_up", "remaining_seconds": 0, "reason": "", "capture_lifecycle": "armed_public", "step": "elapsed_600s"}
+### run_stage_director_simulate___framing.log
+=== BOX2 STAGE DIRECTOR: SYNTHETIC FRAMING SIMULATION ===
+Mode: Offline prototype (no live camera or OBS connection)
+
+[2026-11-09T21:59:55Z] STEP: arm
+  Proposal: {"schema_version": "1.0", "timestamp_utc": "2026-11-09T21:59:55Z", "monotonic_seconds": 0.0, "mode": "armed", "camera_action": "stage_wide", "tracking_state": "disabled", "subject_lost": false, "source_resolution": {"width": 3840, "height": 2160}, "obs_crop": {"left": 0, "top": 0, "right": 0, "bottom": 0}, "framing": {"center_x": 1920.0, "center_y": 1080.0, "width": 3840, "height": 2160, "zoom_factor": 1.0}, "events": [], "cue": null, "remaining_seconds": null, "reason": "awaiting_host_confirmed_start", "capture_lifecycle": "armed_public"}
+
+[2026-11-09T22:00:00Z] STEP: host_start
+  Proposal: {"schema_version": "1.0", "timestamp_utc": "2026-11-09T22:00:00Z", "monotonic_seconds": 1000.0, "mode": "live", "camera_action": "track_face", "tracking_state": "acquiring", "subject_lost": false, "source_resolution": {"width": 3840, "height": 2160}, "obs_crop": {"left": 0, "top": 0, "right": 0, "bottom": 0}, "framing": {"center_x": 1920.0, "center_y": 1080.0, "width": 3840, "height": 2160, "zoom_factor": 1.0}, "events": ["performance_started"], "cue": null, "remaining_seconds": 600, "reason": "host_confirmed_set_start", "capture_lifecycle": "live_public"}
+
+[2026-11-09T22:00:00Z] STEP: host_start_comedian_onstage_center (elapsed: 0.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  Events: ['camera_subject_acquired']
+  OBS Crop: {'left': 0, 'top': 0, 'right': 0, 'bottom': 0}
+  Framing: center=(1920.0, 1079.83), zoom=1.0x
+
+[2026-11-09T22:00:05Z] STEP: comedian_pacing_slight_left (elapsed: 5.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  OBS Crop: {'left': 55, 'top': 0, 'right': 245, 'bottom': 169}
+  Framing: center=(1824.89, 995.46), zoom=1.085x
+
+[2026-11-09T22:00:10Z] STEP: offstage_bystander_ignored (elapsed: 10.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  OBS Crop: {'left': 149, 'top': 0, 'right': 452, 'bottom': 338}
+  Framing: center=(1768.78, 911.08), zoom=1.185x
+
+[2026-11-09T22:00:11Z] STEP: face_occluded_holding_framing (elapsed: 11.0s)
+  Mode: live | Camera: track_face | Tracking: holding
+  OBS Crop: {'left': 299, 'top': 55, 'right': 602, 'bottom': 452}
+  Framing: center=(1768.78, 881.61), zoom=1.306x
+
+[2026-11-09T22:00:11Z] STEP: face_returned_smooth_reacquisition (elapsed: 11.8s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  Events: ['camera_subject_reacquired']
+  OBS Crop: {'left': 449, 'top': 139, 'right': 752, 'bottom': 536}
+  Framing: center=(1768.78, 881.61), zoom=1.455x
+
+[2026-11-09T22:00:25Z] STEP: comedian_walks_stage_right (elapsed: 25.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  OBS Crop: {'left': 1197, 'top': 224, 'right': 304, 'bottom': 620}
+  Framing: center=(2366.45, 881.61), zoom=1.641x
+
+[2026-11-09T22:05:00Z] STEP: mid_set_comfortable_framing (elapsed: 300.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  OBS Crop: {'left': 1168, 'top': 308, 'right': 632, 'bottom': 705}
+  Framing: center=(2187.94, 881.61), zoom=1.883x
+
+[2026-11-09T22:09:01Z] STEP: warn_60_cue_fired (elapsed: 541.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  >>> CUE EMITTED: warn_60 (Remaining: 59s)
+  OBS Crop: {'left': 1138, 'top': 392, 'right': 962, 'bottom': 789}
+  Framing: center=(2008.14, 881.61), zoom=2.208x
+
+[2026-11-09T22:09:10Z] STEP: comedian_steps_offstage_last_seen (elapsed: 550.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  OBS Crop: {'left': 1288, 'top': 477, 'right': 1112, 'bottom': 874}
+  Framing: center=(2008.14, 881.61), zoom=2.668x
+
+[2026-11-09T22:09:11Z] STEP: comedian_away_holding_framing (elapsed: 551.0s)
+  Mode: live | Camera: track_face | Tracking: holding
+  OBS Crop: {'left': 1438, 'top': 561, 'right': 1262, 'bottom': 958}
+  Framing: center=(2008.14, 881.61), zoom=3.37x
+
+[2026-11-09T22:09:13Z] STEP: subject_lost_smooth_fallback_to_safe_wide (elapsed: 553.5s)
+  Mode: live | Camera: track_face | Tracking: lost
+  Events: ['camera_subject_lost']
+  OBS Crop: {'left': 1212, 'top': 648, 'right': 1188, 'bottom': 702}
+  Framing: center=(1931.93, 1053.15), zoom=2.668x
+
+[2026-11-09T22:09:20Z] STEP: comedian_returns_ambiguous_safety_check (elapsed: 560.0s)
+  Mode: live | Camera: track_face | Tracking: ambiguous
+  Events: ['performer_confirmation_required']
+  OBS Crop: {'left': 1062, 'top': 564, 'right': 1038, 'bottom': 618}
+  Framing: center=(1931.93, 1053.15), zoom=2.208x
+
+[2026-11-09T22:09:25Z] HOST ACTION: operator confirmed comedian on stage
+[2026-11-09T22:09:25Z] STEP: host_confirms_comedian_tracking_resumed (elapsed: 565.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  OBS Crop: {'left': 1212, 'top': 496, 'right': 1188, 'bottom': 854}
+  Framing: center=(1931.93, 900.84), zoom=2.668x
+
+[2026-11-09T22:09:46Z] STEP: warn_15_cue_fired (elapsed: 586.0s)
+  Mode: live | Camera: track_face | Tracking: tracking
+  >>> CUE EMITTED: warn_15 (Remaining: 14s)
+  OBS Crop: {'left': 1362, 'top': 580, 'right': 1338, 'bottom': 939}
+  Framing: center=(1931.93, 900.84), zoom=3.37x
+
+[2026-11-09T22:10:00Z] STEP: time_up_cue_switches_to_stage_wide (elapsed: 600.0s)
+  Mode: finished | Camera: stage_wide | Tracking: disabled
+  >>> CUE EMITTED: time_up (Remaining: 0s)
+  OBS Crop: {'left': 0, 'top': 0, 'right': 0, 'bottom': 0}
+  Framing: center=(1920.0, 1080.0), zoom=1.0x
+
+=== SIMULATION COMPLETE ===
+### run_stage_director_obs_request_fixture.log
+=== OBS WEBSOCKET v5 TRANSFORM FIXTURE VALIDATOR ===
+Canvas: 3840x2160 (4K 16:9) | Offline Schema Check
+
+[PASS] Fixture: stage_wide_full_frame
+  crop: Left=0, Top=0, Right=0, Bottom=0
+  scale: (1.0, 1.0) | bounds: 3840.0x2160.0 (OBS_BOUNDS_SCALE_INNER)
+
+[PASS] Fixture: center_medium_shot
+  crop: Left=1170, Top=478, Right=1170, Bottom=838
+  scale: (1.0, 1.0) | bounds: 3840.0x2160.0 (OBS_BOUNDS_SCALE_INNER)
+
+[PASS] Fixture: stage_left_boundary
+  crop: Left=0, Top=478, Right=2340, Bottom=838
+  scale: (1.0, 1.0) | bounds: 3840.0x2160.0 (OBS_BOUNDS_SCALE_INNER)
+
+[PASS] Fixture: stage_right_boundary
+  crop: Left=2340, Top=478, Right=0, Bottom=838
+  scale: (1.0, 1.0) | bounds: 3840.0x2160.0 (OBS_BOUNDS_SCALE_INNER)
+
+[PASS] Fixture: stage_top_headroom_boundary
+  crop: Left=1170, Top=26, Right=1170, Bottom=1291
+  scale: (1.0, 1.0) | bounds: 3840.0x2160.0 (OBS_BOUNDS_SCALE_INNER)
+
+[PASS] Fixture: capture_off_returns_none (verified fail-closed)
+[PASS] Fixture: backup_and_restore_fidelity
+
+Validation complete: ALL FIXTURES PASSED

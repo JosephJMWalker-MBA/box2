@@ -1,0 +1,128 @@
+# Stage Director suite @41a3122 (Python 3.13, numpy 2.5.3, Pillow 13.0, OpenCV headless 5.1.0; unshare -n)
+Micro-movements below dead-zone thresholds produce zero camera jitter. ... ok
+Sudden sprint/leap across stage is velocity-clamped to prevent jarring jumps. ... ok
+Performer turning away holds framing for 2.0s; timeout falls back to safe wide. ... ok
+Performer face returns after brief occlusion without resetting to safe wide. ... ok
+Vision/detections can never trigger set start without host confirmation. ... ok
+Proposal serializes to strictly valid JSON matching required schema. ... ok
+Audience and backstage people outside stage polygon are ignored. ... ok
+Performer moving across stage is smoothly followed with 16:9 framing. ... ok
+Revoking consent immediately drops framing to capture_off and null crop. ... ok
+On process start/reboot, default state must be OFF with capture_off. ... ok
+Second person on stage is ignored; explicit operator switch works cleanly. ... ok
+Extreme face size variation is clamped by zoom limits and rate-limited. ... ok
+Performance duration expires: time_up cue emitted and switches to safe wide. ... ok
+Arming a valid public booking transitions to ARMED_PUBLIC. ... ok
+BLANK_PUBLIC_OUTPUT conceals output while preserving stream; STOPPED terminates all I/O. ... ok
+Stage timer and cues must not advance or emit cues while awaiting host confirmation. ... ok
+A confirmed live set emits warn_60, warn_15, and time_up exactly once. ... ok
+On boot, default state must be NO_INPUT with zero read/write permissions. ... ok
+Booking with privacy_class='private' fails closed immediately. ... ok
+Detections/vision cannot trigger start_set without explicit host_confirmed=True. ... ok
+test_changed_identity_is_rejected (test_core.StageDirectorTests.test_changed_identity_is_rejected) ... ok
+test_default_fails_closed (test_core.StageDirectorTests.test_default_fails_closed) ... ok
+test_each_missing_grant_fails_closed (test_core.StageDirectorTests.test_each_missing_grant_fails_closed) ... ok
+test_future_snapshot_cannot_arm (test_core.StageDirectorTests.test_future_snapshot_cannot_arm) ... ok
+test_invalid_utc_rejected (test_core.StageDirectorTests.test_invalid_utc_rejected) ... ok
+test_large_jump_emits_only_urgent_cue (test_core.StageDirectorTests.test_large_jump_emits_only_urgent_cue) ... ok
+test_late_set_ends_at_booking_deadline (test_core.StageDirectorTests.test_late_set_ends_at_booking_deadline) ... ok
+test_manual_confirmation_required (test_core.StageDirectorTests.test_manual_confirmation_required) ... ok
+test_monotonic_regression_fails_closed (test_core.StageDirectorTests.test_monotonic_regression_fails_closed) ... ok
+test_no_replay_when_very_late_start (test_core.StageDirectorTests.test_no_replay_when_very_late_start) ... ok
+test_no_start_before_slot (test_core.StageDirectorTests.test_no_start_before_slot) ... ok
+test_old_revision_is_rejected (test_core.StageDirectorTests.test_old_revision_is_rejected) ... ok
+test_once_each_warning_and_time_up (test_core.StageDirectorTests.test_once_each_warning_and_time_up) ... ok
+test_private_cannot_arm (test_core.StageDirectorTests.test_private_cannot_arm) ... ok
+test_replacing_active_set_is_forbidden (test_core.StageDirectorTests.test_replacing_active_set_is_forbidden) ... ok
+test_revoked_grant_during_live_is_fail_closed (test_core.StageDirectorTests.test_revoked_grant_during_live_is_fail_closed) ... ok
+test_schedule_does_not_start_performance (test_core.StageDirectorTests.test_schedule_does_not_start_performance) ... ok
+test_stale_snapshot_cannot_arm (test_core.StageDirectorTests.test_stale_snapshot_cannot_arm) ... ok
+test_stop_disables_every_output (test_core.StageDirectorTests.test_stop_disables_every_output) ... ok
+test_timer_does_not_require_clip_permission (test_core.StageDirectorTests.test_timer_does_not_require_clip_permission) ... ok
+test_canvas_boundary_clamping (test_framing.FramingTests.test_canvas_boundary_clamping) ... ok
+test_dead_zone_suppresses_jitter (test_framing.FramingTests.test_dead_zone_suppresses_jitter) ... ok
+Centered framing (headroom_fraction=0.50) positions between the performer's eyes dead-center. ... ok
+test_fast_movement_rate_limited (test_framing.FramingTests.test_fast_movement_rate_limited) ... ok
+Default FramingConfig produces classic head-and-shoulders composition. ... ok
+test_medium_shot_aspect_and_headroom (test_framing.FramingTests.test_medium_shot_aspect_and_headroom) ... ok
+test_obs_crop_output (test_framing.FramingTests.test_obs_crop_output) ... ok
+Rapid performer walking across stage pulls framing wider for breathing room. ... ok
+Periodic room view establishes wide shot every interval and returns to close-up. ... ok
+test_zoom_bounds_clamped (test_framing.FramingTests.test_zoom_bounds_clamped) ... ok
+test_bounding_box_iou (test_geometry.GeometryTests.test_bounding_box_iou) ... ok
+test_bounding_box_properties (test_geometry.GeometryTests.test_bounding_box_properties) ... ok
+test_bounding_box_validation (test_geometry.GeometryTests.test_bounding_box_validation) ... ok
+test_stage_polygon_box_anchors (test_geometry.GeometryTests.test_stage_polygon_box_anchors) ... ok
+test_stage_polygon_containment (test_geometry.GeometryTests.test_stage_polygon_containment) ... ok
+First tracking frame must NOT instantly jump from 1.0x wide to 2.4x zoom. ... ok
+Irregular large time step (e.g. 5 seconds) must not cause unbounded leap. ... ok
+Small noise in face box height (within deadzone) must produce zero zoom change. ... ok
+Adapter confirm_subject and switch_subject must fail closed unless LIVE. ... ok
+Confirming without a specific box while ambiguous must be rejected and not auto-acquire stranger. ... ok
+After prolonged loss (>2s), tracker must not silently auto-acquire stranger B. ... ok
+A single subject teleporting 1500px in 0.05s must be rejected as implausible. ... ok
+When multiple faces appear onstage on initial frame, do NOT pick largest; require confirmation. ... ok
+Person appearing in performer's previous position after extended loss must NOT auto-acquire. ... ok
+When performer A disappears, tracker must HOLD for A and NOT latch onto B. ... ok
+A candidate with a 5x area change in 0.05s must be rejected. ... ok
+Active crop produces valid 16:9 pixel bounds clamped within source resolution. ... ok
+Capture off and none crop return full source frame coordinates. ... ok
+Capture off or emergency stop must yield a solid black frame (all zeros). ... ok
+Transforms active crops and stage-wide to strictly 1920x1080 canvas. ... ok
+A private booking must fail closed immediately with 0 reads and 0 writes. ... ok
+Revoking consent mid-stream immediately halts acquisition and closes sink (0 reads/writes after). ... ok
+Verifies genuine host-start, live framing, and emergency shutdown. ... ok
+Transform backup and restore request creation. ... ok
+translate_to_obs_request must reject zero, negative, or non-finite canvas/source dims. ... ok
+translate_to_obs_request must reject non-finite, negative, or excessive crops. ... ok
+translate_to_obs_request must raise ValueError on unknown strategies. ... ok
+Translates an internal OBSProposal into official OBS WebSocket v5 SetSceneItemTransform. ... ok
+Verifies fast speech ducking, anti-pumping hold, onstage bed, and soft broadcast limiter. ... ok
+Verifies ChessHeat exact geometry delta, legal destination counts, and typed layer headers. ... ok
+Verifies mtime-ordered ring segment selection handles wrap-around and ignores stale runs. ... ok
+Verifies that dynamic token renewal seamlessly updates camera URLs. ... ok
+Verifies `face_size_smoothing_tau` prevents detector box-size jitter from pumping camera zoom. ... ok
+Simulates camera disconnect where read() fails repeatedly. ... ok
+Verifies stand-up 2-line layout + active highlight, hallucination guard, 2.5s fade, and .srt clip export. ... ok
+Verifies marathon mode defaults to uninterrupted (0h) and filters stale 3-hour VOD ticker lines. ... ok
+Verifies calculation of next top of hour divisible by 3 hours. ... ok
+Verifies P1 room-bound audio provenance (rejecting wrong rooms/stalls) and #I visual quality checks. ... ok
+Verifies non-metronomic 01 Wide -> 02 Medium -> 03 Close-Up -> Pause/Movement -> Medium & #C conceal. ... ok
+Verifies zero-drop privacy/stage view mode resolution from state.json and ticker.json. ... ok
+Verifies RadioRotationScheduler alternates Suno <-> YurrMom Spotify blocks without pausing Spotify mid-ad. ... ok
+Verifies `rehearse` activates stage immediately and expires back to auto schedule. ... ok
+Verifies rollover only fires once per scheduled slot and respects min runtime. ... ok
+Verifies seconds_until_showtime math, Black Friday default theme, and hot-loaded YurrMom jokes in ticker. ... ok
+Verifies 9PM stage mode pauses Spotify/vocal shuffle for Stage Groove beds and gates off-stage room mic. ... ok
+Verifies Spotify Free ads & non-YurrMom artists trigger box2-ads swap while YurrMom & Suno air cleanly. ... ok
+Verifies default 'undertone' onstage mode keeps audible song undertone and carves vocal pocket. ... ok
+Verifies warning string formatting at different time thresholds before reset. ... ok
+test_acquire_and_track_performer (test_tracking.TrackingTests.test_acquire_and_track_performer) ... ok
+test_disabled_by_default (test_tracking.TrackingTests.test_disabled_by_default) ... ok
+Static portrait artwork inside exclusion zone is rejected and never tracked. ... ok
+Objects/pets on the floor (below human standing height) are strictly ignored. ... ok
+test_manual_subject_switch (test_tracking.TrackingTests.test_manual_subject_switch) ... ok
+test_offstage_bystanders_ignored (test_tracking.TrackingTests.test_offstage_bystanders_ignored) ... ok
+When allow_proximity_reacquisition=True, multiple candidates outside proximity stay ambiguous. ... ok
+When allow_proximity_reacquisition=True, single performer returning on stage auto-reacquires. ... ok
+test_reacquisition_after_brief_hold (test_tracking.TrackingTests.test_reacquisition_after_brief_hold) ... ok
+test_secondary_person_onstage_ignored (test_tracking.TrackingTests.test_secondary_person_onstage_ignored) ... ok
+test_subject_loss_hold_then_lost (test_tracking.TrackingTests.test_subject_loss_hold_then_lost) ... ok
+4-second H.264 I-frame 1-frame blips never lock, while a real performer locks in 4 frames. ... ok
+Disposable profile/collection creation must never modify live production Diag.json. ... ok
+setup_disposable_obs_environment must fail before writes if either test file exists when overwrite=False. ... ok
+Symlinks pointing into production OBS directories must be rejected by realpath guard. ... ok
+Synthetic test pattern must be exact 3840x2160 native 16:9 RGB PNG. ... ok
+Test and compare Strategies A, B, and C against a 1920x1080 canvas. ... ok
+test_blending_affects_wall_roi (test_wall_overlay.CameraFeedWallOverlayTests.test_blending_affects_wall_roi) ... ok
+test_fade_in_on_empty_stage (test_wall_overlay.CameraFeedWallOverlayTests.test_fade_in_on_empty_stage) ... ok
+test_fade_out_on_performer_presence (test_wall_overlay.CameraFeedWallOverlayTests.test_fade_out_on_performer_presence) ... ok
+test_initialization_and_mask (test_wall_overlay.CameraFeedWallOverlayTests.test_initialization_and_mask) ... ok
+Motion-adaptive EMA damps small 4s H.264 I-frame jumps (>70%) while passing car motion crisply. ... ok
+test_blending_affects_roi_and_preserves_black_background (test_wall_overlay.WallOverlayTests.test_blending_affects_roi_and_preserves_black_background) ... ok
+test_fade_in_when_stage_empty (test_wall_overlay.WallOverlayTests.test_fade_in_when_stage_empty) ... ok
+test_fade_out_when_performer_framed (test_wall_overlay.WallOverlayTests.test_fade_out_when_performer_framed) ... ok
+test_hot_reload_config (test_wall_overlay.WallOverlayTests.test_hot_reload_config) ... ok
+test_initialization_and_precomputation (test_wall_overlay.WallOverlayTests.test_initialization_and_precomputation) ... ok
+Ran 125 tests in 0.829s
+OK
