@@ -193,10 +193,12 @@ class SessionRecorder:
             pass
 
 
-def spawn_transcriber(paths: "box2_control.Paths", sessions_dir: Path, session_id: str) -> subprocess.Popen:
+def spawn_transcriber(paths: "box2_control.Paths", sessions_dir: Path, session_id: str, retry_failed: bool = False,
+                      follow: bool = True) -> subprocess.Popen:
     """Default transcription launcher: a separate, low-priority process."""
     cmd = [sys.executable, str(CODE_DIR / "box2_transcribe.py"), "--db", str(sessions_dir / "sessions.db"),
-           "--sessions-dir", str(sessions_dir), "--config", str(paths.config), "--session", session_id, "--follow"]
+           "--sessions-dir", str(sessions_dir), "--config", str(paths.config), "--session", session_id]
+    cmd += (["--follow"] if follow else []) + (["--retry-failed"] if retry_failed else [])
     log_path = sessions_dir / session_id / "transcribe.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as log_fh:

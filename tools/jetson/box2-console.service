@@ -1,0 +1,14 @@
+[Unit]
+Description=BOX2 Director Console (local owner controls; not started by the installer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/box2-stream/box2_stream.py console
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

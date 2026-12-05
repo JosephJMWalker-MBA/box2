@@ -26,6 +26,9 @@ Core commands:
   box2-stream export SESSION [--dest DIR] [--no-media] [--zip] | verify-export FOLDER
   box2-stream preserve MINUTES [--ending-minutes-ago N]   keep recent broadcast before the ring expires
   box2-stream import-clips              register earlier saved clips as sessions (files unchanged)
+  box2-stream capture-selftest [--asr]  offline check of the session recorder (synthetic source, temp folder)
+  box2-stream console-password          set the Director Console password (scrypt hash, mode 600)
+  box2-stream console [--bind A --port N]   run the Director Console (127.0.0.1:8765 by default)
   box2-stream auto | done               resume the nightly schedule (9PM-2AM stage, otherwise standby)
   box2-stream stage | privacy           manual view lock without dropping stream (privacy = standby)
   box2-stream private                   room camera and microphone not acquired; house programming stays on air
@@ -5206,6 +5209,14 @@ def main():
         n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
         for entry in box2_authority.AuditLog(AUDIT_FILE).tail(n):
             print(json.dumps(entry))
+    elif command in ('console', 'console-password'):
+        try:
+            import box2_console
+        except ImportError:  # pragma: no cover
+            from tools.jetson import box2_console
+        if command == 'console':
+            sys.exit(box2_console.main(sys.argv[2:], paths=PATHS))
+        sys.exit(box2_console.password_command(sys.argv[2:], paths=PATHS))
     elif command in box2_session_cli.COMMANDS:
         # rehearse --public|--private, finish, cancel, save, record, sessions, transcript, export, ...
         sys.exit(box2_session_cli.main(sys.argv[1:], paths=PATHS))

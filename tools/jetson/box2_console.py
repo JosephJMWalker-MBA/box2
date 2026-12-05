@@ -1,0 +1,1121 @@
+#!/usr/bin/env python3
+"""BOX2 Director Console (milestone M5): authenticated, mobile-friendly local controls.
+
+An independent process (``box2-stream console``): it keeps working when the stream service is
+stopped, and every control goes through the same command layer as the CLI (``box2_control.py``),
+so it is enforced by the same M2/M5 authority kernel. Standard library only; plain HTML, one CSS file
+and one JavaScript file (no inline script, no framework, no build step).
+
+Security (AGENTS.md, Security and privacy):
+
+* one owner password, stored as an scrypt hash in ``console_auth.json`` (mode 600), set on the device
+  with ``box2-stream console-password``; the console refuses to start without it;
+* server-side sessions in memory: random 256-bit token in an HttpOnly, SameSite=Strict cookie (Secure
+  over TLS); 30 minutes idle, 12 hours absolute; changing the password signs every browser out;
+* CSRF token on every state-changing request plus an Origin/Referer check; login form protected by a
+  double-submit token;
+* login rate limiting per address and overall, with lockout;
+* Host header allow-list (blocks DNS rebinding); request bodies capped; strict CSP without inline
+  script; frame denial; no-store caching; no directory listing (fixed static allow-list);
+* binds to 127.0.0.1 by default. Listening on the network needs TLS (``console.tls_cert`` and
+  ``console.tls_key``) or an explicit ``console.allow_insecure_lan: true``.
+
+Nothing here is reachable from the internet unless the owner forwards a port; do not do that.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import hmac
+import html
+import http.server
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+CODE_DIR = Path(__file__).resolve().parent
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
+
+try:
+    import box2_archive
+    import box2_authority
+    import box2_capture
+    import box2_control
+    import box2_sessions
+except ImportError:  # pragma: no cover
+    from tools.jetson import box2_archive, box2_authority, box2_capture, box2_control, box2_sessions  # type: ignore
+
+STATIC_DIR = CODE_DIR / "console"
+STATIC_FILES = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8"}
+COOKIE = "box2_console"
+LOGIN_COOKIE = "box2_login"
+MAX_BODY = 32 * 1024
+MIN_PASSWORD = 10
+SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1, "dklen": 32}
+SECURITY_HEADERS = {
+    "Content-Security-Policy": ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                                "media-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; "
+                                "base-uri 'none'"),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cache-Control": "no-store",
+}
+SID_RE = box2_sessions.SESSION_ID_RE
+
+
+def esc(value: Any) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def window_text(window: Any) -> str:
+    """['2026-12-05T21:00-05:00', '2026-12-06T02:00-05:00'] -> 'Sat Dec 5, 9:00 PM to 2:00 AM'."""
+    from datetime import datetime
+    try:
+        a, b = (datetime.fromisoformat(str(x)) for x in window)
+        fmt = lambda d: d.strftime("%I:%M %p").lstrip("0")
+        return f"{a.strftime('%a %b')} {a.day}, {fmt(a)} to {fmt(b)}"
+    except (TypeError, ValueError):
+        return str(window or "-")
+
+
+# --------------------------------------------------------------------------- configuration
+@dataclass
+class ConsoleSettings:
+    bind: str = "127.0.0.1"
+    port: int = 8765
+    tls_cert: str = ""
+    tls_key: str = ""
+    allow_insecure_lan: bool = False
+    idle_minutes: float = 30.0
+    absolute_hours: float = 12.0
+    operator: str = "owner"
+    allowed_hosts: Tuple[str, ...] = ()
+    max_failures_per_address: int = 5
+    max_failures_total: int = 20
+    lockout_minutes: float = 15.0
+
+    @classmethod
+    def from_config(cls, cfg: Dict[str, Any]) -> "ConsoleSettings":
+        c = cfg.get("console", {}) if isinstance(cfg.get("console"), dict) else {}
+        s = cls()
+        s.bind = str(c.get("bind", s.bind))
+        s.port = int(c.get("port", s.port))
+        s.tls_cert = str(c.get("tls_cert", "") or "")
+        s.tls_key = str(c.get("tls_key", "") or "")
+        s.allow_insecure_lan = bool(c.get("allow_insecure_lan", False))
+        s.idle_minutes = float(c.get("idle_minutes", s.idle_minutes))
+        s.absolute_hours = float(c.get("absolute_hours", s.absolute_hours))
+        s.operator = re.sub(r"[^A-Za-z0-9_.-]", "", str(c.get("operator", s.operator)))[:40] or "owner"
+        s.allowed_hosts = tuple(str(h).lower() for h in c.get("allowed_hosts", []) if str(h).strip())
+        return s
+
+    @property
+    def tls(self) -> bool:
+        return bool(self.tls_cert and self.tls_key)
+
+    def loopback_only(self) -> bool:
+        try:
+            return ipaddress.ip_address(self.bind).is_loopback
+        except ValueError:
+            return self.bind == "localhost"
+
+    def startup_problem(self) -> Optional[str]:
+        if not self.loopback_only() and not self.tls and not self.allow_insecure_lan:
+            return (f"console.bind is {self.bind}, which other devices can reach, but no TLS certificate is set. "
+                    "Set console.tls_cert and console.tls_key (see the owner command reference), or set "
+                    "console.allow_insecure_lan to true to accept an unencrypted password on your network.")
+        if self.tls and not (Path(self.tls_cert).expanduser().is_file() and Path(self.tls_key).expanduser().is_file()):
+            return "console.tls_cert or console.tls_key does not point to a readable file."
+        return None
+
+
+# --------------------------------------------------------------------------- password
+def _scrypt(password: str, salt: bytes, params: Dict[str, int]) -> bytes:
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=params["n"], r=params["r"], p=params["p"],
+                          dklen=params["dklen"], maxmem=64 * 1024 * 1024)
+
+
+def set_password(path: os.PathLike, password: str) -> None:
+    if len(password) < MIN_PASSWORD:
+        raise box2_control.CommandError(f"Use at least {MIN_PASSWORD} characters.")
+    salt = secrets.token_bytes(16)
+    record = {"version": 1, "scheme": "scrypt", **SCRYPT, "salt": salt.hex(),
+              "hash": _scrypt(password, salt, SCRYPT).hex(), "set_epoch": time.time()}
+    box2_control.write_json_atomic(path, record, mode=0o600)
+
+
+class PasswordFile:
+    """The owner's password hash; reloaded when the file changes (which signs everyone out)."""
+
+    def __init__(self, path: os.PathLike):
+        self.path = Path(path)
+        self._sig: Optional[Tuple[float, int]] = None
+        self._record: Optional[Dict[str, Any]] = None
+
+    def signature(self) -> Optional[Tuple[float, int]]:
+        try:
+            st = self.path.stat()
+            return (st.st_mtime, st.st_size)
+        except OSError:
+            return None
+
+    def load(self) -> Optional[Dict[str, Any]]:
+        sig = self.signature()
+        if sig != self._sig:
+            self._sig = sig
+            rec = box2_control.read_json(self.path) if sig else {}
+            self._record = rec if rec.get("scheme") == "scrypt" and rec.get("hash") and rec.get("salt") else None
+        return self._record
+
+    def configured(self) -> bool:
+        return self.load() is not None
+
+    def verify(self, password: str) -> bool:
+        rec = self.load()
+        if rec is None:
+            return False
+        try:
+            params = {k: int(rec[k]) for k in ("n", "r", "p", "dklen")}
+            got = _scrypt(password[:1024], bytes.fromhex(rec["salt"]), params)
+            return hmac.compare_digest(got, bytes.fromhex(rec["hash"]))
+        except (KeyError, ValueError, TypeError):
+            return False
+
+
+# --------------------------------------------------------------------------- sessions and limits
+@dataclass
+class WebSession:
+    operator: str
+    csrf: str
+    created: float
+    last: float
+    auth_sig: Any
+    flash: List[Tuple[str, str]] = field(default_factory=list)
+
+
+class SessionManager:
+    def __init__(self, idle_s: float, absolute_s: float, clock: Callable[[], float]):
+        self.idle_s, self.absolute_s, self.clock = idle_s, absolute_s, clock
+        self._sessions: Dict[str, WebSession] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def create(self, operator: str, auth_sig: Any) -> Tuple[str, WebSession]:
+        token = secrets.token_urlsafe(32)
+        now = self.clock()
+        s = WebSession(operator=operator, csrf=secrets.token_urlsafe(24), created=now, last=now, auth_sig=auth_sig)
+        with self._lock:
+            self._sessions[self._key(token)] = s
+        return token, s
+
+    def get(self, token: Optional[str], auth_sig: Any) -> Optional[WebSession]:
+        if not token or len(token) > 200:
+            return None
+        now = self.clock()
+        with self._lock:
+            k = self._key(token)
+            s = self._sessions.get(k)
+            if s is None:
+                return None
+            if s.auth_sig != auth_sig or now - s.last > self.idle_s or now - s.created > self.absolute_s:
+                del self._sessions[k]
+                return None
+            s.last = now
+            return s
+
+    def destroy(self, token: Optional[str]) -> None:
+        if token:
+            with self._lock:
+                self._sessions.pop(self._key(token), None)
+
+    def count(self) -> int:
+        return len(self._sessions)
+
+
+class LoginLimiter:
+    """Failed logins: at most N per address and M overall in the lockout window."""
+
+    def __init__(self, per_address: int, total: int, window_s: float, clock: Callable[[], float]):
+        self.per_address, self.total, self.window_s, self.clock = per_address, total, window_s, clock
+        self._fails: Dict[str, deque] = {}
+        self._all: deque = deque()
+        self._lock = threading.Lock()
+
+    def _prune(self, q: deque, now: float) -> None:
+        while q and now - q[0] > self.window_s:
+            q.popleft()
+
+    def retry_after(self, address: str) -> int:
+        now = self.clock()
+        with self._lock:
+            q = self._fails.get(address, deque())
+            self._prune(q, now)
+            self._prune(self._all, now)
+            waits = []
+            if len(q) >= self.per_address:
+                waits.append(self.window_s - (now - q[0]))
+            if len(self._all) >= self.total:
+                waits.append(self.window_s - (now - self._all[0]))
+            return int(max(waits) + 1) if waits else 0
+
+    def failed(self, address: str) -> None:
+        now = self.clock()
+        with self._lock:
+            self._fails.setdefault(address, deque()).append(now)
+            self._all.append(now)
+
+    def succeeded(self, address: str) -> None:
+        with self._lock:
+            self._fails.pop(address, None)
+
+
+# --------------------------------------------------------------------------- responses
+@dataclass
+class Response:
+    status: int = 200
+    body: bytes = b""
+    content_type: str = "text/html; charset=utf-8"
+    headers: List[Tuple[str, str]] = field(default_factory=list)
+    file: Optional[Path] = None
+    file_range: Optional[Tuple[int, int]] = None
+    cleanup: Optional[Path] = None
+
+    @classmethod
+    def redirect(cls, location: str, headers: Optional[List[Tuple[str, str]]] = None) -> "Response":
+        return cls(303, b"", headers=[("Location", location)] + (headers or []))
+
+    @classmethod
+    def text(cls, status: int, text: str, content_type: str = "text/plain; charset=utf-8") -> "Response":
+        return cls(status, text.encode("utf-8"), content_type)
+
+    @classmethod
+    def json(cls, value: Any, status: int = 200) -> "Response":
+        return cls(status, json.dumps(value, default=str).encode("utf-8"), "application/json")
+
+
+@dataclass
+class Request:
+    method: str
+    path: str
+    query: Dict[str, List[str]]
+    headers: Dict[str, str]
+    body: bytes
+    client: str
+
+    def q(self, name: str, default: str = "") -> str:
+        return (self.query.get(name) or [default])[0]
+
+    def cookie(self, name: str) -> Optional[str]:
+        for part in self.headers.get("cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return None
+
+    def form(self) -> Dict[str, str]:
+        ctype = self.headers.get("content-type", "")
+        if ctype.startswith("application/json"):
+            try:
+                data = json.loads(self.body.decode("utf-8") or "{}")
+                return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+            except (ValueError, UnicodeDecodeError):
+                return {}
+        parsed = urllib.parse.parse_qs(self.body.decode("utf-8", errors="replace"), keep_blank_values=True,
+                                       max_num_fields=50)
+        return {k: v[0] for k, v in parsed.items()}
+
+    def wants_json(self) -> bool:
+        return "application/json" in self.headers.get("accept", "")
+
+
+# --------------------------------------------------------------------------- the application
+class ConsoleApp:
+    def __init__(self, paths: "box2_control.Paths", settings: Optional[ConsoleSettings] = None,
+                 clock: Callable[[], float] = time.time, transcribe_launcher: Optional[Callable] = None,
+                 control_wait_s: float = 8.0):
+        self.paths = paths
+        self.settings = settings or ConsoleSettings.from_config(paths.cfg())
+        self.clock = clock
+        self.password = PasswordFile(paths.console_secret)
+        self.sessions = SessionManager(self.settings.idle_minutes * 60, self.settings.absolute_hours * 3600, clock)
+        self.limiter = LoginLimiter(self.settings.max_failures_per_address, self.settings.max_failures_total,
+                                    self.settings.lockout_minutes * 60, clock)
+        self.control_wait_s = control_wait_s
+        self.transcribe_launcher = transcribe_launcher
+        self._store = None
+        self.audit = box2_authority.AuditLog(paths.audit)
+
+    # ----- helpers -------------------------------------------------------------------------------
+    @property
+    def store(self) -> "box2_sessions.SessionStore":
+        if self._store is None:
+            self._store = box2_control.open_store(self.paths)
+        return self._store
+
+    def control(self, ws: WebSession) -> "box2_control.Control":
+        c = box2_control.Control(self.paths, origin="console", operator=ws.operator, wait_s=self.control_wait_s)
+        c._store = self.store
+        return c
+
+    def host_allowed(self, host_header: str) -> bool:
+        host = host_header.strip().lower()
+        if not host or len(host) > 255:
+            return False
+        if host.startswith("["):
+            name = host[1:host.find("]")] if "]" in host else ""
+        else:
+            name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+        try:
+            ipaddress.ip_address(name)
+            return True  # an address literal cannot be a rebinding attack
+        except ValueError:
+            pass
+        local = {"localhost", socket.gethostname().lower(), socket.gethostname().lower() + ".local"}
+        return name in local or name in self.settings.allowed_hosts
+
+    def same_origin(self, req: Request) -> bool:
+        host = req.headers.get("host", "")
+        for header in ("origin", "referer"):
+            value = req.headers.get(header)
+            if value:
+                parsed = urllib.parse.urlsplit(value)
+                return parsed.netloc.lower() == host.lower() and parsed.scheme in ("http", "https")
+        return True  # neither header (some privacy settings strip both): the CSRF token still applies
+
+    def cookie_header(self, name: str, value: str, max_age: Optional[int] = None, path: str = "/") -> str:
+        parts = [f"{name}={value}", f"Path={path}", "HttpOnly", "SameSite=Strict"]
+        if self.settings.tls:
+            parts.append("Secure")
+        if max_age is not None:
+            parts.append(f"Max-Age={max_age}")
+        return "; ".join(parts)
+
+    # ----- dispatch ------------------------------------------------------------------------------
+    def handle(self, req: Request) -> Response:
+        if not self.host_allowed(req.headers.get("host", "")):
+            return Response.text(400, "Unknown host name. Use this device's address.")
+        path = req.path
+        if path.startswith("/static/"):
+            return self.static(path[len("/static/"):])
+        if path == "/login":
+            return self.login_page(req) if req.method == "GET" else self.login(req)
+        if path == "/favicon.ico":
+            return Response(204)
+        token = req.cookie(COOKIE)
+        ws = self.sessions.get(token, self.password.signature())
+        if ws is None:
+            if req.wants_json() or path.startswith(("/api/", "/media/")) or req.method != "GET":
+                return Response.json({"ok": False, "error": "Sign in again."}, 401)
+            return Response.redirect("/login")
+        if req.method == "POST":
+            if not self.same_origin(req):
+                return Response.text(403, "Request refused: it did not come from this console.")
+            form = req.form()
+            supplied = req.headers.get("x-csrf-token") or form.get("csrf", "")
+            if not hmac.compare_digest(supplied.encode(), ws.csrf.encode()):
+                return Response.text(403, "Request refused: the page was out of date. Reload and try again.")
+            return self.post(req, ws, token, form)
+        if req.method != "GET":
+            return Response.text(405, "Method not allowed")
+        return self.get(req, ws)
+
+    def get(self, req: Request, ws: WebSession) -> Response:
+        path = req.path
+        if path == "/":
+            return self.dashboard(ws)
+        if path == "/api/status":
+            return Response.json(self.status_payload())
+        if path == "/sessions":
+            return self.sessions_page(req, ws)
+        m = re.fullmatch(r"/sessions/([^/]+)", path)
+        if m and SID_RE.match(m.group(1)):
+            return self.session_page(m.group(1), ws)
+        m = re.fullmatch(r"/sessions/([^/]+)/transcript", path)
+        if m and SID_RE.match(m.group(1)):
+            return self.transcript_download(m.group(1), req)
+        m = re.fullmatch(r"/sessions/([^/]+)/export\.zip", path)
+        if m and SID_RE.match(m.group(1)):
+            return self.export_download(m.group(1), req, ws)
+        m = re.fullmatch(r"/media/([^/]+)/([0-9]{1,6})", path)
+        if m and SID_RE.match(m.group(1)):
+            return self.media(m.group(1), int(m.group(2)), req)
+        return Response.text(404, "Not found")
+
+    # ----- static --------------------------------------------------------------------------------
+    def static(self, name: str) -> Response:
+        if name not in STATIC_FILES:
+            return Response.text(404, "Not found")
+        resp = Response(200, (STATIC_DIR / name).read_bytes(), STATIC_FILES[name])
+        return resp
+
+    # ----- login ---------------------------------------------------------------------------------
+    def login_page(self, req: Request, message: str = "", status: int = 200) -> Response:
+        if not self.password.configured():
+            body = ("<h1>Director Console</h1><p class=\"warn\">No console password is set. On the BOX2 device run "
+                    "<code>box2-stream console-password</code>, then reload this page.</p>")
+            return Response(503, self.page("Sign in", body, None).encode())
+        nonce = secrets.token_urlsafe(24)
+        body = (f"<h1>Director Console</h1>"
+                + (f"<p class=\"warn\" role=\"alert\">{esc(message)}</p>" if message else "")
+                + "<form method=\"post\" action=\"/login\" class=\"card\">"
+                f"<input type=\"hidden\" name=\"login_csrf\" value=\"{esc(nonce)}\">"
+                "<label for=\"password\">Owner password</label>"
+                "<input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required "
+                "maxlength=\"1024\" autofocus>"
+                "<button type=\"submit\" class=\"primary\">Sign in</button></form>")
+        return Response(status, self.page("Sign in", body, None).encode(),
+                        headers=[("Set-Cookie", self.cookie_header(LOGIN_COOKIE, nonce, 600, "/login"))])
+
+    def login(self, req: Request) -> Response:
+        if req.method != "POST":
+            return Response.text(405, "Method not allowed")
+        if not self.password.configured():
+            return self.login_page(req)
+        wait = self.limiter.retry_after(req.client)
+        if wait:
+            self.audit.record("console_login_locked", client=req.client)
+            resp = self.login_page(req, f"Too many failed sign-ins. Try again in {wait // 60 + 1} minutes.", 429)
+            resp.headers.append(("Retry-After", str(wait)))
+            return resp
+        form = req.form()
+        nonce = req.cookie(LOGIN_COOKIE) or ""
+        if not (self.same_origin(req) and nonce and hmac.compare_digest(nonce.encode(), form.get("login_csrf", "").encode())):
+            return self.login_page(req, "The sign-in page was out of date. Try again.", 403)
+        if not self.password.verify(form.get("password", "")):
+            self.limiter.failed(req.client)
+            self.audit.record("console_login_failed", client=req.client)
+            return self.login_page(req, "Wrong password.", 401)
+        self.limiter.succeeded(req.client)
+        token, ws = self.sessions.create(self.settings.operator, self.password.signature())
+        self.audit.record("console_login", client=req.client, operator=ws.operator)
+        return Response.redirect("/", [("Set-Cookie", self.cookie_header(COOKIE, token)),
+                                       ("Set-Cookie", self.cookie_header(LOGIN_COOKIE, "", 0, "/login"))])
+
+    # ----- pages ---------------------------------------------------------------------------------
+    def page(self, title: str, body: str, ws: Optional[WebSession], flash: Iterable[Tuple[str, str]] = ()) -> str:
+        nav = ""
+        if ws is not None:
+            nav = ("<nav aria-label=\"Console\"><a href=\"/\">Status</a> <a href=\"/sessions\">Sessions</a>"
+                   "<form method=\"post\" action=\"/logout\" class=\"inline\">"
+                   f"<input type=\"hidden\" name=\"csrf\" value=\"{esc(ws.csrf)}\">"
+                   "<button type=\"submit\" class=\"link\">Sign out</button></form></nav>")
+        notes = "".join(f"<p class=\"flash {esc(kind)}\" role=\"status\">{esc(text)}</p>" for kind, text in flash)
+        csrf_meta = f"<meta name=\"csrf\" content=\"{esc(ws.csrf)}\">" if ws else ""
+        return ("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                f"<title>{esc(title)} · BOX2</title>{csrf_meta}"
+                "<link rel=\"stylesheet\" href=\"/static/console.css\">"
+                "<script src=\"/static/console.js\" defer></script></head>"
+                f"<body><header>{nav}</header><main id=\"main\">{notes}{body}</main></body></html>")
+
+    def _take_flash(self, ws: WebSession) -> List[Tuple[str, str]]:
+        flash, ws.flash = ws.flash, []
+        return flash
+
+    def status_payload(self) -> Dict[str, Any]:
+        c = box2_control.Control(self.paths, origin="console")
+        c._store = self.store
+        st = c.status()
+        st["now_epoch"] = self.clock()
+        auths = st["authorities"]
+        if st["mode"] == "off":
+            st["on_air_text"], st["air_class"] = "Stream off: nothing is broadcast.", "off"
+        elif auths.get("room_video") or auths.get("room_audio"):
+            st["on_air_text"], st["air_class"] = "ON AIR: stage camera and microphone (PUBLIC)", "public"
+        else:
+            st["on_air_text"], st["air_class"] = ("On air: house programming only. Nothing from the room is broadcast.",
+                                                  "private")
+        s = st.get("session")
+        if st["recording"] and s:
+            where = "on this device only (private)" if s.get("privacy") == "private" else "on this device"
+            st["recording_text"] = f"Recording {where}"
+        elif s:
+            st["recording_text"] = "Session open but NOT recording (is the stream service running?)"
+        else:
+            st["recording_text"] = "Not recording"
+        return st
+
+    def dashboard(self, ws: WebSession) -> Response:
+        st = self.status_payload()
+        csrf = esc(ws.csrf)
+        s = st.get("session")
+        hidden = f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">"
+        yes = lambda v: "yes" if v else "no"
+
+        def button(action: str, label: str, cls: str = "", extra: str = "", confirm: str = "") -> str:
+            data = f" data-confirm=\"{esc(confirm)}\"" if confirm else ""
+            return (f"<form method=\"post\" action=\"/action/{action}\" class=\"inline\"{data}>{hidden}{extra}"
+                    f"<button type=\"submit\" class=\"{cls}\">{esc(label)}</button></form>")
+
+        status_html = (
+            f"<section id=\"status\" class=\"status air-{esc(st['air_class'])}\" aria-live=\"polite\" "
+            f"data-poll=\"/api/status\">"
+            f"<p id=\"on-air\" class=\"onair\">{esc(st['on_air_text'])}</p>"
+            f"<h1 id=\"mode-label\">{esc(st['mode_label'])}</h1>"
+            f"<p id=\"mode-reason\" class=\"muted\">{esc(st['reason'])}</p>"
+            "<dl class=\"facts\">"
+            f"<dt>Room camera on air</dt><dd id=\"room-video\">{yes(st['authorities'].get('room_video'))}</dd>"
+            f"<dt>Room microphone on air</dt><dd id=\"room-audio\">{yes(st['authorities'].get('room_audio'))}</dd>"
+            f"<dt>Recording</dt><dd id=\"recording\">{esc(st['recording_text'])}</dd>"
+            f"<dt>Transcription</dt><dd id=\"transcript\">{esc((s or {}).get('transcript_state', '-'))}</dd>"
+            f"<dt>Stream service</dt><dd id=\"service\">{'running' if st['service_running'] else 'NOT running'}</dd>"
+            f"<dt>Free for sessions</dt><dd id=\"disk\">{esc(st['disk_free_gb'])} GB</dd>"
+            "</dl></section>")
+        if s:
+            timers = (f"<p class=\"timers\"><span>Elapsed <b id=\"elapsed\" data-seconds=\"{esc(s['elapsed_s'])}\">"
+                      f"{esc(box2_sessions.hms(s['elapsed_s']))}</b></span>"
+                      + (f" <span>Left <b id=\"remaining\" data-seconds=\"{esc(s['remaining_s'])}\">"
+                         f"{esc(box2_sessions.hms(s['remaining_s']))}</b> (ends {esc(s['planned_end_local'])})</span>"
+                         if s.get("remaining_s") is not None else "")
+                      + f" <span>Recorded <b id=\"recorded\">{esc(box2_sessions.hms(s['recorded_s']))}</b></span></p>")
+            then = ("<label for=\"then\">Afterwards</label><select id=\"then\" name=\"then\">"
+                    "<option value=\"standby\">Standby (wall sign)</option><option value=\"auto\">Nightly schedule"
+                    "</option><option value=\"private\">Private room</option></select>")
+            controls = (button("finish", "Finish (recording is kept)", "primary", then if s["kind"] == "private_rehearsal" else "")
+                        + button("cancel", "Cancel (discard)", "danger", confirm="Discard this session? It can be "
+                                 "restored for 24 hours."))
+            session_html = (f"<section id=\"active\" class=\"card\"><h2>{esc(s['kind_label'])}</h2>"
+                            f"<p><a href=\"/sessions/{esc(s['id'])}\">{esc(s['id'])}</a>"
+                            f"{(' · ' + esc(s['title'])) if s['title'] else ''}</p>{timers}{controls}</section>")
+        else:
+            minutes = esc(int(box2_control.session_settings(self.paths.cfg())["default_minutes"]))
+            session_html = (
+                "<section id=\"start\" class=\"card\"><h2>Private rehearsal</h2>"
+                "<p class=\"muted\">Records the stage camera and microphone on this device only, with a transcript. "
+                "Twitch keeps showing house programming; nothing from the room goes on air.</p>"
+                f"<form method=\"post\" action=\"/action/rehearse-private\">{hidden}"
+                f"<label for=\"minutes\">Minutes</label><input id=\"minutes\" name=\"minutes\" type=\"number\" "
+                f"min=\"1\" max=\"240\" value=\"{minutes}\" inputmode=\"numeric\" required>"
+                "<label for=\"title\">Title (optional)</label><input id=\"title\" name=\"title\" maxlength=\"200\">"
+                "<details><summary>Recording someone else?</summary><label for=\"guest\">Their written consent "
+                "(reference)</label><input id=\"guest\" name=\"guest_consent\" maxlength=\"200\" "
+                "placeholder=\"e.g. signed form 12/05 #3\"></details>"
+                "<button type=\"submit\" class=\"primary\">Start private rehearsal</button></form></section>")
+        modes_html = (
+            "<section id=\"modes\" class=\"card\"><h2>Room and schedule</h2><div class=\"buttons\">"
+            + button("standby", "Standby (wall sign)")
+            + button("private", "Private room (no camera or mic)")
+            + button("auto", "Nightly schedule")
+            + button("restore-standby", "End everything, standby", "secondary",
+                     confirm="End any session (kept) and put standby on air?")
+            + "</div><details class=\"public\"><summary>Go public (on air)</summary>"
+            "<p class=\"warn\">These put the stage camera and microphone ON AIR to Twitch.</p>"
+            f"<form method=\"post\" action=\"/action/stage\">{hidden}"
+            "<label class=\"check\"><input type=\"checkbox\" name=\"confirm_public\" value=\"yes\" required> "
+            "I want the stage on air now</label><button type=\"submit\" class=\"danger\">Public stage</button></form>"
+            f"<form method=\"post\" action=\"/action/rehearse-public\">{hidden}"
+            "<label for=\"pub-min\">Public rehearsal minutes</label><input id=\"pub-min\" name=\"minutes\" "
+            "type=\"number\" min=\"1\" max=\"240\" value=\"30\" inputmode=\"numeric\">"
+            "<label class=\"check\"><input type=\"checkbox\" name=\"confirm_public\" value=\"yes\" required> "
+            "I want this rehearsal on air</label><button type=\"submit\" class=\"danger\">Public rehearsal</button></form>"
+            + (button("record-start", "Record this public performance", "secondary") if st["public"] and not s else "")
+            + (button("record-stop", "Stop public recording", "secondary") if s and s.get("kind") == "public_performance" else "")
+            + "</details><div class=\"buttons\">"
+            + (button("off", "Stream off", "secondary", confirm="Stop the Twitch stream completely?")
+               if st["mode"] != "off" else
+               button("on", "Stream on (house programming + nightly schedule)", "secondary",
+                      "<input type=\"hidden\" name=\"confirm_public\" value=\"yes\">",
+                      confirm="Start streaming? The nightly schedule puts the stage on air from 9 PM."))
+            + "</div></section>")
+        info_html = (f"<section class=\"card muted\"><p>Schedule: {esc(st['schedule'])}. Next live window: "
+                     f"{esc(window_text(st.get('next_live_window_local')))}.</p>"
+                     f"<p>{esc(st.get('nvr_independent_recording') or '')}</p>"
+                     f"<p>Now: <span id=\"now\">{esc(st['now_local'])}</span></p></section>")
+        body = status_html + session_html + modes_html + info_html
+        return Response(200, self.page("Status", body, ws, self._take_flash(ws)).encode())
+
+    def sessions_page(self, req: Request, ws: WebSession) -> Response:
+        q = req.q("q").strip()[:200]
+        show_all = req.q("all") == "1"
+        parts = ["<h1>Sessions</h1><form method=\"get\" action=\"/sessions\" class=\"card search\" role=\"search\">"
+                 f"<label for=\"q\">Search transcripts</label><input id=\"q\" name=\"q\" value=\"{esc(q)}\" "
+                 "maxlength=\"200\"><button type=\"submit\">Search</button></form>"]
+        if q:
+            hits = self.store.search(q, limit=100)
+            parts.append(f"<h2>{len(hits)} match(es)</h2><ul class=\"hits\">")
+            for h in hits:
+                parts.append(f"<li><a href=\"/sessions/{esc(h['session_id'])}#t={h['start_s']:.1f}\">"
+                             f"{esc(h['title'] or h['session_id'])} at {esc(box2_sessions.hms(h['start_s']))}</a>"
+                             f"<br><q>{esc(h['text'].strip())}</q></li>")
+            parts.append("</ul>")
+        rows = self.store.list_sessions(limit=200)
+        if not show_all:
+            rows = [s for s in rows if s["state"] not in (box2_sessions.CANCELLED, box2_sessions.FAILED)]
+        parts.append("<ul class=\"sessions\">")
+        for s in rows:
+            sm = self.store.summary(s)
+            parts.append(f"<li class=\"state-{esc(sm['state'])} privacy-{esc(sm['privacy'])}\">"
+                         f"<a href=\"/sessions/{esc(sm['id'])}\"><b>{esc(sm['title'] or sm['kind_label'])}</b></a>"
+                         f"<br><span class=\"muted\">{esc(sm['kind_label'])} · {esc(sm['started_local'] or sm['created_local'])}"
+                         f" · {esc(box2_sessions.hms(sm['recorded_s']))} · {esc(sm['state'])} · transcript "
+                         f"{esc(sm['transcript_state'])}</span></li>")
+        parts.append("</ul>" if rows else "</ul><p>No sessions yet.</p>")
+        parts.append(f"<p><a href=\"/sessions?all={'0' if show_all else '1'}\">"
+                     f"{'Hide' if show_all else 'Show'} cancelled and failed sessions</a></p>")
+        return Response(200, self.page("Sessions", "".join(parts), ws, self._take_flash(ws)).encode())
+
+    def session_page(self, sid: str, ws: WebSession) -> Response:
+        s = self.store.get(sid)
+        if s is None:
+            return Response.text(404, "No such session")
+        sm = self.store.summary(s)
+        csrf = esc(ws.csrf)
+        hidden = f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">"
+        segs = [g for g in self.store.segments(sid) if self.store.segment_path(s, g).exists()]
+        seg_data = json.dumps([{"seq": g["seq"], "offset": round(g["start_offset_s"], 3),
+                                "duration": round(g["duration_s"], 3)} for g in segs])
+        player = ("<section class=\"card\"><video id=\"player\" controls preload=\"metadata\" playsinline "
+                  f"data-sid=\"{esc(sid)}\" data-segments=\"{esc(seg_data)}\""
+                  + (f" src=\"/media/{esc(sid)}/{segs[0]['seq']}\"" if segs else "") + "></video>"
+                  "<p class=\"muted\">Session time <b id=\"session-time\">0:00</b>. Segments: "
+                  + " ".join(f"<a href=\"/media/{esc(sid)}/{g['seq']}\" data-seek=\"{g['start_offset_s']:.2f}\">"
+                             f"{esc(box2_sessions.hms(g['start_offset_s']))}</a>" for g in segs)
+                  + "</p></section>") if segs else "<p class=\"warn\">No media for this session.</p>"
+        orig = self.store.observations(sid)
+        caps = self.store.caption_lines(sid)
+
+        def lines(items: List[Dict[str, Any]]) -> str:
+            return "".join(f"<li><a href=\"#t={x['start_s']:.1f}\" data-seek=\"{x['start_s']:.2f}\">"
+                           f"{esc(box2_sessions.hms(x['start_s']))}</a> {esc(x['text'].strip())}</li>" for x in items)
+        transcript = (
+            "<section class=\"card\"><h2>Transcript</h2>"
+            f"<p class=\"muted\">State: {esc(sm['transcript_state'])}"
+            + (f" — {esc(s['transcript_error'])}" if s["transcript_error"] else "") + "</p>"
+            f"<details open><summary>Original speech recognition ({len(orig)} lines, unedited)</summary>"
+            f"<ol class=\"transcript\">{lines(orig)}</ol></details>"
+            f"<details><summary>Filtered captions ({len(caps)} lines)</summary>"
+            f"<ol class=\"transcript\">{lines(caps)}</ol></details>"
+            f"<p>Download: <a href=\"/sessions/{esc(sid)}/transcript?layer=original&amp;format=txt\">text</a> · "
+            f"<a href=\"/sessions/{esc(sid)}/transcript?layer=original&amp;format=srt\">SRT</a> · "
+            f"<a href=\"/sessions/{esc(sid)}/transcript?layer=original&amp;format=vtt\">VTT</a> · "
+            f"<a href=\"/sessions/{esc(sid)}/transcript?layer=filtered&amp;format=srt\">filtered SRT</a></p>"
+            + (f"<form method=\"post\" action=\"/sessions/{esc(sid)}/transcribe\" class=\"inline\">{hidden}"
+               "<button type=\"submit\">Transcribe again (retry failed parts)</button></form>"
+               if sm["state"] not in box2_sessions.ACTIVE_STATES and s["transcribe"] else "")
+            + "</section>")
+        hl_items = "".join(
+            f"<li><a href=\"#t={h['start_s']:.1f}\" data-seek=\"{h['start_s']:.2f}\">{esc(box2_sessions.hms(h['start_s']))}"
+            f"–{esc(box2_sessions.hms(h['end_s']))}</a> <b>{esc(h['label'])}</b> {esc(h['note'])}"
+            f"<form method=\"post\" action=\"/sessions/{esc(sid)}/highlight-remove\" class=\"inline\">{hidden}"
+            f"<input type=\"hidden\" name=\"id\" value=\"{h['id']}\"><button type=\"submit\" class=\"link\">remove"
+            "</button></form></li>" for h in self.store.highlights(sid))
+        highlights = (
+            f"<section class=\"card\"><h2>Highlights</h2><ul>{hl_items}</ul>"
+            f"<form method=\"post\" action=\"/sessions/{esc(sid)}/highlight\" class=\"grid\">{hidden}"
+            "<label for=\"hs\">Start</label><input id=\"hs\" name=\"start\" placeholder=\"1:15\" required maxlength=\"12\">"
+            "<label for=\"he\">End</label><input id=\"he\" name=\"end\" placeholder=\"1:40\" required maxlength=\"12\">"
+            "<label for=\"hl\">Label</label><input id=\"hl\" name=\"label\" maxlength=\"120\">"
+            "<label for=\"hn\">Note</label><input id=\"hn\" name=\"note\" maxlength=\"2000\">"
+            "<button type=\"button\" class=\"secondary\" data-mark=\"hs\">Start = now</button>"
+            "<button type=\"button\" class=\"secondary\" data-mark=\"he\">End = now</button>"
+            "<button type=\"submit\">Add highlight</button></form></section>")
+        manage = ["<section class=\"card\"><h2>Keep, export or remove</h2>"]
+        if sm["state"] in (box2_sessions.FINISHED, box2_sessions.SAVED):
+            manage.append(f"<form method=\"post\" action=\"/sessions/{esc(sid)}/save\">{hidden}"
+                          f"<label for=\"st\">Title</label><input id=\"st\" name=\"title\" value=\"{esc(s['title'])}\" "
+                          "maxlength=\"200\"><label for=\"sn\">Notes</label><textarea id=\"sn\" name=\"notes\" "
+                          f"maxlength=\"4000\">{esc(s['notes'])}</textarea><button type=\"submit\" class=\"primary\">"
+                          f"{'Update' if sm['state'] == 'saved' else 'Save (keep for good)'}</button></form>")
+        if sm["state"] == box2_sessions.CANCELLED:
+            manage.append(f"<form method=\"post\" action=\"/sessions/{esc(sid)}/restore\">{hidden}"
+                          "<button type=\"submit\" class=\"primary\">Restore</button></form>")
+        if sm["state"] not in box2_sessions.ACTIVE_STATES:
+            manage.append(f"<p><a class=\"button\" href=\"/sessions/{esc(sid)}/export.zip\">Download export (zip)</a> "
+                          f"<a href=\"/sessions/{esc(sid)}/export.zip?media=0\">without media</a></p>"
+                          f"<form method=\"post\" action=\"/sessions/{esc(sid)}/delete\" "
+                          f"data-confirm=\"Delete this session, its media and every transcript layer for good?\">"
+                          f"{hidden}<label for=\"dc\">Type the last four characters ({esc(sid[-4:])}) to delete for good"
+                          "</label><input id=\"dc\" name=\"confirm\" maxlength=\"8\" autocomplete=\"off\">"
+                          "<button type=\"submit\" class=\"danger\">Delete</button></form>")
+        manage.append("</section>")
+        prov = json.loads(s["provenance_json"] or "{}")
+        about = (f"<section class=\"card muted\"><p>{esc(sm['kind_label'])} · {esc(sm['privacy'])} · {esc(sm['state'])}"
+                 f"{' · interrupted' if sm['interrupted'] else ''} · started {esc(sm['started_local'])} · "
+                 f"{esc(box2_sessions.hms(sm['recorded_s']))} recorded in {sm['segments']} segment(s)"
+                 f"{(' · subject ' + esc(sm['subject'])) if sm['subject'] != 'owner' else ''}</p>"
+                 + (f"<p>Source: {esc(prov.get('source'))}</p>" if prov.get("source") else "")
+                 + f"<p>{esc(box2_archive.EVIDENCE_NOTE)}</p></section>")
+        head = f"<h1>{esc(s['title'] or sm['kind_label'])}</h1><p class=\"muted\">{esc(sid)}</p>"
+        body = head + player + transcript + highlights + "".join(manage) + about
+        return Response(200, self.page(s["title"] or sid, body, ws, self._take_flash(ws)).encode())
+
+    # ----- downloads -----------------------------------------------------------------------------
+    def media(self, sid: str, seq: int, req: Request) -> Response:
+        s = self.store.get(sid)
+        seg = next((g for g in self.store.segments(sid) if g["seq"] == seq), None) if s else None
+        if seg is None:
+            return Response.text(404, "Not found")
+        path = self.store.segment_path(s, seg)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return Response.text(404, "Not found")
+        ctype = "video/mp4" if path.suffix.lower() in (".mp4", ".m4v") else "application/octet-stream"
+        rng = req.headers.get("range", "")
+        headers = [("Accept-Ranges", "bytes")]
+        if rng:
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+            if not m or (not m.group(1) and not m.group(2)):
+                return Response(416, b"", headers=[("Content-Range", f"bytes */{size}")])
+            if m.group(1):
+                start = int(m.group(1))
+                end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            else:
+                start, end = max(0, size - int(m.group(2))), size - 1
+            if start >= size or start > end:
+                return Response(416, b"", headers=[("Content-Range", f"bytes */{size}")])
+            headers.append(("Content-Range", f"bytes {start}-{end}/{size}"))
+            return Response(206, content_type=ctype, headers=headers, file=path, file_range=(start, end))
+        return Response(200, content_type=ctype, headers=headers, file=path, file_range=(0, size - 1))
+
+    def transcript_download(self, sid: str, req: Request) -> Response:
+        if self.store.get(sid) is None:
+            return Response.text(404, "Not found")
+        layer = req.q("layer", "original")
+        fmt = req.q("format", "txt")
+        if layer not in ("original", "filtered") or fmt not in ("txt", "srt", "vtt", "jsonl") or \
+                (layer == "filtered" and fmt == "jsonl"):
+            return Response.text(400, "Unknown layer or format")
+        text = box2_archive.render_transcript(self.store, sid, layer, fmt)
+        ctype = {"txt": "text/plain", "srt": "application/x-subrip", "vtt": "text/vtt", "jsonl": "application/x-ndjson"}[fmt]
+        return Response(200, text.encode("utf-8"), f"{ctype}; charset=utf-8", headers=[
+            ("Content-Disposition", f"attachment; filename=\"{sid}.{layer}.{fmt}\"")])
+
+    def export_download(self, sid: str, req: Request, ws: WebSession) -> Response:
+        s = self.store.get(sid)
+        if s is None:
+            return Response.text(404, "Not found")
+        include_media = req.q("media", "1") != "0"
+        need_gb = (self.store.recorded_bytes(sid) / 1e9 if include_media else 0) + 0.5
+        tmp_root = self.paths.sessions_dir(self.paths.cfg()) / ".export-tmp"
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        if box2_control.disk_free_gb(tmp_root) < need_gb:
+            return Response.text(507, "Not enough free disk to build the export.")
+        work = Path(tempfile.mkdtemp(dir=str(tmp_root)))
+        try:
+            z = box2_archive.export_session(self.store, sid, work, include_media=include_media, make_zip=True,
+                                            exported_by=f"console:{ws.operator}")
+        except box2_control.CommandError as exc:
+            shutil.rmtree(work, ignore_errors=True)
+            return Response.text(409, str(exc))
+        self.audit.record("operator_command", command="export", origin="console", operator=ws.operator,
+                          session_id=sid, media=include_media)
+        size = z.stat().st_size
+        return Response(200, content_type="application/zip", file=z, file_range=(0, size - 1), cleanup=work,
+                        headers=[("Content-Disposition", f"attachment; filename=\"{sid}.zip\"")])
+
+    # ----- actions -------------------------------------------------------------------------------
+    def post(self, req: Request, ws: WebSession, token: Optional[str], form: Dict[str, str]) -> Response:
+        path = req.path
+        if path == "/logout":
+            self.sessions.destroy(token)
+            self.audit.record("console_logout", operator=ws.operator)
+            return Response.redirect("/login", [("Set-Cookie", self.cookie_header(COOKIE, "", 0))])
+        m = re.fullmatch(r"/action/([a-z-]+)", path)
+        back = "/"
+        try:
+            if m:
+                message = self.action(m.group(1), form, ws)
+            else:
+                m = re.fullmatch(r"/sessions/([^/]+)/([a-z-]+)", path)
+                if not (m and SID_RE.match(m.group(1))):
+                    return Response.text(404, "Not found")
+                back = f"/sessions/{m.group(1)}"
+                message, back = self.session_action(m.group(1), m.group(2), form, ws, back)
+            ok, text = True, message
+        except box2_control.CommandError as exc:
+            ok, text = False, str(exc)
+        except (KeyError, ValueError) as exc:
+            ok, text = False, str(exc).strip("'")
+        if req.wants_json():
+            return Response.json({"ok": ok, "message": text}, 200 if ok else 409)
+        ws.flash.append(("ok" if ok else "error", text))
+        return Response.redirect(back)
+
+    def action(self, name: str, form: Dict[str, str], ws: WebSession) -> str:
+        c = self.control(ws)
+
+        def minutes(default: float) -> float:
+            try:
+                return float(form.get("minutes") or default)
+            except ValueError:
+                raise box2_control.CommandError("Minutes must be a number.")
+
+        def confirmed_public() -> None:
+            if form.get("confirm_public") != "yes":
+                raise box2_control.CommandError("Tick the confirmation: this puts the stage on air.")
+        if name == "rehearse-private":
+            return c.rehearsal_start(minutes(box2_control.session_settings(c.cfg)["default_minutes"]),
+                                     title=form.get("title", "")[:200],
+                                     guest_consent=form.get("guest_consent", "")[:200])[1]
+        if name == "finish":
+            return c.finish(then=form.get("then") or "standby")[1]
+        if name == "cancel":
+            return c.cancel()[1]
+        if name in ("standby", "private", "auto", "off"):
+            return c.set_view(name)
+        if name == "on":
+            confirmed_public()
+            return c.set_view("on")
+        if name == "stage":
+            confirmed_public()
+            return c.set_view("stage")
+        if name == "rehearse-public":
+            confirmed_public()
+            return c.rehearse_public(minutes(30))
+        if name == "restore-standby":
+            return c.restore_standby()
+        if name == "record-start":
+            return c.record_start(form.get("title", "")[:200])[1]
+        if name == "record-stop":
+            return c.record_stop()[1]
+        raise box2_control.CommandError(f"Unknown action {name!r}.")
+
+    def session_action(self, sid: str, name: str, form: Dict[str, str], ws: WebSession, back: str) -> Tuple[str, str]:
+        c = self.control(ws)
+        store = self.store
+        store.require(sid)
+        if name == "save":
+            return c.save(sid, title=form.get("title", "")[:200], notes=form.get("notes", "")[:4000])[1], back
+        if name == "restore":
+            store.restore(sid)
+            c.audit("sessions-restore", session_id=sid)
+            return "Restored.", back
+        if name == "delete":
+            if form.get("confirm", "").strip().lower() != sid[-4:]:
+                raise box2_control.CommandError(f"Type {sid[-4:]} to confirm the deletion.")
+            store.delete_session(sid, "owner delete (console)")
+            c.audit("sessions-delete", session_id=sid)
+            return f"Deleted {sid}.", "/sessions"
+        if name == "highlight":
+            start = box2_sessions.parse_offset(form.get("start", ""))
+            end = box2_sessions.parse_offset(form.get("end", ""))
+            hid = store.add_highlight(sid, start, end, form.get("label", "")[:120], form.get("note", "")[:2000],
+                                      origin="console")
+            c.audit("highlight", session_id=sid, highlight=hid)
+            return f"Highlight #{hid} added.", back
+        if name == "highlight-remove":
+            hid = int(form.get("id", "0"))
+            if not store.remove_highlight(sid, hid):
+                raise box2_control.CommandError("No such highlight.")
+            c.audit("highlight-remove", session_id=sid, highlight=hid)
+            return "Highlight removed.", back
+        if name == "transcribe":
+            s = store.require(sid)
+            if s["state"] in box2_sessions.ACTIVE_STATES:
+                raise box2_control.CommandError("Finish the session first.")
+            launcher = self.transcribe_launcher or (lambda x: box2_capture.spawn_transcriber(
+                self.paths, self.paths.sessions_dir(self.paths.cfg()), x, retry_failed=True, follow=False))
+            launcher(sid)
+            c.audit("transcribe", session_id=sid)
+            return "Transcription started in the background; reload in a minute.", back
+        raise box2_control.CommandError(f"Unknown action {name!r}.")
+
+
+# --------------------------------------------------------------------------- HTTP adapter
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "BOX2Console"
+
+    def version_string(self):  # no Python version in the Server header
+        return self.server_version
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+    app: ConsoleApp = None  # set by make_server
+    log_fn: Callable[[str], None] = staticmethod(lambda m: None)
+
+    def _dispatch(self, method: str) -> None:
+        head_only = method == "HEAD"
+        method = "GET" if head_only else method
+        parsed = urllib.parse.urlsplit(self.path)
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        body = b""
+        if method == "POST":
+            # A refused body is never read, so the connection is closed rather than reused.
+            if "transfer-encoding" in headers:
+                self.close_connection = True
+                return self._send(Response.text(411, "Length required"))
+            try:
+                length = int(headers.get("content-length", "0"))
+            except ValueError:
+                self.close_connection = True
+                return self._send(Response.text(400, "Bad length"))
+            if length > MAX_BODY or length < 0:
+                self.close_connection = True
+                return self._send(Response.text(413, "Request too large"))
+            body = self.rfile.read(length)
+        path = urllib.parse.unquote(parsed.path)
+        if "\x00" in path or "/../" in path or path.endswith("/.."):
+            return self._send(Response.text(404, "Not found"))
+        req = Request(method, path, urllib.parse.parse_qs(parsed.query, max_num_fields=20), headers, body,
+                      self.client_address[0])
+        try:
+            resp = self.app.handle(req)
+        except Exception as exc:  # never show a traceback to the browser
+            self.log_fn(f"console: error on {method} {parsed.path}: {exc.__class__.__name__}: {exc}")
+            resp = Response.text(500, "Something went wrong; the console log has details.")
+        self._send(resp, head_only=head_only)
+        self.log_fn(f"console: {self.client_address[0]} {method} {parsed.path} {resp.status}")
+
+    def do_GET(self):  # noqa: N802
+        self._dispatch("GET")
+
+    def do_HEAD(self):  # noqa: N802
+        self._dispatch("HEAD")
+
+    def do_POST(self):  # noqa: N802
+        self._dispatch("POST")
+
+    def do_PUT(self):  # noqa: N802
+        self._send(Response.text(405, "Method not allowed"))
+
+    do_DELETE = do_PATCH = do_OPTIONS = do_PUT
+
+    def send_error(self, code, message=None, explain=None):  # malformed requests: same headers, no detail
+        self.close_connection = True
+        self._send(Response.text(int(code), "Bad request" if int(code) < 500 else "Server error"))
+
+    def _send(self, resp: Response, head_only: bool = False) -> None:
+        try:
+            self.send_response(resp.status)
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            for k, v in SECURITY_HEADERS.items():
+                self.send_header(k, v)
+            if self.app is not None and self.app.settings.tls:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
+            self.send_header("Content-Type", resp.content_type)
+            for k, v in resp.headers:
+                self.send_header(k, v)
+            if resp.file is not None:
+                start, end = resp.file_range
+                length = max(0, end - start + 1)
+                self.send_header("Content-Length", str(length))
+                self.end_headers()
+                if not head_only and length:
+                    with open(resp.file, "rb") as fh:
+                        fh.seek(start)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = fh.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+            else:
+                self.send_header("Content-Length", str(len(resp.body)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(resp.body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if resp.cleanup is not None:
+                shutil.rmtree(resp.cleanup, ignore_errors=True)
+
+    def log_message(self, fmt, *args):  # the default would log query strings; _dispatch logs instead
+        pass
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):  # a browser that hung up is not an error
+        exc = sys.exc_info()[1]
+        if not isinstance(exc, (BrokenPipeError, ConnectionResetError, ssl.SSLError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+def make_server(app: ConsoleApp, host: Optional[str] = None, port: Optional[int] = None,
+                log: Callable[[str], None] = lambda m: None) -> http.server.ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"app": app, "log_fn": staticmethod(log)})
+    srv = _Server((host or app.settings.bind, app.settings.port if port is None else port), handler)
+    if app.settings.tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(str(Path(app.settings.tls_cert).expanduser()), str(Path(app.settings.tls_key).expanduser()))
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    return srv
+
+
+# --------------------------------------------------------------------------- commands
+def password_command(argv: List[str], paths: "box2_control.Paths") -> int:
+    ap = argparse.ArgumentParser(prog="box2-stream console-password")
+    ap.add_argument("--stdin", action="store_true", help="read the new password from standard input")
+    a = ap.parse_args(argv)
+    if a.stdin:
+        pw = sys.stdin.readline().rstrip("\n")
+    else:
+        pw = getpass.getpass("New console password: ")
+        if getpass.getpass("Repeat it: ") != pw:
+            print("Refused: the two entries differ; nothing was changed.", file=sys.stderr)
+            return 2
+    try:
+        set_password(paths.console_secret, pw)
+    except box2_control.CommandError as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return 2
+    box2_authority.AuditLog(paths.audit).record("operator_command", command="console-password", origin="cli",
+                                                operator="owner")
+    print(f"Console password set ({paths.console_secret}, mode 600). Browsers signed in before are signed out.")
+    return 0
+
+
+def main(argv: List[str], paths: Optional["box2_control.Paths"] = None) -> int:
+    ap = argparse.ArgumentParser(prog="box2-stream console", description="Run the Director Console.")
+    ap.add_argument("--bind")
+    ap.add_argument("--port", type=int)
+    a = ap.parse_args(argv)
+    paths = paths or box2_control.Paths.from_home()
+    settings = ConsoleSettings.from_config(paths.cfg())
+    if a.bind:
+        settings.bind = a.bind
+    if a.port is not None:
+        settings.port = a.port
+    problem = settings.startup_problem()
+    if problem:
+        print(f"Refused: {problem}", file=sys.stderr)
+        return 2
+    app = ConsoleApp(paths, settings)
+    if not app.password.configured():
+        print("Refused: no console password is set. Run \"box2-stream console-password\" first.", file=sys.stderr)
+        return 2
+    log = lambda m: print(time.strftime("%Y-%m-%d %H:%M:%S ") + m, flush=True)
+    srv = make_server(app, log=log)
+    scheme = "https" if settings.tls else "http"
+    log(f"console: listening on {scheme}://{settings.bind}:{srv.server_address[1]}/"
+        + ("" if settings.loopback_only() else (" (reachable on your network" +
+                                                (")" if settings.tls else ", WITHOUT encryption)"))))
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main(sys.argv[1:]))

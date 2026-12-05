@@ -61,6 +61,9 @@ RUNTIME_FILES=(
     box2_transcribe.py
     box2_archive.py
     box2_session_cli.py
+    box2_console.py
+    console/console.css
+    console/console.js
     sync_yurrmom_previews.py
     generate_stage_beds.py
     generate_warmup_tracks.py
@@ -118,7 +121,7 @@ backed_up=0
 rollback_lines=()
 for f in "${RUNTIME_FILES[@]}"; do
     if [ -f "${TARGET_DIR}/${f}" ]; then
-        run mkdir -p "${BACKUP_DIR}"
+        run mkdir -p "$(dirname "${BACKUP_DIR}/${f}")"
         run cp -p "${TARGET_DIR}/${f}" "${BACKUP_DIR}/${f}"
         rollback_lines+=("cp -p \"\${B}/${f}\" \"\${T}/${f}\"")
         backed_up=1
@@ -162,10 +165,12 @@ fi
 # ---- 3. Program files and the stage_director package -----------------------------
 echo "[3/6] Installing program files..."
 for f in "${RUNTIME_FILES[@]}"; do
-    run install -m 0644 "${SCRIPT_DIR}/${f}" "${TARGET_DIR}/${f}"
+    run install -D -m 0644 "${SCRIPT_DIR}/${f}" "${TARGET_DIR}/${f}"
 done
 run chmod 0755 "${TARGET_DIR}/box2_stream.py"
-for f in config.json.example ticker.json.example requirements.txt requirements-optional.txt box2-stream.service; do
+# box2-console.service is copied for reference only; the installer never enables or starts the console.
+for f in config.json.example ticker.json.example requirements.txt requirements-optional.txt box2-stream.service \
+         box2-console.service; do
     run install -m 0644 "${SCRIPT_DIR}/${f}" "${TARGET_DIR}/${f}"
 done
 run rm -rf "${TARGET_DIR}/stage_director.new"
