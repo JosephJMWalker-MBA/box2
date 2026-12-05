@@ -68,6 +68,8 @@ RUNTIME_FILES=(
     box2_gateway.py
     box2_gateway_cli.py
     box2_link.py
+    box2_presentation.py
+    box2_message_cli.py
     box2_console.py
     console/console.css
     console/console.js

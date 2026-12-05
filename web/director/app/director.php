@@ -32,6 +32,8 @@ const DIRECTOR_COMMANDS = [
     'session.cancel' => ['cap' => 'capture.stop', 'label' => 'Cancel the session (restorable for 24 h)', 'group' => 'session'],
     'record.stop' => ['cap' => 'capture.stop', 'label' => 'Stop the public recording', 'group' => 'session'],
     'cue.clear' => ['cap' => 'cue.clear', 'label' => 'Clear performer cues now', 'group' => 'stage'],
+    'message.add' => ['cap' => 'message.post', 'label' => 'Add a ticker message', 'group' => 'messages', 'args' => ['text' => 'text', 'phase' => ['all', 'house', 'live', 'between'], 'hours' => [1, 168]]],
+    'message.remove' => ['cap' => 'message.post', 'label' => 'Remove a ticker message', 'group' => 'messages', 'args' => ['id' => 'id']],
     'stage.checkin' => ['cap' => 'stage.manage', 'label' => 'Check in', 'group' => 'stage', 'args' => ['booking' => 'id']],
     'stage.start' => ['cap' => 'stage.manage', 'label' => 'Start the next set', 'group' => 'stage'],
     'stage.advance' => ['cap' => 'stage.manage', 'label' => 'End this set, next performer', 'group' => 'stage'],
@@ -128,8 +130,14 @@ function director_queue(array $input): string
     $args = [];
     foreach (($spec['args'] ?? []) as $name => $rule) {
         $value = $input[$name] ?? '';
+        if ($rule === 'text' && (!is_string($value) || trim($value) === '')) throw new InvalidArgumentException('Write the message.');
         if (!is_string($value) || $value === '') continue;
-        if ($rule === 'id') {
+        if ($rule === 'text') {
+            // One line of at most 140 characters; the Jetson checks it again (characters, links) before it airs.
+            $value = trim((string)preg_replace('/[\x00-\x1F\x7F]+/u', ' ', $value));
+            if ($value === '' || mb_strlen($value) > 140) throw new InvalidArgumentException('A message is 1 to 140 characters.');
+            $args[$name] = $value;
+        } elseif ($rule === 'id') {
             if (!preg_match('/^[A-Za-z0-9_-]{1,40}$/D', $value)) throw new InvalidArgumentException('Invalid ' . $name . '.');
             $args[$name] = $value;
         } elseif (is_array($rule) && is_int($rule[0] ?? null)) {

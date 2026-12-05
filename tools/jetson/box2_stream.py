@@ -136,8 +136,10 @@ try:
     import box2_sessions
     import box2_standby
     import box2_standby_cli
+    import box2_presentation
 except ImportError:  # pragma: no cover - package-style import in tests
     from tools.jetson import box2_control, box2_session_cli, box2_sessions, box2_standby, box2_standby_cli
+    from tools.jetson import box2_presentation
 
 try:
     import box2_authority
@@ -2257,6 +2259,7 @@ class TickerOverlay:
         self.scroll_x = 0
         self.live_banner = ""
         self.full_ticker_str = ""
+        self.plan = None  # Issue #11 V4: box2_presentation.Plan from DirectorStream; None = legacy behaviour
         self._np_cache_key = None
         self._np_bgr = None
         self._np_alpha = None
@@ -2269,6 +2272,18 @@ class TickerOverlay:
         if b != self.live_banner:
             self.live_banner = b
             self._update_full_str()
+
+    def set_plan(self, plan):
+        """The presentation plan (messages, theme, badge) for the current mode; None restores the legacy ticker."""
+        old = self.plan
+        self.plan = plan
+        if plan is None or old is None or (plan.messages, plan.theme, plan.badge) != (old.messages, old.theme, old.badge):
+            self._update_full_str()
+
+    def theme(self):
+        if self.plan is not None:
+            return self.plan.theme
+        return normalize_seasonal_theme(self.data.get("seasonal_theme", "black_friday"))
 
     def set_refresh_hours(self, refresh_hours):
         rh = int(refresh_hours)
@@ -2300,6 +2315,9 @@ class TickerOverlay:
         else:
             raw_msgs.extend(base_msgs)
 
+        if self.plan is not None:
+            raw_msgs = [m for m in self.plan.messages
+                        if self.refresh_hours > 0 or test_rem_sec is not None or "3-hour vod" not in m.lower()]
         if self.live_banner:
             raw_msgs = [self.live_banner] + raw_msgs
         if not raw_msgs:
@@ -2406,7 +2424,7 @@ class TickerOverlay:
     def draw(self, frame_bgr, standby_mode=False):
         h, w = frame_bgr.shape[:2]
         self.reload_if_needed()
-        theme = normalize_seasonal_theme(self.data.get("seasonal_theme", "black_friday"))
+        theme = self.theme()
         is_tg = (theme == "thanksgiving")
         is_bf = (theme == "black_friday")
 
@@ -2455,13 +2473,15 @@ class TickerOverlay:
             cv2.rectangle(frame_bgr, (bx1, by1), (bx2, by2), badge_bg, -1)
             cv2.rectangle(frame_bgr, (bx1, by1), (bx2, by2), badge_border, 1)
             cv2.putText(frame_bgr, badge_text, (tx, ty), cv2.FONT_HERSHEY_DUPLEX, 0.55, text_color, 1, cv2.LINE_AA)
-        elif standby_mode and self.data.get("privacy_placeholder", {}).get("show_standby_badge", True):
+        elif (standby_mode or (self.plan is not None and self.plan.phase != "house")) and \
+                self.data.get("privacy_placeholder", {}).get("show_standby_badge", True):
             default_standby = (
                 "BLACK FRIDAY | STANDBY"
                 if is_bf
                 else ("HAPPY THANKSGIVING | STANDBY" if is_tg else "STAGE STANDBY")
             )
-            standby_label = self.data.get("privacy_placeholder", {}).get("badge_label", default_standby)
+            standby_label = self.plan.badge if self.plan is not None else \
+                self.data.get("privacy_placeholder", {}).get("badge_label", default_standby)
             (tw, th), _ = cv2.getTextSize(standby_label, cv2.FONT_HERSHEY_DUPLEX, 0.50, 1)
             bx1, by1 = (490 if is_bf else (478 if is_tg else 500)), 12
             bx2, by2 = max(710, bx1 + tw + 30), 42
@@ -2616,7 +2636,7 @@ class TickerOverlay:
         if not song_str:
             return
 
-        theme = normalize_seasonal_theme(self.data.get("seasonal_theme", "black_friday"))
+        theme = self.theme()
         is_tg = (theme == "thanksgiving")
         is_bf = (theme == "black_friday")
         ckey = (tag_str, song_str, theme)
@@ -2680,6 +2700,8 @@ class ShowtimeCountdownOverlay:
         self.start_hour = int(start_hour)
         self.end_hour = int(end_hour)
         self.schedule = None  # box2_authority.ShowSchedule, set by DirectorStream
+        self.theme_override = None  # Issue #11 V4: the presentation plan's (retired-aware) theme
+        self.target_epoch = None    # Issue #11 V4: the next real show; None = the nightly schedule
 
         self.enabled = True
         self.theme = "black_friday"
@@ -2827,7 +2849,8 @@ class ShowtimeCountdownOverlay:
         hx, hy = cx - r * 0.40, cy - r * 0.40
         draw.ellipse([(hx - hr, hy - hr), (hx + hr, hy + hr)], fill=(20, 14, 18, 255))
 
-    def _build_card(self, rem_sec_int, theme):
+    def _build_card(self, rem_sec_int, theme, when=None):
+        """``when``: (long, compact) labels of the real next show (Issue #11 V4); None keeps the legacy "9PM"."""
         is_tg = (theme == "thanksgiving")
         is_bf = (theme == "black_friday")
         w, h = self.card_w, self.card_h
@@ -2865,15 +2888,15 @@ class ShowtimeCountdownOverlay:
         if is_bf:
             self._draw_pil_price_tag(draw, 22, 18, 8)
             self._draw_pil_price_tag(draw, w - 22, 18, 8)
-            hdr_text = "BLACK FRIDAY  •  SHOWTIME @ 9PM"
+            hdr_text = f"BLACK FRIDAY  •  SHOWTIME {when[1]}" if when else "BLACK FRIDAY  •  SHOWTIME @ 9PM"
             hdr_color = (255, 218, 92, 255)
         elif is_tg:
             self._draw_pil_maple_leaf(draw, 20, 18, 8, (248, 145, 40, 255))
             self._draw_pil_maple_leaf(draw, w - 20, 18, 8, (224, 78, 45, 255))
-            hdr_text = "HAPPY THANKSGIVING  •  SHOWTIME @ 9PM"
+            hdr_text = f"THANKSGIVING  •  SHOWTIME {when[1]}" if when else "HAPPY THANKSGIVING  •  SHOWTIME @ 9PM"
             hdr_color = (255, 212, 110, 255)
         else:
-            hdr_text = "LIVE STAGE SHOWTIME @ 9:00 PM EST"
+            hdr_text = f"LIVE STAGE SHOWTIME  •  {when[0]}" if when else "LIVE STAGE SHOWTIME @ 9:00 PM EST"
             hdr_color = (120, 225, 255, 255)
 
         hb = draw.textbbox((0, 0), hdr_text, font=f_hdr)
@@ -2890,6 +2913,8 @@ class ShowtimeCountdownOverlay:
             col_step = int(round(w * 0.27))
             col_centers = (w // 2 - col_step, w // 2, w // 2 + col_step)
             parts = ((f"{hrs:02d}", "HOURS"), (f"{mins:02d}", "MINUTES"), (f"{secs:02d}", "SECONDS"))
+            if hrs >= 100:  # a show four or more days away: days, hours, minutes (never a 3-digit column)
+                parts = ((f"{hrs // 24:02d}", "DAYS"), (f"{hrs % 24:02d}", "HOURS"), (f"{mins:02d}", "MINUTES"))
             ty = 41
             unit_y = h - 24
             for cx, (val_s, lbl_s) in zip(col_centers, parts):
@@ -2944,15 +2969,24 @@ class ShowtimeCountdownOverlay:
         if not self.enabled or not standby_mode:
             return
 
-        theme = normalize_seasonal_theme(self.theme)
+        theme = normalize_seasonal_theme(self.theme_override or self.theme)
         if theme == "thanksgiving" and self.show_falling_leaves:
             self._draw_falling_leaves(frame_bgr, top_matte_h=top_matte_h)
 
-        rem_sec = int(round(seconds_until_showtime(now_dt=now_dt, start_hour=self.start_hour, end_hour=self.end_hour,
-                                                   schedule=self.schedule)))
-        cache_key = (rem_sec, theme)
+        if self.target_epoch is not None and now_dt is None:
+            rem_sec = max(0, int(round(self.target_epoch - time.time())))
+        else:
+            rem_sec = int(round(seconds_until_showtime(now_dt=now_dt, start_hour=self.start_hour,
+                                                       end_hour=self.end_hour, schedule=self.schedule)))
+        when = None
+        if self.target_epoch is not None and now_dt is None:
+            tz = self.schedule.tz if self.schedule is not None else box2_authority.ZoneInfo(box2_authority.DEFAULT_TZ)
+            now_e = time.time()
+            when = (box2_presentation.showtime_label(self.target_epoch, now_e, tz),
+                    box2_presentation.showtime_label(self.target_epoch, now_e, tz, compact=True))
+        cache_key = (rem_sec, theme, when)
         if cache_key != self._cached_key or self._cached_bgr is None:
-            self._cached_bgr, self._cached_alpha = self._build_card(rem_sec, theme)
+            self._cached_bgr, self._cached_alpha = self._build_card(rem_sec, theme, when)
             self._cached_key = cache_key
 
         fh, fw = frame_bgr.shape[:2]
@@ -3461,6 +3495,18 @@ class DirectorStream:
         self._standby_last_reload = 0.0
         self._standby_pending = None
         self._standby_req_seq = int(((read_state().get('standby_request') or {}).get('seq', 0)) or 0)
+        # Issue #11 V4: one presentation plan per mode and stage state drives the ticker, badge, countdown and
+        # lower third (box2_presentation); the overlays only draw it.
+        self.presentation_settings = cfg.get('presentation') if isinstance(cfg.get('presentation'), dict) else {}
+        self.presenter_messages = box2_presentation.MessageStore(
+            PATHS.home / 'messages.json',
+            link_domains=self.presentation_settings.get('link_domains') or box2_presentation.DEFAULT_LINK_DOMAINS)
+        self.lower_third = box2_presentation.LowerThird()
+        self._plan = None
+        self._plan_mono = -1e9
+        self._plan_error_logged = False
+        self._lower_rect_key = None
+        self._lower_rect = None
         self.countdown_overlay = ShowtimeCountdownOverlay(
             config_path=str(TICKER_FILE),
             base_w=self.out_w,
@@ -3967,6 +4013,62 @@ class DirectorStream:
             return False
         return nvr_set_focus_pos(self.ip, self.get_token(), int(pos), channel=int(self.cfg.get('nvr_channel', 0)))
 
+    def _stage_view(self):
+        """What the stage manager reports for the presentation (V5); idle until a stage manager is attached."""
+        sm = getattr(self, 'stage_manager', None)
+        if sm is None:
+            return box2_presentation.StageView()
+        try:
+            return sm.presentation_view(time.time())
+        except Exception:
+            return box2_presentation.StageView()
+
+    def _update_plan(self, cur_mono):
+        if cur_mono - self._plan_mono < 0.5:
+            return self._plan
+        self._plan_mono = cur_mono
+        now_e = time.time()
+        try:
+            stage = self._stage_view()
+            phase = box2_presentation.phase_for(self.current_mode, stage)
+            plan = box2_presentation.plan(
+                now_e, self.current_mode, stage, self.ticker.data, self.ticker.jokes_data,
+                self.presenter_messages.active(now_e, phase), self.schedule,
+                next_show_epoch=getattr(self, '_next_show_epoch', None), settings=self.presentation_settings)
+        except Exception as exc:
+            # Fail neutral, never back to texts that could claim someone is on stage.
+            if not self._plan_error_logged:
+                log(f"Presentation plan failed ({type(exc).__name__}: {exc}); showing neutral house programming")
+                self._plan_error_logged = True
+            plan = box2_presentation.Plan("house", "STAGE STANDBY", ["BOX 2"], "classic")
+        prev = self._plan
+        self._plan = plan
+        self.ticker.set_plan(plan)
+        self.countdown_overlay.theme_override = plan.theme
+        self.countdown_overlay.target_epoch = plan.countdown_epoch
+        self.stats['presentation'] = plan.as_dict()
+        if prev is None or (prev.phase, prev.theme) != (plan.phase, plan.theme):
+            if plan.theme_note and (prev is None or prev.theme_note != plan.theme_note):
+                log(f"Presentation: {plan.theme_note}")
+        return plan
+
+    def _lower_third_rect(self, frame):
+        fh, fw = frame.shape[:2]
+        co = self.caption_overlay
+        pip = None
+        c2 = self.cam2_overlay
+        if c2 is not None and getattr(c2, 'enabled', False):
+            try:
+                pip = (int(c2.x), int(c2.y), int(c2.x + c2.width), int(c2.y + c2.height))
+            except (AttributeError, TypeError, ValueError):
+                pip = None
+        key = (fw, fh, self.top_matte_h, co.font_size, co.bottom_margin, pip)
+        if key != self._lower_rect_key:
+            band = box2_presentation.caption_band(fw, fh, co.font_size, co.bottom_margin)
+            self._lower_rect = box2_presentation.lower_third_rect(fw, fh, self.top_matte_h, band, avoid=[pip])
+            self._lower_rect_key = key
+        return self._lower_rect
+
     def _render_private_canvas(self):
         """House-programming background for PRIVATE (and while the room camera connects): no room pixels."""
         if self._private_canvas is None:
@@ -4385,6 +4487,11 @@ class DirectorStream:
                     else:
                         self.wall_overlay.draw(rendered, is_performer_framed=is_performer_framed)
 
+                    # Issue #11 V4: performer name and set timer, placed above the caption band (never over it)
+                    plan = self._update_plan(cur_mono)
+                    if plan is not None and plan.lower_third:
+                        self.lower_third.draw(rendered, plan.lower_third, self._lower_third_rect(rendered))
+
                     # Big punchy live stand-up captions at bottom-center (only when performer is onstage)
                     self.caption_overlay.draw(rendered, is_performer_framed=is_performer_framed, now_mono=cur_mono)
 
@@ -4393,6 +4500,7 @@ class DirectorStream:
                     self.chessheat_overlay.x = self.countdown_overlay.x
                     self.chessheat_overlay.draw(rendered, standby_mode=True, top_matte_h=self.top_matte_h)
 
+                self._update_plan(cur_mono)
                 if self.top_matte_h > 0:
                     # Only push sponsor break alerts into scrolling ticker text; song titles display in the dedicated tab below!
                     banner_override = self.audio_mixer.stats.get("now_playing_banner", "") if self.audio_mixer.stats.get("ad_shield_active") else ""
@@ -5422,6 +5530,72 @@ def _handle_captions_cli(args):
         }, indent=2))
 
 
+def render_presentation_preview(p, out_w=1280, out_h=720, caption_font=None, caption_margin=None):
+    """A still of what the overlays draw for a presentation plan (owner preview; nothing goes on air).
+
+    The caption band is outlined so the owner can see that the lower third never covers captions."""
+    scale = out_h / 720.0
+    top_h = int(round(110 * scale))
+    frame = np.full((out_h, out_w, 3), 38, np.uint8)
+    ticker = TickerOverlay(top_h=top_h)
+    ticker.set_plan(p)
+    if p.phase == box2_presentation.HOUSE:
+        cd = ShowtimeCountdownOverlay(base_w=out_w, base_h=out_h)
+        cd.theme_override, cd.target_epoch = p.theme, p.countdown_epoch
+        cd.draw(frame, standby_mode=True, top_matte_h=top_h)
+    font = caption_font or int(round(38 * scale))
+    margin = caption_margin if caption_margin is not None else int(round(28 * scale))
+    band = box2_presentation.caption_band(out_w, out_h, font, margin)
+    if p.phase != box2_presentation.HOUSE:
+        cv2.rectangle(frame, band[:2], band[2:], (90, 90, 90), 1)
+        cv2.putText(frame, "captions", (band[0] + 8, band[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * scale,
+                    (120, 120, 120), 1, cv2.LINE_AA)
+    rect = box2_presentation.lower_third_rect(out_w, out_h, top_h, band)
+    box2_presentation.LowerThird().draw(frame, p.lower_third, rect)
+    ticker.draw(frame, standby_mode=(p.phase == box2_presentation.HOUSE))
+    return frame
+
+
+def _handle_message_cli(args):
+    try:
+        import box2_message_cli
+    except ImportError:  # pragma: no cover
+        from tools.jetson import box2_message_cli
+    control = box2_control.Control(PATHS, origin='cli')
+    try:
+        if not args or args[0] != 'preview':
+            return box2_message_cli.main(args, control)
+        p = box2_message_cli._Parser(prog='box2-stream message preview', add_help=False)
+        p.add_argument('--phase', default='house')
+        p.add_argument('--performer', default='')
+        p.add_argument('--next', dest='next_performer', default='')
+        p.add_argument('--png', default='')
+        a = p.parse_args(args[1:])
+        plan = box2_message_cli.preview_plan(control, a.phase, a.performer, a.next_performer)
+        print(f"Phase {plan.phase}: badge \"{plan.badge}\", theme {plan.theme}"
+              + (f" ({plan.theme_note})" if plan.theme_note else ""))
+        if plan.countdown_epoch:
+            tz = box2_authority.ShowSchedule.from_config(control.cfg).tz
+            print(f"Countdown to {datetime.fromtimestamp(plan.countdown_epoch, timezone.utc).astimezone(tz):%a %b %d %H:%M %Z}")
+        if plan.lower_third:
+            lt = plan.lower_third
+            print(f"Lower third: {lt['name']}  {lt['elapsed']}" + (f" / {lt['allotted']}" if lt['allotted'] else ""))
+        print("Ticker, in order:")
+        for m in plan.messages:
+            print(f"  * {m}")
+        if a.png:
+            out = Path(a.png).expanduser()
+            if out.exists():
+                raise box2_control.CommandError(f"{out} exists; choose a new file name")
+            if not cv2.imwrite(str(out), render_presentation_preview(plan)):
+                raise box2_control.CommandError(f"could not write {out}")
+            print(f"Preview written to {out} (nothing was put on air).")
+        return 0
+    except box2_control.CommandError as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return exc.code
+
+
 def _handle_theme_cli(args):
     theme = normalize_seasonal_theme(args[0] if args else 'black_friday')
     tk_path = HOME / 'ticker.json'
@@ -5577,6 +5751,8 @@ def main():
         _handle_joke_cli(sys.argv[2:])
     elif command == 'theme':
         _handle_theme_cli(sys.argv[2:])
+    elif command in ('message', 'messages'):
+        sys.exit(_handle_message_cli(sys.argv[2:]))
     elif command in ('captions', 'caption', 'subtitles'):
         _handle_captions_cli(sys.argv[2:])
     elif command in ('integrity', 'signal', 'cinematography'):

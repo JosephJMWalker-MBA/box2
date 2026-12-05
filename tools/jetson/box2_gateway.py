@@ -51,8 +51,9 @@ from typing import Any, Callable, Deque, Dict, FrozenSet, Iterable, List, Option
 try:
     import box2_authority
     import box2_control
+    import box2_presentation
 except ImportError:  # pragma: no cover
-    from tools.jetson import box2_authority, box2_control  # type: ignore
+    from tools.jetson import box2_authority, box2_control, box2_presentation  # type: ignore
 
 M = box2_authority.OperatingMode
 
@@ -318,6 +319,59 @@ def _public_info(kind: str) -> Callable[[Ctx, Dict[str, Any]], str]:
     return handler
 
 
+def message_store(paths: "box2_control.Paths") -> "box2_presentation.MessageStore":
+    """The owner's ticker messages (V4); allowed link domains from config.json "presentation"."""
+    cfg = paths.cfg()
+    pres = cfg.get("presentation") if isinstance(cfg.get("presentation"), dict) else {}
+    return box2_presentation.MessageStore(paths.home / "messages.json",
+                                          link_domains=pres.get("link_domains") or box2_presentation.DEFAULT_LINK_DOMAINS)
+
+
+MESSAGE_MAX_DAYS = 90
+
+
+def _message_add(ctx: Ctx, args: Dict[str, Any]) -> str:
+    phase = args.get("phase", "all")
+    phases = box2_presentation.PHASES if phase == "all" else (phase,)
+    start = args.get("start_epoch")
+    if start is not None and not ctx.now - 86400 <= start <= ctx.now + MESSAGE_MAX_DAYS * 86400:
+        raise ValueError("the start must be within the next 90 days")
+    begin = start if start is not None else ctx.now
+    end = args.get("end_epoch")
+    if end is None and args.get("hours") is not None:
+        end = begin + float(args["hours"]) * 3600
+    if end is None:
+        raise ValueError("give an end (hours or end_epoch): every message expires")
+    if end - begin > MESSAGE_MAX_DAYS * 86400:
+        raise ValueError("a message may run for at most 90 days")
+    by = f"{ctx.principal.source}:{ctx.principal.subject}"
+    row = message_store(ctx.gateway.paths).add(args["text"], phases, start=start, end=end, order=args.get("order"),
+                                               created_by=by[:80], now=ctx.now)
+    tz = box2_authority.ShowSchedule.from_config(ctx.control.cfg).tz
+    until = _fmt_local(datetime.fromtimestamp(end, timezone.utc).astimezone(tz))
+    return f"Message {row['id']} added ({phase}, order {row['order']}, until {until}): {row['text']}"
+
+
+def _message_remove(ctx: Ctx, args: Dict[str, Any]) -> str:
+    if not message_store(ctx.gateway.paths).remove(args["id"]):
+        raise ValueError(f"there is no message {args['id']}")
+    return f"Message {args['id']} removed."
+
+
+def _message_list(ctx: Ctx, args: Dict[str, Any]) -> str:
+    rows = message_store(ctx.gateway.paths).load()
+    if not rows:
+        return "No owner messages."
+    out = []
+    for r in sorted(rows, key=lambda r: (int(r.get("order", 0) or 0), str(r["id"]))):
+        end = r.get("end_epoch")
+        start = r.get("start_epoch")
+        state = ("expired" if end is not None and ctx.now >= float(end) else
+                 "scheduled" if start is not None and ctx.now < float(start) else "active")
+        out.append(f"#{r['id']} [{state}; {','.join(r.get('phases') or [])}; order {r.get('order')}] {r.get('text', '')}")
+    return "\n".join(out)
+
+
 def _finish(ctx: Ctx, args: Dict[str, Any]) -> str:
     then = args.get("then", "standby")
     if then == "auto" and "view.auto" not in ctx.caps:
@@ -360,6 +414,17 @@ def default_registry() -> Registry:
                     summary="record the public performance"))
     add(CommandSpec("record.stop", "capture.stop", lambda c, a: c.control.record_stop()[1],
                     summary="stop recording the public performance"))
+    add(CommandSpec("message.add", "message.post", _message_add,
+                    args={"text": Arg("str", required=True, max_len=200, audit=False),
+                          "phase": Arg("choice", choices=("all",) + box2_presentation.PHASES),
+                          "hours": Arg("float", lo=0.05, hi=MESSAGE_MAX_DAYS * 24),
+                          "start_epoch": Arg("float", lo=1.6e9, hi=4.1e9),
+                          "end_epoch": Arg("float", lo=1.6e9, hi=4.1e9),
+                          "order": Arg("int", lo=0, hi=100000)},
+                    summary="add an owner message to the broadcast ticker (it always expires)"))
+    add(CommandSpec("message.remove", "message.post", _message_remove,
+                    args={"id": Arg("str", required=True, max_len=12)}, summary="remove an owner message"))
+    add(CommandSpec("message.list", "message.post", _message_list, summary="list owner messages"))
     for cid, h in (("public.time", _public_time), ("public.schedule", _public_schedule), ("public.next", _public_next),
                    ("public.comic", _public_info("comic")), ("public.socials", _public_info("socials")),
                    ("public.tickets", _public_info("tickets"))):

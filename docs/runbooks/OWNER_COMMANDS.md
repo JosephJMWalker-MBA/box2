@@ -589,6 +589,54 @@ cp ~/box2-stream/box2-link.service ~/.config/systemd/user/ && systemctl --user d
 - `box2-stream link key revoke k1` stops a leaked or old key at once. Remove it from the website too.
 - `box2-stream gateway off --source website` pauses the website without touching the link or the key.
 
+### The broadcast ticker: messages, themes and the performer's name
+
+What the header, ticker, countdown and lower third show now follows the operating mode and the stage:
+
+- **Standby, private and private rehearsal look exactly alike on air.** The ticker runs your house messages
+  and jokes, and the countdown runs to the next real show. Nothing on air says "on stage", "private",
+  "rehearsal" or anyone's name.
+- **Public stage, performer checked in** (V5): the ticker leads with `NOW ON STAGE` and `UP NEXT`, and a
+  lower third above the captions shows the performer's approved name and the set time. It never covers
+  the captions, the header or the camera picture-in-picture; if it cannot fit, it is not drawn.
+- **Public stage, nobody on:** `BETWEEN SETS`, who is up next (only if they opted in) and promos.
+- **Old "NOW ON STAGE" or "UP NEXT" lines in `ticker.json` are no longer shown.** Only the stage manager's
+  real data may say that.
+- **Seasonal themes retire on their own.** Black Friday runs from the week before Thanksgiving through
+  Cyber Monday; Thanksgiving from November 1 through the Sunday after. Their jokes and greeting leave with
+  them. To keep a theme longer, or to end it sooner, put `"seasonal_theme_until": "YYYY-MM-DD"` in
+  `ticker.json`.
+
+Your own ticker messages always expire, and run in order (lowest `--order` first):
+
+<!-- verify: run -->
+```bash
+box2-stream message add "Book your 10 minutes at box2.yurrmom.com" --phase house --hours 48
+box2-stream message list
+box2-stream message preview --phase house
+box2-stream message preview --phase live --performer "Sample Comic" --next "Next Comic"
+box2-stream message remove 1
+```
+
+- `--phase` is `all` (the default), `house` (standby and private alike), `live` or `between`.
+- `--from "2026-12-11 18:00" --until "2026-12-12 02:00"` gives a window in show-local time instead of
+  `--hours`.
+- Text must be one line of at most 140 characters. Links may only point to `box2.yurrmom.com`,
+  `yurrmom.com` or `twitch.tv` (change the list with `"presentation": {"link_domains": [...]}` in
+  `config.json`). Anything else is refused with the reason.
+- The audit log records who added or removed a message, never its text.
+- The website's Director page has the same two commands once you grant `message.post`
+  (`box2-stream gateway grant website:host message.post --hours 12`).
+- `"presentation": {"show_allotted": false}` hides the allotted time on the lower third.
+
+A still picture of a phase, for checking before a show. It is written to a new file and nothing goes on
+air:
+
+<!-- verify: syntax -->
+```bash
+box2-stream message preview --phase live --performer "Sample Comic" --png ~/preview-live.png
+```
+
 ## 11. Health checks (safe at any time; they change nothing)
 
 <!-- verify: run -->

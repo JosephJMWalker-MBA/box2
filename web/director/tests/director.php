@@ -53,6 +53,14 @@ foreach (['shell','ptz.move','config.set','sessions.delete',''] as $bad) {
 }
 try {director_queue(['command'=>'view.stage']);check(false,'on-air without confirmation refused');} catch (InvalidArgumentException) {check(true,'on-air command needs the confirmation');}
 try {director_queue(['command'=>'timer.extend','minutes'=>'99']);check(false,'out-of-range argument refused');} catch (InvalidArgumentException) {check(true,'argument range enforced');}
+foreach (['', str_repeat('x',141)] as $badText) {
+    try {director_queue(['command'=>'message.add','text'=>$badText,'hours'=>'4']);check(false,'bad message length refused');} catch (InvalidArgumentException) {check(true,'message length enforced ('.strlen($badText).')');}
+}
+try {director_queue(['command'=>'message.add','text'=>'Hi','phase'=>'private','hours'=>'4']);check(false,'unknown phase refused');} catch (InvalidArgumentException) {check(true,'message phase allow-listed (no "private" phase)');}
+$mid=director_queue(['command'=>'message.add','text'=>"Book at box2.yurrmom.com\r\n<script>",'phase'=>'house','hours'=>'6']);
+$margs=json_decode(query('SELECT body FROM director_commands WHERE id=?',[$mid])->fetchColumn(),true)['args'];
+check($margs==['text'=>'Book at box2.yurrmom.com <script>','phase'=>'house','hours'=>6],'message queued as one line; the Jetson does the character and link checks');
+query("UPDATE director_commands SET state='expired' WHERE id=?",[$mid]);
 $id=director_queue(['command'=>'view.private']);
 $row=query('SELECT * FROM director_commands WHERE id=?',[$id])->fetch();
 check($row['state']==='queued' && strlen($id)===32,'command queued');

@@ -284,6 +284,37 @@ class WebsiteEndToEndTests(unittest.TestCase):
         self.assertEqual([e["reason"] for e in audit], ["accepted", "capability", "kill_switch"])
 
 
+    def test_website_ticker_messages_need_the_owner_grant(self):
+        import box2_gateway_cli
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            box2_gateway_cli.main(["on"], self.home.control())
+        self.sign_in()
+        self.link.poll_once()
+        _, html = self.req("/admin/director")
+        self.assertIn("box2-stream gateway grant website:host message.post", html, "not granted yet")
+        msg = {"command": "message.add", "text": "Doors 8:45 <b>tonight</b>", "phase": "house", "hours": "6"}
+        self.req("/admin/director/command", {"csrf": self.csrf(html), **msg})
+        self.link.poll_once()
+        self.assertFalse((self.home.paths.home / "messages.json").exists(), "refused without the grant")
+        with contextlib.redirect_stdout(io.StringIO()):
+            box2_gateway_cli.main(["grant", "website:host", "message.post", "--hours", "1"], self.home.control())
+        self.link.poll_once()
+        _, html = self.req("/admin/director")
+        self.assertNotIn("gateway grant website:host message.post", html, "the button is enabled once granted")
+        self.req("/admin/director/command", {"csrf": self.csrf(html), **msg})
+        self.link.poll_once()
+        self.link.poll_once()
+        rows = json.loads((self.home.paths.home / "messages.json").read_text())["messages"]
+        self.assertEqual([(r["text"], r["phases"], r["created_by"]) for r in rows],
+                         [("Doors 8:45 <b>tonight</b>", ["house"], "website:website:host")])
+        _, html = self.req("/admin/director")
+        self.assertIn("Message 1 added (house", html)
+        self.assertIn("&lt;b&gt;tonight&lt;/b&gt;", html)
+        self.assertNotIn("<b>tonight</b>", html, "Jetson text is escaped on the page")
+        self.assertNotIn("Doors 8:45", self.home.paths.audit.read_text(), "the text is never audited")
+
     def test_php_director_checks_and_booking_site_regression(self):
         for f in sorted(WEB.rglob("*.php")):
             out = subprocess.run(["php", "-l", str(f)], capture_output=True, text=True)

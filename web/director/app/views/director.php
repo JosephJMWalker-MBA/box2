@@ -47,7 +47,8 @@ $paused = $fresh && (!empty($s['gateway']['remote_paused']) || !empty($s['gatewa
 <?php endif; ?>
 </section>
 <?php
-$groups = ['safe' => 'Room', 'session' => 'Rehearsal or recording', 'stage' => 'Stage', 'stream' => 'Stream', 'public' => 'On air (needs an owner grant on the Jetson)'];
+$groups = ['safe' => 'Room', 'session' => 'Rehearsal or recording', 'stage' => 'Stage', 'messages' => 'Ticker messages (they always expire; "house" runs in standby and private alike)', 'stream' => 'Stream', 'public' => 'On air (needs an owner grant on the Jetson)'];
+$labels = ['then' => 'Afterwards', 'minutes' => 'Minutes', 'hours' => 'Hours', 'phase' => 'Shown during', 'text' => 'Message', 'booking' => 'Booking reference', 'id' => 'Message number'];
 foreach ($groups as $group => $heading):
     $items = array_filter(DIRECTOR_COMMANDS, fn(array $c): bool => $c['group'] === $group);
 ?>
@@ -58,9 +59,10 @@ foreach ($groups as $group => $heading):
 <form method="post" action="<?= e(url('/admin/director/command')) ?>" class="director-command">
 <input type="hidden" name="csrf" value="<?= e(csrf()) ?>"><input type="hidden" name="command" value="<?= e($command) ?>">
 <?php foreach (($spec['args'] ?? []) as $name => $rule): $id = 'd-' . str_replace('.', '-', $command) . '-' . $name; ?>
-<?php if ($rule === 'id'): ?><label for="<?= e($id) ?>">Booking reference</label><input id="<?= e($id) ?>" name="<?= e($name) ?>" maxlength="40" pattern="[A-Za-z0-9_-]+">
-<?php elseif (is_int($rule[0] ?? null)): ?><label for="<?= e($id) ?>"><?= e(ucfirst($name)) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" type="number" min="<?= (int)$rule[0] ?>" max="<?= (int)$rule[1] ?>" inputmode="numeric">
-<?php else: ?><label for="<?= e($id) ?>">Afterwards</label><select id="<?= e($id) ?>" name="<?= e($name) ?>"><?php foreach ($rule as $option): ?><option value="<?= e($option) ?>"><?= e($option) ?></option><?php endforeach; ?></select>
+<?php $label = $labels[$name] ?? ucfirst($name); if ($rule === 'text'): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" maxlength="140" required>
+<?php elseif ($rule === 'id'): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" maxlength="40" pattern="[A-Za-z0-9_-]+">
+<?php elseif (is_int($rule[0] ?? null)): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" type="number" min="<?= (int)$rule[0] ?>" max="<?= (int)$rule[1] ?>" inputmode="numeric"<?= $name === 'hours' ? ' required' : '' ?>>
+<?php else: ?><label for="<?= e($id) ?>"><?= e($label) ?></label><select id="<?= e($id) ?>" name="<?= e($name) ?>"><?php foreach ($rule as $option): ?><option value="<?= e($option) ?>"><?= e($option) ?></option><?php endforeach; ?></select>
 <?php endif; endforeach; ?>
 <?php if (!empty($spec['confirm'])): ?><label class="check"><input type="checkbox" name="confirm_public" value="yes" required> This puts the stage on air</label><?php endif; ?>
 <button class="<?= $group === 'public' ? 'danger' : 'secondary' ?>" <?= $allowed ? '' : 'disabled' ?>><?= e($spec['label']) ?></button>

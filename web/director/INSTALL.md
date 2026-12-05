@@ -21,8 +21,9 @@ venue:
 1. Builds the booking site from the `codex/private-room-top5` branch (PR #5) and applies this add-on with
    `overlay.py`.
 2. Lints every PHP file of the add-on.
-3. Runs `tests/director.php` (38 checks). These cover:
+3. Runs `tests/director.php`. It covers:
    - the migration;
+   - argument checks, including ticker message length and phases;
    - signatures, revocation, audience, expiry and replay;
    - the never-late rule and at-most-once delivery;
    - escaping.
@@ -37,7 +38,9 @@ venue:
    - an allowed command runs;
    - an ungranted on-air command is refused;
    - a command sent while the owner has paused the website is refused;
-   - bad CSRF is rejected.
+   - bad CSRF is rejected;
+   - a ticker message is refused until the owner grants `message.post`, then saved, and its text is
+     escaped on the page and never written to the audit log.
 
 ## Applying it (a maintainer, on a branch of the booking site; never directly in production)
 
@@ -98,6 +101,16 @@ Anything that puts the stage on air needs a named owner grant on the Jetson, for
 ```bash
 box2-stream gateway grant website:host view.public --hours 4 --note "Friday show"
 ```
+
+Ticker messages (add and remove) need `message.post`:
+
+```bash
+box2-stream gateway grant website:host message.post --hours 12
+```
+
+The page limits a message to one line of 140 characters. The Jetson checks it again before it can air:
+printable characters only, and links only to its allowed domains. Every message expires (1 to 168 hours from
+this page). The Jetson's audit log records who added a message, never its text.
 
 ## Database
 
