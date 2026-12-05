@@ -236,11 +236,29 @@ class StreamResilienceTests(unittest.TestCase):
                 self.assertNotIn("3-Hour VOD", ticker.full_ticker_str)
                 self.assertNotIn("RESET SCHEDULE", ticker.full_ticker_str)
 
-                # Switching to vod-mode enables 3-hour rollover and countdown text
+                # Switching to vod-mode enables 3-hour rollover and countdown text. The text depends on the
+                # time to the next 3-hour boundary, so the clock is pinned: two hours before, the schedule
+                # line; seven minutes before, the countdown notice (CI once ran at 11:53 unpinned).
                 b2s.update_state(cadence="vod")
                 self.assertEqual(b2s.effective_refresh_hours({}), 3)
-                ticker.set_refresh_hours(3)
-                self.assertIn("RESET SCHEDULE", ticker.full_ticker_str)
+                real_dt = b2s.datetime
+                pinned = [real_dt(2026, 12, 5, 10, 0, 0)]
+
+                class PinnedClock(real_dt):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return pinned[0] if tz is None else pinned[0].replace(tzinfo=tz)
+                b2s.datetime = PinnedClock
+                try:
+                    ticker.set_refresh_hours(3)
+                    self.assertIn("RESET SCHEDULE: Next 3-hour clipping VOD rollover at 12:00 PM",
+                                  ticker.full_ticker_str)
+                    pinned[0] = real_dt(2026, 12, 5, 11, 53, 0)
+                    ticker._update_full_str()
+                    self.assertTrue(ticker.full_ticker_str.startswith("NOTICE: 3-Hour VOD reset in 7 min (at 12:00 PM)"))
+                    self.assertNotIn("RESET SCHEDULE", ticker.full_ticker_str)
+                finally:
+                    b2s.datetime = real_dt
             finally:
                 b2s.STATE = old_state
 
