@@ -308,12 +308,16 @@ class ControlTests(ConsoleTestBase):
 
     def test_going_public_needs_explicit_confirmation(self):
         self.login()
+        # A refusal changes nothing. (Inside 21:00-02:00 the auto schedule is already public, so the check is
+        # "unchanged", not "not public": the test once failed when run at night.)
+        before = (self.home.state(), self.home.decision().mode.value)
         for action in ("stage", "rehearse-public", "on"):
             with self.subTest(action=action):
                 resp, body = self.post(f"/action/{action}", accept_json=True)
                 self.assertEqual(resp.status, 409)
                 self.assertIn("confirmation", json.loads(body)["message"])
-        self.assertNotIn(self.home.decision().mode.value, ("public_stage", "public_rehearsal"))
+        self.assertEqual((self.home.state(), self.home.decision().mode.value), before)
+        self.assertNotIn(self.home.state().get("view"), ("stage", "rehearse"))
         self.post("/action/stage", {"confirm_public": "yes"})
         self.assertEqual(self.home.decision().mode.value, "public_stage")
         _, page = self.request("GET", "/")
