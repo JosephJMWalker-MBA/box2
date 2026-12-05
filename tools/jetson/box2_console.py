@@ -57,9 +57,11 @@ try:
     import box2_authority
     import box2_capture
     import box2_control
+    import box2_gateway
     import box2_sessions
 except ImportError:  # pragma: no cover
-    from tools.jetson import box2_archive, box2_authority, box2_capture, box2_control, box2_sessions  # type: ignore
+    from tools.jetson import (box2_archive, box2_authority, box2_capture, box2_control, box2_gateway,  # type: ignore
+                              box2_sessions)
 
 STATIC_DIR = CODE_DIR / "console"
 STATIC_FILES = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8"}
@@ -366,6 +368,9 @@ class ConsoleApp:
         self.transcribe_launcher = transcribe_launcher
         self._store = None
         self.audit = box2_authority.AuditLog(paths.audit)
+        # Issue #11 V2: the console's commands go through the shared gateway as a local owner principal; the
+        # gateway acts through the same command layer the CLI uses.
+        self.gateway = box2_gateway.Gateway(paths, clock=clock, control_factory=self._gateway_control)
 
     # ----- helpers -------------------------------------------------------------------------------
     @property
@@ -373,6 +378,11 @@ class ConsoleApp:
         if self._store is None:
             self._store = box2_control.open_store(self.paths)
         return self._store
+
+    def _gateway_control(self, p: "box2_gateway.Principal") -> "box2_control.Control":
+        c = box2_control.Control(self.paths, origin="console", operator=p.subject, wait_s=self.control_wait_s)
+        c._store = self.store
+        return c
 
     def control(self, ws: WebSession) -> "box2_control.Control":
         c = box2_control.Control(self.paths, origin="console", operator=ws.operator, wait_s=self.control_wait_s)
@@ -860,44 +870,31 @@ class ConsoleApp:
         ws.flash.append(("ok" if ok else "error", text))
         return Response.redirect(back)
 
-    def action(self, name: str, form: Dict[str, str], ws: WebSession) -> str:
-        c = self.control(ws)
+    CONSOLE_COMMANDS = {
+        "rehearse-private": ("rehearse.private", ("minutes", "title", "guest_consent")),
+        "finish": ("session.finish", ("then",)), "cancel": ("session.cancel", ()),
+        "standby": ("view.standby", ()), "private": ("view.private", ()), "auto": ("view.auto", ()),
+        "off": ("view.off", ()), "on": ("view.on", ()), "stage": ("view.stage", ()),
+        "rehearse-public": ("rehearse.public", ("minutes",)), "restore-standby": ("restore-standby", ()),
+        "record-start": ("record.start", ("title",)), "record-stop": ("record.stop", ()),
+    }
 
-        def minutes(default: float) -> float:
+    def action(self, name: str, form: Dict[str, str], ws: WebSession) -> str:
+        if name not in self.CONSOLE_COMMANDS:
+            raise box2_control.CommandError(f"Unknown action {name!r}.")
+        cid, fields = self.CONSOLE_COMMANDS[name]
+        args: Dict[str, Any] = {k: form[k][:200] for k in fields if form.get(k, "").strip()}
+        if "minutes" in args:
             try:
-                return float(form.get("minutes") or default)
+                args["minutes"] = float(args["minutes"])
             except ValueError:
                 raise box2_control.CommandError("Minutes must be a number.")
-
-        def confirmed_public() -> None:
-            if form.get("confirm_public") != "yes":
-                raise box2_control.CommandError("Tick the confirmation: this puts the stage on air.")
-        if name == "rehearse-private":
-            return c.rehearsal_start(minutes(box2_control.session_settings(c.cfg)["default_minutes"]),
-                                     title=form.get("title", "")[:200],
-                                     guest_consent=form.get("guest_consent", "")[:200])[1]
-        if name == "finish":
-            return c.finish(then=form.get("then") or "standby")[1]
-        if name == "cancel":
-            return c.cancel()[1]
-        if name in ("standby", "private", "auto", "off"):
-            return c.set_view(name)
-        if name == "on":
-            confirmed_public()
-            return c.set_view("on")
-        if name == "stage":
-            confirmed_public()
-            return c.set_view("stage")
-        if name == "rehearse-public":
-            confirmed_public()
-            return c.rehearse_public(minutes(30))
-        if name == "restore-standby":
-            return c.restore_standby()
-        if name == "record-start":
-            return c.record_start(form.get("title", "")[:200])[1]
-        if name == "record-stop":
-            return c.record_stop()[1]
-        raise box2_control.CommandError(f"Unknown action {name!r}.")
+        if form.get("confirm_public") == "yes":
+            args["confirm_public"] = True
+        res = self.gateway.execute(box2_gateway.Principal("console", ws.operator), cid, args)
+        if not res.ok:
+            raise box2_control.CommandError(res.message)
+        return res.message
 
     def session_action(self, sid: str, name: str, form: Dict[str, str], ws: WebSession, back: str) -> Tuple[str, str]:
         c = self.control(ws)

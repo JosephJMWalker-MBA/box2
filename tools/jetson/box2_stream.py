@@ -30,6 +30,7 @@ Core commands:
   box2-stream acceptance-report [--out FILE]   read-only M5 acceptance evidence (no titles or transcript text)
   box2-stream sign [status|preview|save|list|restore V|clear]   wall-sign calibration (never moves the camera)
   box2-stream camera-probe [--json] [--raw] [--out FILE]   read-only NVR/camera capabilities (presets, focus, light)
+  box2-stream gateway [status|off|on|grant|revoke|grants|capabilities|try]   website/chat/agent command policy
   box2-stream console-password          set the Director Console password (scrypt hash, mode 600)
   box2-stream console [--bind A --port N]   run the Director Console (127.0.0.1:8765 by default)
   box2-stream auto | done               resume the nightly schedule (9PM-2AM stage, otherwise standby)
@@ -4756,6 +4757,23 @@ def _standby_preflight(cfg, config_path):
         return [('WARN', 'standby-sign', f'not checked: {type(exc).__name__}')]
 
 
+def _gateway_preflight(cfg):
+    """Issue #11 V2: which remote command sources are on, and configuration the gateway ignored. Read-only."""
+    try:
+        import box2_gateway
+    except ImportError:  # pragma: no cover
+        from tools.jetson import box2_gateway
+    try:
+        gcfg = box2_gateway.GatewayConfig.from_config(cfg)
+    except Exception as exc:
+        return [('WARN', 'gateway', f'not checked: {type(exc).__name__}')]
+    on = [k for k, v in sorted(gcfg.sources.items()) if v['enabled']]
+    out = [('INFO', 'gateway', 'remote command sources on: ' + (', '.join(on) if on else 'none (website, Twitch and '
+            'agents cannot send commands; the CLI and console always can)'))]
+    out += [('WARN', 'gateway-config', p) for p in gcfg.problems]
+    return out
+
+
 def preflight_checks(config_path=None, code_dir=None):
     """Read-only checks of this installation. Returns [(PASS|WARN|FAIL|INFO, name, detail)].
 
@@ -4909,6 +4927,8 @@ def preflight_checks(config_path=None, code_dir=None):
     for status, name, detail in _session_preflight(cfg, config_path):
         add(status, name, detail)
     for status, name, detail in _standby_preflight(cfg, config_path):
+        add(status, name, detail)
+    for status, name, detail in _gateway_preflight(cfg):
         add(status, name, detail)
 
     provenance = code_dir / 'INSTALLED_FROM.txt'
@@ -5507,6 +5527,16 @@ def main():
     elif command == 'sign':
         try:
             sys.exit(box2_standby_cli.main(sys.argv[2:], box2_control.Control(PATHS, origin='cli')))
+        except box2_control.CommandError as exc:
+            print(f"Refused: {exc}", file=sys.stderr)
+            sys.exit(exc.code)
+    elif command == 'gateway':
+        try:
+            import box2_gateway_cli
+        except ImportError:  # pragma: no cover
+            from tools.jetson import box2_gateway_cli
+        try:
+            sys.exit(box2_gateway_cli.main(sys.argv[2:], box2_control.Control(PATHS, origin='cli')))
         except box2_control.CommandError as exc:
             print(f"Refused: {exc}", file=sys.stderr)
             sys.exit(exc.code)

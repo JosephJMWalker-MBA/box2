@@ -500,6 +500,56 @@ Then add this to `~/box2-stream/config.json`:
 cp ~/box2-stream/box2-console.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now box2-console.service
 ```
 
+### Remote commands: the website, Twitch and agents (the gateway)
+
+The CLI, the console, and later the website admin, Twitch moderators and conversational agents all send
+commands through one gateway on the Jetson. It applies the same rules to each. The website and chat only
+*ask*: the Jetson decides, and the stream service enforces.
+
+- **Remote sources ship off.** They are on only when `config.json` says
+  `"gateway": {"sources": {"website": {"enabled": true}}}` (or `twitch`, or `agent`).
+- **By default the website may only reduce what the room shows.** It can read the status, switch to
+  standby or private, finish or cancel a session (kept or cancelled, never deleted), and clear cues.
+- **A Twitch moderator can never get capture, public visibility or private recording from their role.**
+  By default a moderator can read the status and clear cues.
+- **Sensitive capabilities need a named grant from you.** These are `view.public`, `view.auto`,
+  `stream.on`, `capture.private` and `capture.public`. A grant can have an expiry, and you can revoke
+  it at any time.
+- **Commands that put the stage on air need a confirmation** from every source but the CLI.
+- **Twitch accounts are identified by their numeric user id,** for example `twitch:41234`. A refused
+  attempt appears in `box2-stream audit` with the account's display name.
+- **There are no remote commands for anything else:** no shell, camera movement, settings, firmware or
+  deletion.
+
+<!-- verify: run -->
+```bash
+box2-stream gateway
+box2-stream gateway capabilities
+box2-stream gateway try twitch:41234 --roles moderator "!b2 stage confirm"
+```
+These show:
+
+- what is on, and the grants;
+- what each capability allows;
+- whether a command would be allowed, without running it.
+
+<!-- verify: run -->
+```bash
+box2-stream gateway grant twitch:41234 view.safe --hours 6 --note "Friday host"
+box2-stream gateway grants
+box2-stream gateway revoke twitch:41234
+```
+
+**Pause every remote source at once.** This needs neither the website nor Twitch, survives a restart, and
+never affects the CLI or the console:
+
+<!-- verify: run -->
+```bash
+box2-stream gateway off
+box2-stream gateway on
+```
+`--source twitch` or `--command view.private` pauses one source or one command.
+
 ## 11. Health checks (safe at any time; they change nothing)
 
 <!-- verify: run -->
