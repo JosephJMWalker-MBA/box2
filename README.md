@@ -13,6 +13,10 @@ This repository is the **canonical source for the new BOX2 site**, replacing an 
 - Read [docs/PRODUCT.md](docs/PRODUCT.md) for product, audience, program, stage culture, and consent requirements.
 - Read [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) for data model, PHP/SQLite stack, rollout phases, and tests.
 - Read [docs/LAUNCH.md](docs/LAUNCH.md) before touching DNS, SSL, deployment, or publicity.
+- Jetson stream box (Twitch broadcast, private rehearsal capture, Director Console):
+  - owner commands: [docs/runbooks/OWNER_COMMANDS.md](docs/runbooks/OWNER_COMMANDS.md);
+  - staged evidence and deployment, which awaits owner authorization: [docs/runbooks/DEPLOYMENT_M5.md](docs/runbooks/DEPLOYMENT_M5.md);
+  - status and roadmap: [docs/audit/PHASE0_TAKEOVER_AUDIT_2026-12-05.md](docs/audit/PHASE0_TAKEOVER_AUDIT_2026-12-05.md) §13.
 
 ## Product model
 

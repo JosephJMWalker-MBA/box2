@@ -385,8 +385,13 @@ Target, from the owner requirement: a spontaneous stage riff is automatically tr
 
 - The owner authorized M0 → M1 → M2. All three are implemented on `claude/practical-gates-mq8k03` and **not deployed**: M0 `a278e68`, M1 `53b69a7`, M2 `5786283`. Evidence: `docs/audit/M1_EVIDENCE_2026-12-05.md`, `docs/audit/M2_EVIDENCE_2026-12-05.md`.
 - M5 moves up. The owner's direction: "Do not prioritize MV ahead of independent Director operation and durable creative capture." The owner must be able to enter rehearsal mode, record a set, retrieve a complete transcript and restore standby without a development agent.
+- **M5 is implemented, and not deployed** (authorized 2026-12-05, decision 8 in §15.1). Commits: M5a `9b1d44a`, M5b `ff68b76`, M5c `bcc8c23`, M5d `4c29c60`, `6ad5e91` and the evidence commit.
+  - Evidence: `docs/audit/M5_EVIDENCE_2026-12-05.md`.
+  - Owner reference: `docs/runbooks/OWNER_COMMANDS.md`. A test executes it.
+  - Deployment: `docs/runbooks/DEPLOYMENT_M5.md`. M1, M2 and M5 go to production together.
+  - The Director Console (M6's core) was built with M5, by the owner's direction to develop the console and the capture workflow together.
 - MV becomes the first slice of a shared audience command gateway. It is designed now (`docs/design/MUSIC_CATALOG_AND_AUDIENCE_GATEWAY.md`) and built after M5, because chat commands should run through the same command layer and audit as the owner's commands. MV does not need M3, M4 or M6, so it can move ahead of them once M5 is done.
-- Every milestone still needs separate owner authorization before it is deployed (`docs/runbooks/DEPLOYMENT_M1_M2.md`).
+- Every milestone still needs separate owner authorization before it is deployed (`docs/runbooks/DEPLOYMENT_M5.md`, which supersedes stages 0–1 of `DEPLOYMENT_M1_M2.md`).
 
 Each milestone keeps all prior behavior that the owner chooses to keep. It must pass its acceptance tests in CI with dependencies installed (0 skipped) and in a sandbox before any device step, and it needs explicit owner authorization for any production change.
 
@@ -448,7 +453,18 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 
 *Acceptance:* the owner completes start → riff → save → transcript export → restore standby from the runbook alone.
 
-**M6 — Local Director Console.** An authenticated, LAN-only, mobile-first UI over the M5 command layer: session history, FTS search, playback at a transcript timestamp, downloads, and an audit log.
+*Status (2026-12-05): implemented, not deployed.*
+
+- **Delivered differently.**
+  - The verbs are `box2-stream` commands. The shell alias is optional; no separate `box2` binary was built.
+  - `stop` is `off`.
+  - `transcripts list|show|export` became `sessions`, `transcript` and `export`.
+  - The "clean performance master" is the stage camera's own NVR stream, copied without re-encoding. Its
+    audio is the camera's audio channel, not the USB stage mic.
+- **Acceptance status.** The command sequence is executed by `test_owner_commands_doc`. The drill on the
+  Jetson waits for the deployment authorization (BLOCKED in the evidence).
+
+**M6 — Local Director Console.** An authenticated, LAN-only, mobile-first UI over the M5 command layer: session history, FTS search, playback at a transcript timestamp, downloads, and an audit log. *Status: built with M5 (`tools/jetson/box2_console.py`), except an audit-log page; the audit log stays available with `box2-stream audit`. Further console features only on request.*
 
 *Acceptance:* AGENTS.md security list (CSRF, auth, rate limit, session hardening, output encoding, no public media paths); a manual 360 px mobile check.
 
@@ -506,7 +522,11 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 9. **Identifier cleanup:** remove the LAN address and MAC going forward only, or also rewrite history on the feature branch? A history rewrite needs explicit approval.
 10. **Branch strategy:** split PR #9 into (a) the `stage_director` library and (b) a production service PR? Path to review, merge and deploy PR #1/#5 as the booking source of truth?
 11. **Credential hygiene:** confirm rotation of the NVR account exposed in earlier transcripts (Issue #2), and of any stream key ever pasted in chats.
-12. *(Answered 2026-12-05, §15.1.)* **Implementation authorization:** M0 → M1 → M2 authorized and implemented; production deployment needs a separate authorization. The order after M2 starts with M5 (§13). Authorization to start M5 is the next open item.
+12. *(Answered 2026-12-05, §15.1.)* **Implementation authorization:**
+    - M0 → M1 → M2 were authorized and implemented.
+    - M5 was authorized and implemented (§15.1, decision 8).
+    - Production deployment of M1, M2 and M5 needs a separate authorization, after the owner runs the staged evidence command and the evidence has been reviewed (`docs/runbooks/DEPLOYMENT_M5.md`).
+    - Open: that deployment authorization, and which milestone follows M5. §13 allows MV or M3.
 13. *(Partly answered 2026-12-05, §15.1: provider-independent catalog, authorized YurrMom.com music and local files first, Spotify optional; open: which tracks the owner clears for broadcast, and whether the Apple/Spotify preview clips stay.)* **Music source for the chat vote:** (a) a local cleared catalog only (recommended); (b) Spotify Premium limited to an owner-confirmed cleared allowlist, accepting the Spotify-terms risk; or (c) Spotify Premium unrestricted (not recommended: Twitch lists channel suspension for radio-style broadcasts). The Apple/Spotify preview-clip catalog and the "DMCA shield" follow the same choice.
 14. *(Partly answered 2026-12-05, §15.1: the defaults stand as initial values and stay configurable by operating mode, command, subscriber privilege and moderator authority; open: the starting values.)* **Vote rules:** confirm or change the MV defaults: who counts as "people in chat" (active chatters in the last 10 minutes, or everyone connected, which lurkers make hard to reach), the quorum, the window, the cooldown, and whether subscribers or moderators get anything beyond the moderator veto.
 15. **Private guests and the parking-lot feed:** while a private booking's arrival window is active, keep the feed, swap in house programming, or delay it? The canon promises that BOX2 transmissions will not reveal a private guest's presence. Not needed until private guests are booked.
@@ -523,6 +543,7 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 | 5 | **Music voting uses a provider-independent catalog and playback interface.** Authorized YurrMom.com music and local audio come first. Spotify is not a required dependency, and subscription access is not assumed to give rebroadcast rights. No second Spotify account: the owner listens through the stream, the chat commands or YouTube. | None | Design: `docs/design/MUSIC_CATALOG_AND_AUDIENCE_GATEWAY.md`. Replaces the earlier suggestion of a separate Spotify account for the stream. |
 | 6 | **Vote rules are reasonable initial defaults**, configurable by operating mode, command, subscriber privilege and moderator authority. Build toward a shared audience command gateway for music, camera selection, animated graphics, visible chat messages, advertising, performer show information and ticket promotions. | None | Same design document; MV is its first slice. |
 | 7 | **Do not prioritize MV ahead of independent Director operation and durable creative capture.** The owner must be able to enter rehearsal mode, record a set, retrieve a complete transcript and restore standby without a development agent. | None | M5 moved to directly after M2; MV after M5 (§13). |
+| 8 | **M5 authorized on the development branch.** Four modes: standby, private room, private rehearsal (local capture while standby programming stays on air), public performance. Private rehearsal must not weaken the M2 kernel or imply broadcast permission. Develop the Director Console and the capture workflow together. Keep Big Joke optional, with a portable export first. Prepare one owner-executable M0 evidence and staged preflight command. Keep the production deployment gate. | None. Implemented on the branch only. | `docs/audit/M5_EVIDENCE_2026-12-05.md`. The staged command: `tools/deploy/owner_stage_and_collect.py`. Music: catalog and gateway design kept, no media deleted, vote thresholds configurable, Twitch bot enrollment deferred. |
 
 Sources consulted for decision 3: [Twitch Music Guidelines](https://legal.twitch.com/legal/music/), [Twitch reporting process for participating music rights holders](https://legal.twitch.com/legal/dmca-guidelines/music-reporting-process), [Spotify Terms of Use](https://www.spotify.com/legal/end-user-agreement/). Check the current versions before relying on penalty details.
 
