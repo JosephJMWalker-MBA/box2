@@ -3298,6 +3298,7 @@ class DirectorStream:
             state_data=start_state, cfg=cfg)
         self.current_mode = self._decision.mode
         self.current_view_mode = self._decision.view
+        self._ptz_target = self._ptz_target_for(self._decision)
         # Overlays label the show time from the schedule (show_schedule wins over the legacy hour keys).
         self.show_start_hour = self.schedule.start.hour
         self.show_end_hour = self.schedule.end.hour
@@ -3604,10 +3605,10 @@ class DirectorStream:
 
         self.last_progress = time.monotonic()
         if self.ip and self.token:
-            init_preset = self.privacy_preset_id if self.current_view_mode == 'privacy' else self.stage_preset_id
+            init_preset = self.stage_preset_id if self._ptz_target == 'stage' else self.privacy_preset_id
             def _init_cam_hw():
                 nvr_goto_preset(self.ip, self.get_token(), init_preset)
-                if self.current_view_mode == 'stage':
+                if self._ptz_target == 'stage':
                     nvr_configure_stage_optics(self.ip, self.get_token(), channel=int(self.cfg.get('nvr_channel', 0)))
             threading.Thread(target=_init_cam_hw, daemon=True).start()
         threading.Thread(target=self.run_worker, daemon=True).start()
@@ -3836,6 +3837,25 @@ class DirectorStream:
         self.audit.record("subject_confirmed", rule=rule, mode=self.current_mode.value)
         log(f"Stage Director: operator subject selection '{rule}' confirmed")
 
+    @staticmethod
+    def _ptz_target_for(decision):
+        """Where the PTZ camera points: the stage for public modes and private rehearsal (the camera records
+        the set locally while the broadcast shows house programming), the wall sign otherwise."""
+        return 'stage' if decision.mode in box2_authority.CAPTURE_MODES else 'privacy'
+
+    def _move_ptz(self, target):
+        self._ptz_target = target
+        if not self.ip:
+            return
+        if target == 'stage':
+            def _stage_hw():
+                nvr_goto_preset(self.ip, self.get_token(), self.stage_preset_id)
+                nvr_configure_stage_optics(self.ip, self.get_token(), channel=int(self.cfg.get('nvr_channel', 0)))
+            threading.Thread(target=_stage_hw, daemon=True).start()
+        else:
+            threading.Thread(target=nvr_goto_preset, args=(self.ip, self.get_token(), self.privacy_preset_id),
+                             kwargs={"settle_confirm": True}, daemon=True).start()
+
     def _poll_authority(self, cur_utc, cur_mono):
         """Re-resolve the operating mode; revoke first, then grant; audit every change."""
         st = read_state()
@@ -3886,13 +3906,7 @@ class DirectorStream:
                 else:
                     self._held_canvas = None
                     self._ptz_slew_until = 0.0
-                if self.ip:
-                    threading.Thread(
-                        target=nvr_goto_preset,
-                        args=(self.ip, self.get_token(), self.privacy_preset_id),
-                        kwargs={"settle_confirm": True},
-                        daemon=True,
-                    ).start()
+                self._move_ptz(self._ptz_target_for(decision))
             else:
                 self._held_canvas = (self._render_privacy_canvas(live_frame) if live_frame is not None
                                      else self._render_private_canvas())
@@ -3902,15 +3916,18 @@ class DirectorStream:
                 self._active_optical_zoom_pos = self.shot_director.config.optical_zoom_wide_pos
                 self.shot_director.reset(monotonic_seconds=cur_mono)
                 self.adapter.framing.reset(monotonic_seconds=cur_mono)
-                if self.ip:
-                    def _enter_stage_hw():
-                        nvr_goto_preset(self.ip, self.get_token(), self.stage_preset_id)
-                        nvr_configure_stage_optics(self.ip, self.get_token(), channel=int(self.cfg.get('nvr_channel', 0)))
-                    threading.Thread(target=_enter_stage_hw, daemon=True).start()
+                self._move_ptz('stage')
             self.current_view_mode = target_view
-        elif decision.mode == box2_authority.OperatingMode.PRIVATE and self._held_canvas is not None:
-            self._held_canvas = None  # never hold a room-derived canvas on air in PRIVATE
-            self._ptz_slew_until = 0.0
+        else:
+            if (decision.mode in (box2_authority.OperatingMode.PRIVATE, box2_authority.OperatingMode.PRIVATE_REHEARSAL)
+                    and self._held_canvas is not None):
+                self._held_canvas = None  # never hold a room-derived canvas on air in PRIVATE or PRIVATE_REHEARSAL
+                self._ptz_slew_until = 0.0
+            # Same on-air view, different camera aim (standby/private <-> private rehearsal).
+            target = self._ptz_target_for(decision)
+            if target != self._ptz_target:
+                log(f"Authority: camera aim {self._ptz_target} -> {target} ({decision.mode.value}); on air unchanged")
+                self._move_ptz(target)
 
         self.stats['view'] = self.current_view_mode
         self.stats['operating_mode'] = decision.mode.value
@@ -3944,8 +3961,10 @@ class DirectorStream:
                 elif frame.shape[:2] != (self.src_h, self.src_w):
                     frame = cv2.resize(frame, (self.src_w, self.src_h), interpolation=cv2.INTER_AREA)
 
-                if self.current_mode == box2_authority.OperatingMode.PRIVATE or not room_frame:
-                    # PRIVATE (or the room camera still connecting): synthetic house canvas, no room pixels.
+                if self.current_mode in (box2_authority.OperatingMode.PRIVATE,
+                                         box2_authority.OperatingMode.PRIVATE_REHEARSAL) or not room_frame:
+                    # PRIVATE / PRIVATE_REHEARSAL (or the room camera still connecting): synthetic house canvas,
+                    # no room pixels.
                     self._is_performer_framed = False
                     if cur_mono < self._ptz_slew_until and self._held_canvas is not None and room_frame:
                         rendered = self._held_canvas.copy()

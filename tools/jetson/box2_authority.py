@@ -8,8 +8,13 @@ Pure decisions, no hardware access, no third-party imports:
 * ``resolve_mode``: operator state + schedule + configuration -> exactly one
   ``OperatingMode``, with a reason.
 * ``authorities_for``: the separate authorities that mode grants: broadcast
-  output, room video, room audio, face tracking, ASR, local recording and the
-  exterior camera. Everything not granted is denied (fail closed).
+  output, room video and audio *on air*, face tracking, live captions (ASR),
+  the broadcast ring recording, the exterior camera, and (M5) durable session
+  capture and session transcription. Everything not granted is denied (fail
+  closed).
+* ``RehearsalGrant`` (M5): the explicit, time-bounded operator authorization
+  for a PRIVATE_REHEARSAL. It permits local capture and transcription only;
+  it never grants room video or audio on air.
 * ``AuditLog``: append-only JSON Lines record of every authority-relevant event.
 * ``privacy_weakening_settings``: configuration that relaxes a default
   privacy protection, so it is audited at start-up instead of changing silently.
@@ -46,13 +51,24 @@ OWNER_DECISION_REF = "Issue #10 owner decision 2026-12-05"
 
 class OperatingMode(str, Enum):
     OFF = "off"                            # stream stopped
-    PRIVATE = "private"                    # room not acquired; house programming continues on air
+    PRIVATE = "private"                    # "private room": room not acquired; house programming on air
     STANDBY = "standby"                    # house programming; room camera framed on the wall sign
     PUBLIC_STAGE = "public_stage"          # live stage (nightly authorized window or manual stage)
     PUBLIC_REHEARSAL = "public_rehearsal"  # timed public rehearsal (`rehearse`)
+    PRIVATE_REHEARSAL = "private_rehearsal"  # M5: explicit local capture; house programming on air
 
 
 PUBLIC_MODES = (OperatingMode.PUBLIC_STAGE, OperatingMode.PUBLIC_REHEARSAL)
+CAPTURE_MODES = (OperatingMode.PRIVATE_REHEARSAL,) + PUBLIC_MODES
+
+MODE_LABELS = {
+    OperatingMode.OFF: "Off (stream stopped)",
+    OperatingMode.PRIVATE: "Private room",
+    OperatingMode.STANDBY: "Standby",
+    OperatingMode.PUBLIC_STAGE: "Public performance",
+    OperatingMode.PUBLIC_REHEARSAL: "Public performance (timed rehearsal)",
+    OperatingMode.PRIVATE_REHEARSAL: "Private rehearsal",
+}
 
 
 # --------------------------------------------------------------------------- schedule
@@ -189,6 +205,10 @@ class AuthorityPolicy:
     local_recording: bool = True              # SSD ring of the broadcast composite
     live_captions: bool = True                # ASR on room speech during public stage modes
     operator_confirmation_required: bool = True  # never auto-pick a subject when two people are framed
+    private_rehearsal: bool = True            # M5: allow explicitly authorized private rehearsals
+    private_rehearsal_max_minutes: int = 240  # longest single private-rehearsal authorization
+    public_session_capture: bool = True       # M5: a requested public session may be recorded durably
+    session_transcription: bool = True        # M5: transcribe captured sessions on this device
 
     @classmethod
     def from_config(cls, cfg: Optional[Mapping[str, Any]]) -> "AuthorityPolicy":
@@ -198,6 +218,10 @@ class AuthorityPolicy:
             nightly = nightly.get("enabled", True)
         ext = cfg.get("exterior_camera", {})
         ext = ext if isinstance(ext, Mapping) else {"enabled": bool(ext)}
+        rehearsal = cfg.get("private_rehearsal", {})
+        rehearsal = rehearsal if isinstance(rehearsal, Mapping) else {"enabled": bool(rehearsal)}
+        sessions = cfg.get("sessions", {})
+        sessions = sessions if isinstance(sessions, Mapping) else {}
         return cls(
             nightly_live_stage=bool(nightly),
             exterior_camera=bool(ext.get("enabled", True)),
@@ -206,11 +230,18 @@ class AuthorityPolicy:
             local_recording=bool(cfg.get("enable_clip_buffer", True)),
             live_captions=bool(cfg.get("live_captions_enabled", True)),
             operator_confirmation_required=bool(cfg.get("operator_confirmation_required", True)),
+            private_rehearsal=bool(rehearsal.get("enabled", True)),
+            private_rehearsal_max_minutes=max(1, int(rehearsal.get("max_minutes", 240))),
+            public_session_capture=bool(sessions.get("public_capture", True)),
+            session_transcription=bool(sessions.get("transcription", True)),
         )
 
 
 @dataclass(frozen=True)
 class Authorities:
+    """What the current mode allows. room_video, room_audio and asr mean *on air* (the broadcast composite,
+    the broadcast mix and live public captions). session_capture and session_transcription mean the
+    durable local session store, which never feeds the broadcast."""
     broadcast_output: bool = False
     room_video: bool = False
     room_audio: bool = False
@@ -218,6 +249,8 @@ class Authorities:
     asr: bool = False
     local_recording: bool = False
     exterior_camera: bool = False
+    session_capture: bool = False
+    session_transcription: bool = False
 
     def as_dict(self) -> Dict[str, bool]:
         return asdict(self)
@@ -247,6 +280,18 @@ def authorities_for(mode: OperatingMode, policy: AuthorityPolicy) -> Authorities
         return Authorities(
             broadcast_output=True, room_video=True, room_audio=True, face_tracking=True, asr=policy.live_captions,
             local_recording=policy.local_recording, exterior_camera=policy.exterior_camera,
+            session_capture=policy.public_session_capture,
+            session_transcription=policy.public_session_capture and policy.session_transcription,
+        )
+    if mode == OperatingMode.PRIVATE_REHEARSAL:
+        # Local capture only. Nothing from the room is put on air: no room video or audio in the broadcast,
+        # no live captions, no on-air face tracking. The ring keeps recording the (house-only) broadcast.
+        return Authorities(
+            broadcast_output=True, room_video=False, room_audio=False, face_tracking=False, asr=False,
+            local_recording=policy.local_recording,
+            exterior_camera=policy.exterior_camera and policy.exterior_camera_in_private,
+            session_capture=policy.private_rehearsal,
+            session_transcription=policy.private_rehearsal and policy.session_transcription,
         )
     return DENY_ALL
 
@@ -269,6 +314,64 @@ class ModeDecision:
 
 PRIVATE_VIEWS = ("private",)
 STANDBY_VIEWS = ("privacy", "standby", "brb")
+REHEARSAL_SUBJECTS = ("owner", "guest")
+
+
+@dataclass(frozen=True)
+class RehearsalGrant:
+    """Explicit, time-bounded operator authorization for one PRIVATE_REHEARSAL session (state key
+    ``private_rehearsal``). It authorizes local capture and transcription of the room, never broadcast.
+
+    ``subject`` is whose material is captured: ``owner`` (the owner's own material) or ``guest``, which
+    needs ``consent_ref``, a reference to that person's explicit private-recording consent (private
+    recording consent is default OFF for performers; docs/PRIVATE_REHEARSAL_BROADCAST_CONTINUITY.md).
+    """
+
+    session_id: str
+    started_epoch: float
+    until_epoch: float
+    subject: str = "owner"
+    consent_ref: str = ""
+    authorized_by: str = ""
+    origin: str = ""
+
+    @classmethod
+    def parse(cls, raw: Any) -> Tuple[Optional["RehearsalGrant"], Optional[str]]:
+        if not isinstance(raw, Mapping):
+            return None, "not an object"
+        try:
+            grant = cls(session_id=str(raw.get("session_id") or ""),
+                        started_epoch=float(raw["started_epoch"]), until_epoch=float(raw["until_epoch"]),
+                        subject=str(raw.get("subject") or "owner"), consent_ref=str(raw.get("consent_ref") or ""),
+                        authorized_by=str(raw.get("authorized_by") or ""), origin=str(raw.get("origin") or ""))
+        except (KeyError, TypeError, ValueError):
+            return None, "missing or malformed times"
+        return grant, None
+
+    def problem(self, policy: "AuthorityPolicy") -> Optional[str]:
+        """Why this grant cannot authorize capture (None when it can, ignoring expiry)."""
+        if not policy.private_rehearsal:
+            return "private rehearsal disabled in config.json"
+        if not self.session_id:
+            return "no session id"
+        if not self.authorized_by:
+            return "no authorizing operator"
+        if self.subject not in REHEARSAL_SUBJECTS:
+            return f"unknown subject {self.subject!r}"
+        if self.subject == "guest" and not self.consent_ref.strip():
+            return "guest recording without a consent reference"
+        if self.until_epoch <= self.started_epoch:
+            return "empty interval"
+        if self.until_epoch - self.started_epoch > policy.private_rehearsal_max_minutes * 60 + 5:
+            return f"longer than the {policy.private_rehearsal_max_minutes}-minute limit"
+        return None
+
+    def as_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def is_private_rehearsal_state(state: Mapping[str, Any]) -> bool:
+    return state.get("private_rehearsal") is not None
 
 
 def is_private_state(state: Mapping[str, Any]) -> bool:
@@ -289,12 +392,33 @@ def resolve_mode(
     policy: AuthorityPolicy,
     ticker_privacy_forced: bool = False,
 ) -> ModeDecision:
-    """Decide the single operating mode. Priority: off > private > forced standby > manual > schedule."""
+    """Decide the single operating mode.
+
+    Priority: off > private rehearsal (explicit grant) > private room > forced standby > standby > manual
+    public stage or rehearsal > nightly window > standby.
+    """
     now_utc = _as_utc(now_utc)
     desired = str(state.get("desired", "off"))
     view = str(state.get("view", "auto") or "auto")
     if desired not in ("on", "test"):
         return ModeDecision(OperatingMode.OFF, f"desired={desired}", "none")
+    if state.get("private_rehearsal") is not None:
+        # M5. The state also carries "private": true and view "privacy" so that older versions (rollback)
+        # read it as private or standby, never as the live stage.
+        grant, err = RehearsalGrant.parse(state.get("private_rehearsal"))
+        err = err or grant.problem(policy)
+        if err:
+            return ModeDecision(OperatingMode.PRIVATE, f"private_rehearsal_refused: {err}", "operator")
+        now_ts = now_utc.timestamp()
+        if now_ts < grant.until_epoch:
+            start = datetime.fromtimestamp(grant.started_epoch, timezone.utc)
+            end = datetime.fromtimestamp(grant.until_epoch, timezone.utc)
+            return ModeDecision(OperatingMode.PRIVATE_REHEARSAL, "operator_private_rehearsal",
+                                f"operator {grant.authorized_by}; subject {grant.subject}"
+                                + (f"; consent {grant.consent_ref}" if grant.subject == "guest" else ""),
+                                window=(start, end), view="privacy")
+        # Time is up: capture ends; return to standby (never straight to the public stage).
+        return ModeDecision(OperatingMode.STANDBY, "private_rehearsal_ended", "owner_programming")
     if is_private_state(state):
         # Never expires on its own: only an explicit operator command leaves private mode.
         return ModeDecision(OperatingMode.PRIVATE, "operator_private", "operator")
@@ -483,7 +607,12 @@ class AuthorityState:
                                        if nxt else None),
             "privacy_weakening_settings": self.weakening,
         }
-        if self.decision.mode == OperatingMode.PRIVATE:
+        out["mode_label"] = MODE_LABELS.get(self.decision.mode, self.decision.mode.value)
+        out["on_air"] = ("nothing (stream stopped)" if self.decision.mode == OperatingMode.OFF else
+                         "room camera and microphone" if self.authorities.room_video and self.authorities.room_audio else
+                         "room camera (wall sign), house programming" if self.authorities.room_video else
+                         "house programming only (no room picture or sound)")
+        if self.decision.mode in (OperatingMode.PRIVATE, OperatingMode.PRIVATE_REHEARSAL):
             out["nvr_independent_recording"] = (
                 f"owner acknowledged at {datetime.fromtimestamp(self.nvr_ack_epoch, timezone.utc).isoformat(timespec='seconds')}"
                 if self.nvr_ack_epoch else

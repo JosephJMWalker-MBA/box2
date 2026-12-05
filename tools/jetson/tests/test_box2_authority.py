@@ -181,7 +181,8 @@ class AuthorityTests(unittest.TestCase):
     def test_diff(self):
         a = ba.authorities_for(ba.OperatingMode.PUBLIC_STAGE, ba.AuthorityPolicy())
         b = ba.authorities_for(ba.OperatingMode.PRIVATE, ba.AuthorityPolicy())
-        self.assertEqual(set(a.diff(b)), {"room_video", "room_audio", "face_tracking", "asr"})
+        self.assertEqual(set(a.diff(b)), {"room_video", "room_audio", "face_tracking", "asr",
+                                          "session_capture", "session_transcription"})
 
 
 class AuditedSettingsTests(unittest.TestCase):
