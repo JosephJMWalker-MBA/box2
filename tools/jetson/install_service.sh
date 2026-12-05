@@ -62,6 +62,8 @@ RUNTIME_FILES=(
     box2_archive.py
     box2_session_cli.py
     box2_acceptance.py
+    box2_standby.py
+    box2_standby_cli.py
     box2_console.py
     console/console.css
     console/console.js

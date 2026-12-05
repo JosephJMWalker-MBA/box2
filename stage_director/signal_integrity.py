@@ -314,13 +314,17 @@ class SignalIntegrityMonitor:
         av_drift_ms: float = 0.0,
         asr_lag_ms: float = 0.0,
         pre_mix_speech_isolated: bool = True,
+        mic_expected: bool = True,
     ) -> SignalIntegritySnapshot:
+        """``mic_expected`` is False when the operating mode does not authorize room audio (standby, private):
+        the mic is then isolated on purpose. That is reported as ``MIC_ISOLATED_BY_POLICY``, never counted as an
+        interruption and logged at the normal cadence; video faults are still reported."""
         if visual_report is not None:
             self._last_visual = visual_report
 
-        if not audio_verdict.authorized and self._was_mic_authorized:
+        if mic_expected and not audio_verdict.authorized and self._was_mic_authorized:
             self._mic_interruption_count += 1
-        self._was_mic_authorized = audio_verdict.authorized
+        self._was_mic_authorized = audio_verdict.authorized if mic_expected else False
 
         if not video_fresh and self._was_video_fresh:
             self._video_stall_count += 1
@@ -329,12 +333,14 @@ class SignalIntegrityMonitor:
         sync_ok = abs(float(av_drift_ms)) <= self.max_av_drift_ms
         snr_db = max(0.0, self._speech_rms_dbfs - self._noise_floor_dbfs)
 
-        if not audio_verdict.authorized:
+        if not audio_verdict.authorized and mic_expected:
             status_code = audio_verdict.status_code
         elif not camera_verified or not video_fresh:
             status_code = "VIDEO_STALLED"
         elif not self._last_visual.is_sharp or not sync_ok:
             status_code = "DEGRADED_QUALITY"
+        elif not audio_verdict.authorized:
+            status_code = "MIC_ISOLATED_BY_POLICY"
         else:
             status_code = "HEALTHY"
 
@@ -366,7 +372,7 @@ class SignalIntegrityMonitor:
 
         # Persist periodic telemetry (every 15s or immediately on fault transitions)
         if self.integrity_log_path is not None and (
-            (now_mono - self._last_log_mono >= 15.0) or status_code != "HEALTHY"
+            (now_mono - self._last_log_mono >= 15.0) or status_code not in ("HEALTHY", "MIC_ISOLATED_BY_POLICY")
         ):
             if now_mono - self._last_log_mono >= 2.0:
                 self._last_log_mono = now_mono

@@ -778,6 +778,26 @@ class StreamResilienceTests(unittest.TestCase):
         self.assertEqual(snap_err.status_code, "STAGE_MIC_INTERRUPTED")
         self.assertEqual(snap_err.mic_interruption_count, 1)
 
+        # Issue #11: a mode that does not authorize room audio isolates the mic on purpose. That is reported
+        # as MIC_ISOLATED_BY_POLICY, never counted as an interruption; a real stall while expected still is.
+        mon2 = SignalIntegrityMonitor(policy=pol)
+        common = dict(camera_verified=True, camera_source_id="ch0", video_fresh=True)
+        ok = mon2.evaluate(now_epoch=1.0, now_mono=1.0, audio_verdict=verify_audio_provenance(
+            pol, source_kind="usb_stage_mic", source_id="usb", last_audio_age_s=0.1), **common)
+        self.assertEqual(ok.mic_interruption_count, 0)
+        iso = mon2.evaluate(now_epoch=2.0, now_mono=2.0, audio_verdict=v_stall, mic_expected=False, **common)
+        self.assertEqual((iso.status_code, iso.mic_interruption_count), ("MIC_ISOLATED_BY_POLICY", 0))
+        iso_stalled = mon2.evaluate(now_epoch=3.0, now_mono=3.0, audio_verdict=v_stall, mic_expected=False,
+                                    camera_verified=True, camera_source_id="ch0", video_fresh=False)
+        self.assertEqual(iso_stalled.status_code, "VIDEO_STALLED", "video faults still show while the mic is isolated")
+        back = mon2.evaluate(now_epoch=4.0, now_mono=4.0, audio_verdict=v_stall, mic_expected=True, **common)
+        self.assertEqual((back.status_code, back.mic_interruption_count), ("STAGE_MIC_INTERRUPTED", 0),
+                         "mic not yet live when the mode starts: reported, not counted as an interruption")
+        mon2.evaluate(now_epoch=5.0, now_mono=5.0, audio_verdict=verify_audio_provenance(
+            pol, source_kind="usb_stage_mic", source_id="usb", last_audio_age_s=0.1), **common)
+        drop = mon2.evaluate(now_epoch=6.0, now_mono=6.0, audio_verdict=v_stall, mic_expected=True, **common)
+        self.assertEqual(drop.mic_interruption_count, 1, "a live mic that stops is an interruption")
+
         if HAS_NUMPY:
             # Dark stage face (luma=25) + bright neon jukebox on right (luma=230) -> flags underexposed_face!
             img = np.full((360, 640), 25, dtype=np.uint8)

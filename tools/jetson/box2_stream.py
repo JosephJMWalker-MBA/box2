@@ -27,6 +27,8 @@ Core commands:
   box2-stream preserve MINUTES [--ending-minutes-ago N]   keep recent broadcast before the ring expires
   box2-stream import-clips              register earlier saved clips as sessions (files unchanged)
   box2-stream capture-selftest [--asr]  offline check of the session recorder (synthetic source, temp folder)
+  box2-stream acceptance-report [--out FILE]   read-only M5 acceptance evidence (no titles or transcript text)
+  box2-stream sign [status|preview|save|list|restore V|clear]   wall-sign calibration (never moves the camera)
   box2-stream console-password          set the Director Console password (scrypt hash, mode 600)
   box2-stream console [--bind A --port N]   run the Director Console (127.0.0.1:8765 by default)
   box2-stream auto | done               resume the nightly schedule (9PM-2AM stage, otherwise standby)
@@ -129,8 +131,10 @@ try:
     import box2_control
     import box2_session_cli
     import box2_sessions
+    import box2_standby
+    import box2_standby_cli
 except ImportError:  # pragma: no cover - package-style import in tests
-    from tools.jetson import box2_control, box2_session_cli, box2_sessions
+    from tools.jetson import box2_control, box2_session_cli, box2_sessions, box2_standby, box2_standby_cli
 
 try:
     import box2_authority
@@ -484,6 +488,33 @@ def nvr_set_zoom_pos(ip, token, zoom_pos, channel=0):
         return res.get('code') == 0
     except Exception:
         return False
+
+
+def nvr_set_focus_pos(ip, token, focus_pos, channel=0):
+    """Absolute focus position (StartZoomFocus/FocusPos). Used only by the standby focus corrector, which is off
+    unless the owner enables it after the read-only camera probe has confirmed the capability."""
+    if not ip or not token:
+        return False
+    body = [{'cmd': 'StartZoomFocus', 'action': 0, 'param': {'ZoomFocus': {'channel': int(channel), 'op': 'FocusPos', 'pos': int(focus_pos)}}}]
+    try:
+        res = nvr_call(ip, f'cmd=StartZoomFocus&token={token}', body, timeout=5)
+        return res.get('code') == 0
+    except Exception:
+        return False
+
+
+def nvr_get_zoom_focus(ip, token, channel=0):
+    """Read-only: the lens zoom and focus positions ({'zoom_pos', 'focus_pos'}), or None."""
+    if not ip or not token:
+        return None
+    try:
+        res = nvr_call(ip, f'cmd=GetZoomFocus&token={token}', [{'cmd': 'GetZoomFocus', 'action': 0, 'param': {'channel': int(channel)}}], timeout=4)
+        zf = (res.get('value') or {}).get('ZoomFocus') or {}
+        if res.get('code') == 0 and zf:
+            return {'zoom_pos': (zf.get('zoom') or {}).get('pos'), 'focus_pos': (zf.get('focus') or {}).get('pos')}
+    except Exception:
+        pass
+    return None
 
 
 def nvr_get_channel_osd(ip, token, channel=0):
@@ -3415,6 +3446,18 @@ class DirectorStream:
         self.top_matte_h = cfg.get("top_matte_h", int(round(110 * out_scale)))
         refresh_hours = effective_refresh_hours(cfg)
         self.ticker = TickerOverlay(config_path=str(TICKER_FILE), top_h=self.top_matte_h, refresh_hours=refresh_hours)
+        # Standby wall-sign validation (Issue #11 V1). Calibration lives in <BOX2_HOME>/standby; nothing here moves
+        # the camera. Until the owner calibrates, standby.uncalibrated decides: the deployed fixed crop, or the card.
+        self.standby_store = box2_standby.CalibrationStore(PATHS.home / "standby")
+        self.standby = box2_standby.StandbyValidator(self.standby_store, cfg)
+        self.standby_cfg = box2_standby.settings(cfg)
+        self.standby_focus = box2_standby.FocusCorrector(
+            cfg, self._standby_focus_actuator if self.standby_cfg["focus_correction"] != "off" else None)
+        self._standby_verdict = None
+        self._standby_slew_until = 0.0
+        self._standby_last_reload = 0.0
+        self._standby_pending = None
+        self._standby_req_seq = int(((read_state().get('standby_request') or {}).get('seq', 0)) or 0)
         self.countdown_overlay = ShowtimeCountdownOverlay(
             config_path=str(TICKER_FILE),
             base_w=self.out_w,
@@ -3819,6 +3862,108 @@ class DirectorStream:
         log(f"Stage Director: {'armed' if ok else 'ARM FAILED'} for {decision.mode.value} ({decision.reason}) "
             f"until {fields['slot_end_utc'].astimezone(self.schedule.tz).strftime('%Y-%m-%d %H:%M %Z')}")
 
+    # ----- standby wall sign (Issue #11 V1) -----
+    def _render_standby(self, frame, cur_mono):
+        """The wall sign only when the validator has positively found it; otherwise the synthetic card."""
+        if cur_mono - self._standby_last_reload >= 2.0:
+            self._standby_last_reload = cur_mono
+            if self.standby.reload():
+                log(f"Standby: calibration {'loaded ' + self.standby.calibration.version if self.standby.calibration else 'cleared'}")
+        v = self.standby.evaluate(frame, cur_mono, slew_until=self._standby_slew_until)
+        self._note_standby(v)
+        if self._standby_pending is not None:
+            self._handle_standby_request(frame, v)
+        if self.standby_focus.enabled and self.current_mode == box2_authority.OperatingMode.STANDBY:
+            allowed = self._ptz_target == 'privacy' and not self.schedule.is_live(datetime.now(timezone.utc))
+            ev = self.standby_focus.consider(v, time.time(), allowed)
+            if ev:
+                self.audit.record(ev.pop("event"), **ev)
+        if not v.show_sign or frame is None:
+            return self._render_private_canvas()
+        if v.legacy:
+            return self._render_privacy_canvas(frame)
+        return box2_standby.compose(frame, v.roi_px, self.out_w, self.out_h, self.top_matte_h,
+                                    style=self.standby_cfg["style"], max_upscale=float(self.standby_cfg["max_upscale"]),
+                                    sharpen=float(self.standby_cfg["sharpen"]))
+
+    def _standby_canvas_for(self, frame):
+        """Held picture while the camera turns from the sign to the stage: the last verified sign, else the card."""
+        v = self._standby_verdict
+        if v is not None and v.show_sign and not v.legacy and v.roi_px:
+            return box2_standby.compose(frame, v.roi_px, self.out_w, self.out_h, self.top_matte_h,
+                                        style=self.standby_cfg["style"], max_upscale=float(self.standby_cfg["max_upscale"]))
+        if self.standby.calibration is None and self.standby_cfg["uncalibrated"] == "legacy":
+            return self._render_privacy_canvas(frame)
+        return self._render_private_canvas()
+
+    def _note_standby(self, v):
+        prev = self._standby_verdict
+        self._standby_verdict = v
+        self.stats['standby'] = dict(v.as_dict(), focus_attempts=self.standby_focus.attempts,
+                                     focus_correction=self.standby_cfg["focus_correction"])
+        if prev is None or prev.state != v.state:
+            log(f"Standby: {v.state} ({v.reason}){' -> synthetic BOX 2 card' if not v.show_sign else ''}")
+            self.audit.record("standby_framing", state=v.state, on_air=("sign" if v.show_sign else "card"),
+                              reason=v.reason, score=v.score, sharpness_ratio=v.sharpness_ratio,
+                              calibration=v.calibration)
+
+    def _standby_respond(self, req, ok, message, **extra):
+        d = PATHS.home / "standby"
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = d / ".response.json.tmp"
+        tmp.write_text(json.dumps(dict(seq=req.get("seq"), op=req.get("op"), ok=ok, message=message,
+                                       epoch=time.time(), **extra)))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, d / "response.json")
+
+    def _handle_standby_request(self, frame, v):
+        """Owner calibration preview/save. Never moves the camera; STANDBY only, after the camera settled."""
+        req, self._standby_pending = self._standby_pending, None
+        op = req.get("op")
+        if self.current_mode != box2_authority.OperatingMode.STANDBY or self._ptz_target != 'privacy':
+            return self._standby_respond(req, False, f"the room camera is not on the wall sign (mode {self.current_mode.value}); "
+                                                      "run this in standby")
+        if frame is None or v.state == box2_standby.SETTLING:
+            return self._standby_respond(req, False, "no settled picture yet (camera moving or not connected); try again in 10 seconds")
+        cal = self.standby.calibration
+        try:
+            roi = (box2_standby.parse_roi(req["roi"]) if req.get("roi")
+                   else cal.roi if cal else box2_standby.legacy_roi(self.ticker.data.get("privacy_placeholder", {})))
+        except ValueError as exc:
+            return self._standby_respond(req, False, str(exc))
+        d = PATHS.home / "standby"
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if op == "preview":
+            img = box2_standby.preview_image(frame, v, roi)
+            cv2.imwrite(str(d / "preview.jpg"), img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            os.chmod(d / "preview.jpg", 0o600)
+            return self._standby_respond(req, True, "preview written", preview="standby/preview.jpg",
+                                         verdict=v.as_dict(), roi=list(roi))
+        if op == "save":
+            snapshot = frame.copy()
+
+            def _save():  # the lens read is a network call: off the render loop
+                camera = nvr_get_zoom_focus(self.ip, self.get_token(), int(self.cfg.get('nvr_channel', 0))) if self.ip else None
+                try:
+                    new = self.standby_store.save(snapshot, roi, created_by=str(req.get("operator", "owner"))[:40],
+                                                  preset_id=self.privacy_preset_id, camera=camera or {},
+                                                  note=str(req.get("note", ""))[:200])
+                except ValueError as exc:
+                    return self._standby_respond(req, False, str(exc))
+                self.audit.record("standby_calibration_saved", version=new.version, roi=list(new.roi),
+                                  baseline=new.baseline_sharpness, lens=bool(camera), origin=req.get("origin", "cli"))
+                self._standby_respond(req, True, f"calibration {new.version} saved", version=new.version)
+            threading.Thread(target=_save, daemon=True).start()
+            return None
+        return self._standby_respond(req, False, f"unknown request {op!r}")
+
+    def _standby_focus_actuator(self):
+        cal = self.standby.calibration
+        pos = (cal.camera or {}).get("focus_pos") if cal else None
+        if pos is None or not self.ip:
+            return False
+        return nvr_set_focus_pos(self.ip, self.get_token(), int(pos), channel=int(self.cfg.get('nvr_channel', 0)))
+
     def _render_private_canvas(self):
         """House-programming background for PRIVATE (and while the room camera connects): no room pixels."""
         if self._private_canvas is None:
@@ -3927,7 +4072,10 @@ class DirectorStream:
             if target_view == "privacy":
                 self._is_performer_framed = False
                 self._update_set_tracker(False, force_close=True)
-                if live_frame is not None and decision.mode != box2_authority.OperatingMode.PRIVATE:
+                self._standby_slew_until = cur_mono + 2.8
+                self.standby.reset()
+                if live_frame is not None and decision.mode != box2_authority.OperatingMode.PRIVATE \
+                        and self.standby.calibration is None:
                     self._held_canvas = self._render_stage_box2_fallback(live_frame)
                     self._ptz_slew_until = cur_mono + 2.8
                 else:
@@ -3935,7 +4083,7 @@ class DirectorStream:
                     self._ptz_slew_until = 0.0
                 self._move_ptz(self._ptz_target_for(decision))
             else:
-                self._held_canvas = (self._render_privacy_canvas(live_frame) if live_frame is not None
+                self._held_canvas = (self._standby_canvas_for(live_frame) if live_frame is not None
                                      else self._render_private_canvas())
                 self._ptz_slew_until = cur_mono + 2.8
                 self._empty_stage_gray = None
@@ -3955,6 +4103,18 @@ class DirectorStream:
             if target != self._ptz_target:
                 log(f"Authority: camera aim {self._ptz_target} -> {target} ({decision.mode.value}); on air unchanged")
                 self._move_ptz(target)
+                self._standby_slew_until = cur_mono + 2.8
+                self.standby.reset()
+        req = st.get('standby_request')
+        if isinstance(req, dict) and int(req.get('seq', 0) or 0) > self._standby_req_seq:
+            self._standby_req_seq = int(req.get('seq', 0) or 0)
+            if time.time() - float(req.get('epoch', 0) or 0) <= 60.0:
+                self._standby_pending = req
+        if self._standby_pending is not None and (decision.mode != box2_authority.OperatingMode.STANDBY
+                                                  or self._ptz_target != 'privacy' or not auths.room_video):
+            req, self._standby_pending = self._standby_pending, None
+            self._standby_respond(req, False, f"the room camera is not on the wall sign (mode {decision.mode.value}); "
+                                              "run this in standby")
 
         self.stats['view'] = self.current_view_mode
         self.stats['operating_mode'] = decision.mode.value
@@ -4004,7 +4164,7 @@ class DirectorStream:
                         self._draw_exterior_pip(rendered)
                 elif self.current_view_mode == "privacy":
                     self._is_performer_framed = False
-                    rendered = self._render_privacy_canvas(frame)
+                    rendered = self._render_standby(frame if is_fresh else None, cur_mono)
                     self._draw_exterior_pip(rendered)
                 else:
                     candidate_boxes = []
@@ -4262,6 +4422,7 @@ class DirectorStream:
                         av_drift_ms=mic_q_ms,
                         asr_lag_ms=min(2500.0, asr_lag),
                         pre_mix_speech_isolated=True,
+                        mic_expected=bool(self.authorities.room_audio),
                     )
                     self.stats['signal_integrity'] = {
                         'status': sig_snap.status_code,
@@ -5258,6 +5419,12 @@ def main():
     elif command in box2_session_cli.COMMANDS:
         # rehearse --public|--private, finish, cancel, save, record, sessions, transcript, export, ...
         sys.exit(box2_session_cli.main(sys.argv[1:], paths=PATHS))
+    elif command == 'sign':
+        try:
+            sys.exit(box2_standby_cli.main(sys.argv[2:], box2_control.Control(PATHS, origin='cli')))
+        except box2_control.CommandError as exc:
+            print(f"Refused: {exc}", file=sys.stderr)
+            sys.exit(exc.code)
     elif command == 'showtime':
         st = read_state()
         m_cfg = dict(st.get('music', {})) if isinstance(st.get('music'), dict) else {}
