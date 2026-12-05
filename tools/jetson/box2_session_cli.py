@@ -60,10 +60,13 @@ def resolve_id(store: "box2_sessions.SessionStore", text: str) -> str:
     if not text:
         raise CommandError("Name a session (its id, a unique part of it, or \"last\").")
     if text in ("last", "latest"):
-        for s in store.list_sessions(limit=50):
-            if s["state"] != box2_sessions.CANCELLED:
-                return s["id"]
-        raise CommandError("There are no sessions yet.")
+        # The newest session with something in it: cancelled ones and ones that recorded nothing are skipped.
+        newest = store.list_sessions(states=(box2_sessions.REQUESTED, box2_sessions.RECORDING,
+                                             box2_sessions.FINISHED, box2_sessions.SAVED), limit=1)
+        if newest:
+            return newest[0]["id"]
+        raise CommandError("There are no recorded sessions yet (cancelled and failed ones are skipped; "
+                           "\"box2-stream sessions --all\" lists them).")
     if store.get(text):
         return text
     matches = [s["id"] for s in store.list_sessions(limit=100000) if text in s["id"]]

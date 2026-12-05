@@ -196,6 +196,33 @@ class DryRunTests(unittest.TestCase):
             self.assertNotIn(secret, out)
 
 
+    def test_private_rehearsal_dry_run_records_locally_and_keeps_room_off_air(self):
+        home = Path(tempfile.mkdtemp(prefix="box2-dryhome-"))
+        self.addCleanup(shutil.rmtree, home, True)
+        cfg_path = _real_config(home, home / "production-clips-must-not-be-used")
+        cfg = json.loads(cfg_path.read_text())
+        cfg["sessions"] = {"dir": str(home / "production-sessions-must-not-be-used"), "asr_engine": "faster-whisper"}
+        cfg_path.write_text(json.dumps(cfg, indent=1))
+        (home / "state.json").write_text(json.dumps({"desired": "on", "view": "auto"}))
+        before = _snapshot(home)
+        proc = subprocess.run([sys.executable, str(STREAM), "dry-run", "--seconds", "10", "--view", "private-rehearsal"],
+                              capture_output=True, text=True, timeout=240,
+                              env=_env(BOX2_HOME=str(home), TMPDIR=str(home.parent)))
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out[-3000:])
+        report = json.loads(proc.stdout[proc.stdout.index("{\n"):])
+        self.assertEqual(report["result"], "PASS", report)
+        self.assertEqual(report["operating_mode"], "private_rehearsal")
+        self.assertEqual((report["room_camera_opens"], report["room_microphone_opens"]), (0, 0))
+        self.assertEqual(report["views_seen"], ["privacy"], "only house programming went to the broadcast")
+        self.assertEqual(report["session"]["state"], "finished")
+        self.assertGreaterEqual(report["session"]["segments"], 1)
+        self.assertEqual(_snapshot(home), before, "dry run changed the BOX2_HOME it was started from")
+        self.assertFalse((home / "production-sessions-must-not-be-used").exists())
+        for secret in (FAKE_PASSWORD, FAKE_TWITCH_KEY):
+            self.assertNotIn(secret, out)
+
+
 class OffSwitchTests(unittest.TestCase):
     """radio_control_enabled / stage_mic_enabled keep the mixer away from production devices."""
 

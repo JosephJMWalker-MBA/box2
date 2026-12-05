@@ -266,6 +266,16 @@ class CaptureController:
         self.active_session = None
         self._write_status(None, recording=False)
 
+    def close_active(self, reason: str) -> Optional[Dict[str, Any]]:
+        """Stop the loop and finalize the session being recorded as a clean end (used by the dry run)."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=15)
+        sid = self.active_session
+        self._close_session(sid, reason, time.time())
+        self._write_status(None, recording=False)
+        return self.store.get(sid) if sid else None
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -354,10 +364,16 @@ class CaptureController:
 
     def _ensure_recording(self, req, decision, policy, now) -> None:
         kind, sid, raw = req
+        if not box2_sessions.SESSION_ID_RE.match(sid or ""):
+            # Only a hand-edited state.json gets here: fail closed (nothing captured) and say why.
+            self._clear_request(kind, sid, standby=False)
+            self.audit.record("capture_request_refused", reason="malformed session id", kind=kind)
+            self.last_error = "capture request refused: malformed session id in state.json"
+            return
         session = self.store.get(sid)
         if session is None:
             session = self.store.create_session(
-                kind, session_id=sid if box2_sessions.SESSION_ID_RE.match(sid or "") else None,
+                kind, session_id=sid,
                 subject=str(raw.get("subject", "owner")), consent_ref=str(raw.get("consent_ref", "")),
                 authorized_by=str(raw.get("authorized_by", "")), origin=str(raw.get("origin", "state")),
                 planned_end_epoch=raw.get("until_epoch"), transcribe=policy.session_transcription,

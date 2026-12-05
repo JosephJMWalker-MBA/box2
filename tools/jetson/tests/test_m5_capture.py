@@ -221,6 +221,28 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(ctl.recorder_starts, 0)
         self.assertEqual(self.home.store().list_sessions(), [])
 
+    def test_malformed_session_id_is_refused_once_and_room_stays_private(self):
+        """A hand-edited request with a bad id records nothing and creates no sessions (fails closed)."""
+        ctl = self.controller()
+        now = time.time()
+        for bad in ("../../etc", "x", "", "20261205-214501-pr-ZZZZ"):
+            with self.subTest(bad=bad):
+                box2_control.mutate_state(self.home.paths, lambda cur, b=bad: {
+                    "desired": "on", "view": "privacy", "private": True,
+                    "private_rehearsal": {"session_id": b, "started_epoch": now, "until_epoch": now + 600,
+                                          "subject": "owner", "authorized_by": "owner"}})
+                for _ in range(3):
+                    ctl.poll_once()
+                st = self.home.state()
+                self.assertNotIn("private_rehearsal", st)
+                self.assertTrue(st.get("private"), "fails closed to the private room, not to the stage")
+                self.assertEqual(self.home.decision().mode, M.PRIVATE)
+        self.assertEqual(ctl.recorder_starts, 0)
+        self.assertEqual(self.home.store().list_sessions(), [])
+        self.assertFalse((self.home.paths.home.parent / "etc").exists())
+        refusals = [a for a in self.home.audit_events() if a["event"] == "capture_request_refused"]
+        self.assertGreaterEqual(len(refusals), 1)
+
     def test_public_recording_stops_when_the_public_mode_ends(self):
         ctl = self.controller()
         ctl.start()

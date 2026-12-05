@@ -46,7 +46,7 @@ Core commands:
   box2-stream clips                     list recent detected sets and saved .mp4 clips
   box2-stream run                       the service loop (systemd runs this)
   box2-stream preflight [--json]        read-only installation check (no camera, NVR or Twitch access)
-  box2-stream dry-run [--seconds N] [--view stage|privacy|private] [--keep]
+  box2-stream dry-run [--seconds N] [--view stage|privacy|private|private-rehearsal] [--keep]
                                         full pipeline on a synthetic source into a local file
                                         (no camera, microphone, NVR, Twitch, Spotify or network)
 
@@ -128,8 +128,9 @@ except ImportError:
 try:
     import box2_control
     import box2_session_cli
+    import box2_sessions
 except ImportError:  # pragma: no cover - package-style import in tests
-    from tools.jetson import box2_control, box2_session_cli
+    from tools.jetson import box2_control, box2_session_cli, box2_sessions
 
 try:
     import box2_authority
@@ -4786,14 +4787,18 @@ def run_dry_run(args):
     """Parent: build an isolated BOX2_HOME with a synthetic source and re-run this script inside it."""
     seconds = max(5.0, min(600.0, _parse_flag(args, '--seconds', 20.0, float)))
     view = _parse_flag(args, '--view', None)
-    if view not in (None, 'stage', 'privacy', 'private'):
-        sys.exit('--view must be stage, privacy (standby) or private')
+    if view not in (None, 'stage', 'privacy', 'private', 'private-rehearsal'):
+        sys.exit('--view must be stage, privacy (standby), private or private-rehearsal')
     work = Path(tempfile.mkdtemp(prefix='box2-dryrun-'))
     os.chmod(work, 0o700)
     base_cfg = _read_json_file(CONFIG) or _read_json_file(CODE_DIR / 'config.json.example')
     cfg = {k: v for k, v in base_cfg.items() if k not in DRY_RUN_DROP_KEYS}
     cfg.update(DRY_RUN_DISABLE)
     cfg.update(stream_mode='director', clip_dir=str(work / 'clips'), clip_segment_wrap=64, source_pace_fps=10)
+    # Sessions recorded by a private-rehearsal dry run stay in the throw-away folder; no transcription.
+    sessions_cfg = cfg.get('sessions') if isinstance(cfg.get('sessions'), dict) else {}
+    cfg['sessions'] = dict(sessions_cfg, dir=str(work / 'sessions'), asr_engine='none', min_free_gb_to_start=0,
+                           stop_free_gb=0, segment_seconds=4)
     for key, default in (('music_dir', DEFAULT_MUSIC_DIR), ('ads_dir', DEFAULT_ADS_DIR),
                          ('stage_beds_dir', DEFAULT_STAGE_BEDS_DIR)):
         # Local media is read, never written; a folder that does not exist is not created outside `work`.
@@ -4819,6 +4824,11 @@ def run_dry_run(args):
         state.update(view='privacy', view_until=None)
     elif view == 'private':
         state.update(view='privacy', private=True, view_until=None)
+    elif view == 'private-rehearsal':
+        started = time.time()
+        state.update(view='privacy', private=True, view_until=None, private_rehearsal={
+            'session_id': box2_sessions.new_session_id(box2_sessions.KIND_PRIVATE_REHEARSAL, started),
+            'started_epoch': started, 'until_epoch': started + seconds + 300, 'subject': 'owner', 'consent_ref': '', 'authorized_by': 'dry-run', 'origin': 'dry-run'})
     state = {k: v for k, v in state.items() if v is not None}
     write_json(work / 'state.json', state)
 
@@ -4870,9 +4880,15 @@ def run_dry_run_child(args):
         sys.exit('dry-run: stage_director unavailable or non-local target')
     report = {'result': 'FAIL', 'seconds_requested': seconds, 'network': 'none (local files only)',
               'disabled': sorted(DRY_RUN_DISABLE)}
-    stream = None
+    stream = capture = None
     t0 = time.monotonic()
     try:
+        if read_state().get('private_rehearsal'):
+            # M5: the session recorder runs beside the broadcast on the same synthetic "camera".
+            import box2_capture
+            capture = box2_capture.CaptureController(PATHS, lambda: source, cfg=cfg, realtime_source=True,
+                                                     loop_source=True, transcribe_launcher=lambda sid: None, log=log)
+            capture.start()
         stream = DirectorStream(source, target, [], cfg, cam2_url=None, ip=None, token=None)
         views = set()
         while time.monotonic() - t0 < seconds:
@@ -4891,6 +4907,16 @@ def run_dry_run_child(args):
     finally:
         if stream is not None:
             stream.stop()
+        if capture is not None:
+            s = capture.close_active('dry run ended')
+            capture.stop('dry run ended')
+            if s is not None:
+                summary = capture.store.summary(s)
+                report['session'] = {'kind': s['kind'], 'state': s['state'], 'segments': summary['segments'],
+                                     'recorded_s': summary['recorded_s'], 'interrupted': bool(s['interrupted']),
+                                     'recorder_starts': capture.recorder_starts}
+            else:
+                report['session'] = {'state': 'not started', 'error': capture.last_error}
     report['elapsed_s'] = round(time.monotonic() - t0, 1)
     if Path(target).exists():
         probe = subprocess.run([FFPROBE, '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height',
@@ -4917,6 +4943,18 @@ def run_dry_run_child(args):
             report['reason'] = f'output video={has_v} audio={has_a} duration={duration:.1f}s'
     elif 'reason' not in report:
         report['reason'] = 'no output file'
+    sess = report.get('session')
+    if report['result'] == 'PASS' and sess is not None:
+        # Private rehearsal: the recorder captured locally while the broadcast stayed on house programming.
+        problems = []
+        if sess.get('state') != 'finished' or not sess.get('segments'):
+            problems.append(f"session {sess.get('state')} with {sess.get('segments', 0)} segments")
+        if report.get('room_camera_opens') or report.get('room_microphone_opens'):
+            problems.append('the broadcast opened a room camera or microphone during a private rehearsal')
+        if report.get('operating_mode') != 'private_rehearsal':
+            problems.append(f"broadcast reported mode {report.get('operating_mode')}")
+        if problems:
+            report['result'], report['reason'] = 'FAIL', '; '.join(problems)
     write_json(work / 'dry_run_report.json', report)
     return 0 if report['result'] == 'PASS' else 1
 
