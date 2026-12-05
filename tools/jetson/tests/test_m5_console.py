@@ -6,6 +6,7 @@ escaping, media byte ranges, downloads and that every control goes through the s
 import http.client
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 import zipfile
 
 try:
@@ -362,6 +364,45 @@ class SessionPageTests(ConsoleTestBase):
         self.assertEqual((resp.status, len(data)), (200, self.size))
         resp, _ = self.request("GET", f"/media/{self.sid}/1", headers={"Range": f"bytes={self.size}-"})
         self.assertEqual(resp.status, 416)
+
+    def test_export_leaves_no_temporary_files_and_sweeps_stale_ones(self):
+        tmp_root = self.home.paths.sessions_dir(self.home.cfg) / ".export-tmp"
+        stale, fresh = tmp_root / "stale", tmp_root / "fresh"
+        for d in (stale, fresh):
+            d.mkdir(parents=True)
+            (d / "part.zip").write_bytes(b"x")
+        old = time.time() - 7200
+        os.utime(stale, (old, old))
+        seen = []
+        real_send = box2_console.Handler._send
+
+        def spy(handler, resp, head_only=False):  # what is on disk when the first byte goes out
+            if resp.cleanup is not None:
+                orig_write = handler.wfile.write
+
+                def write(b):
+                    if not seen:
+                        seen.append(resp.cleanup.exists())
+                    return orig_write(b)
+                handler.wfile.write = write
+            return real_send(handler, resp, head_only)
+        with mock.patch.object(box2_console.Handler, "_send", spy):
+            resp, data = self.request("GET", f"/sessions/{self.sid}/export.zip?media=0")
+        self.assertEqual(resp.status, 200)
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            self.assertIn(f"{self.sid}/manifest.json", zf.namelist())
+        self.assertEqual(seen, [False], "the temporary folder is gone before the download starts")
+        self.assertEqual(sorted(p.name for p in tmp_root.iterdir()), ["fresh"],
+                         "a stale export (over an hour old) is swept, a recent one is left")
+
+    def test_file_removed_after_the_check_is_a_plain_404(self):
+        gone = self.home.root / "gone.mp4"
+        with mock.patch.object(self.app, "media", lambda sid, seq, req: box2_console.Response(
+                200, content_type="video/mp4", file=gone, file_range=(0, 9))):
+            resp, data = self.request("GET", f"/media/{self.sid}/1")
+        self.assertEqual((resp.status, data), (404, b"Not found"))
+        resp, _ = self.request("GET", f"/sessions/{self.sid}")
+        self.assertEqual(resp.status, 200, "the server keeps serving")
 
     def test_highlights_save_transcribe_export_delete(self):
         resp, _ = self.post(f"/sessions/{self.sid}/highlight", {"start": "0:02", "end": "3.5", "label": "tag"})

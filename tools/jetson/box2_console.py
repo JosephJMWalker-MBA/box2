@@ -811,6 +811,12 @@ class ConsoleApp:
         need_gb = (self.store.recorded_bytes(sid) / 1e9 if include_media else 0) + 0.5
         tmp_root = self.paths.sessions_dir(self.paths.cfg()) / ".export-tmp"
         tmp_root.mkdir(parents=True, exist_ok=True)
+        for stale in tmp_root.iterdir():  # left by a console that stopped mid-export: only this folder, never media
+            try:
+                if stale.is_dir() and not stale.is_symlink() and time.time() - stale.stat().st_mtime > 3600:
+                    shutil.rmtree(stale, ignore_errors=True)
+            except OSError:
+                pass
         if box2_control.disk_free_gb(tmp_root) < need_gb:
             return Response.text(507, "Not enough free disk to build the export.")
         work = Path(tempfile.mkdtemp(dir=str(tmp_root)))
@@ -997,7 +1003,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(Response.text(int(code), "Bad request" if int(code) < 500 else "Server error"))
 
     def _send(self, resp: Response, head_only: bool = False) -> None:
+        fh = None
+        if resp.file is not None:
+            try:
+                fh = open(resp.file, "rb")
+            except OSError:  # removed since the request was checked (a deleted session): nothing to send
+                if resp.cleanup is not None:
+                    shutil.rmtree(resp.cleanup, ignore_errors=True)
+                return self._send(Response.text(404, "Not found"), head_only)
         try:
+            if fh is not None:
+                if resp.cleanup is not None:  # a temporary export: the open file stays readable once unlinked,
+                    shutil.rmtree(resp.cleanup, ignore_errors=True)  # so nothing is left if the download stops
             self.send_response(resp.status)
             if self.close_connection:
                 self.send_header("Connection", "close")
@@ -1014,15 +1031,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(length))
                 self.end_headers()
                 if not head_only and length:
-                    with open(resp.file, "rb") as fh:
-                        fh.seek(start)
-                        remaining = length
-                        while remaining > 0:
-                            chunk = fh.read(min(65536, remaining))
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            remaining -= len(chunk)
+                    fh.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = fh.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
             else:
                 self.send_header("Content-Length", str(len(resp.body)))
                 self.end_headers()
@@ -1031,6 +1047,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
+            if fh is not None:
+                fh.close()
             if resp.cleanup is not None:
                 shutil.rmtree(resp.cleanup, ignore_errors=True)
 
