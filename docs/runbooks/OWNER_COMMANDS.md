@@ -554,6 +554,61 @@ session ledger read-only and changes nothing.
 - It never includes titles, notes, guest names or transcript text, so you can share the file.
 - `--no-hash` skips hashing the media, which is faster. `--json` gives machine-readable output.
 
+### The standby wall sign (calibration) and the camera's capabilities
+
+In standby the room camera rests on preset 17, the BOX 2 wall sign. Arriving at a preset does not prove
+the picture is right, so once the sign is calibrated, the service checks every settled picture against
+the saved reference: position, sharpness, brightness and detail. Two good readings in a row put the sign
+on air. Any doubt shows the synthetic BOX 2 card at once, with no room pixels. Until you calibrate,
+standby shows the same fixed crop as before (setting `standby.uncalibrated`: `legacy`, or `card`), and
+`preflight` warns `standby-sign`.
+
+<!-- verify: run -->
+```bash
+box2-stream sign
+box2-stream sign list
+```
+This shows what standby has on air and why (`verified`, `soft_focus`, `misframed`, `blurry`,
+`unreadable`, `no_signal`, `settling`), and lists the saved calibrations. Nothing changes.
+
+To calibrate, outside show hours:
+
+1. Check preset 17 in the Reolink app: the sign centred, filling about a third of the picture, and
+   sharp. If you re-save preset 17 there, do it outside show hours. The service never moves the camera
+   for calibration.
+2. Put standby on air (`box2-stream privacy`, or wait for the schedule) and wait 10 seconds.
+3. Run the commands below.
+
+<!-- verify: syntax -->
+```bash
+box2-stream sign preview --roi 0.30,0.25,0.70,0.62
+box2-stream sign save --roi 0.30,0.25,0.70,0.62 --note "preset 17 checked"
+```
+
+- `preview` writes `~/box2-stream/standby/preview.jpg` (mode 600), with the region in yellow and the
+  sign it found in green or red. Copy it off the Jetson with `scp` to look at it.
+- The region is `x1,y1,x2,y2` as fractions of the camera picture. Adjust it until yellow frames the
+  sign, then `save`. The service uses the new reference within 2 seconds.
+- `box2-stream sign restore VERSION` goes back to an earlier calibration. `box2-stream sign clear`
+  returns to uncalibrated, and the history is kept.
+- Both commands refuse outside standby: "the room camera is not on the wall sign".
+
+<!-- verify: syntax -->
+```bash
+box2-stream camera-probe --out ~/camera-probe.md
+```
+This asks the NVR, read-only, what the room camera reports:
+
+- presets 16 and 17;
+- the lens zoom and focus positions and ranges;
+- whether autofocus is on;
+- whether the spotlight and the audible alarm can be controlled.
+
+It sends only `Get` commands. It moves, switches and sounds nothing, and the output has no addresses,
+serial numbers, names or passwords. Focus correction (`standby.focus_correction`, off by default) and
+any spotlight or sound cue stay off until you have read this report and separately authorized a test
+outside show hours.
+
 ## 12. When something goes wrong
 
 | What you see | What it means | What to do |

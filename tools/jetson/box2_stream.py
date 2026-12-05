@@ -29,6 +29,7 @@ Core commands:
   box2-stream capture-selftest [--asr]  offline check of the session recorder (synthetic source, temp folder)
   box2-stream acceptance-report [--out FILE]   read-only M5 acceptance evidence (no titles or transcript text)
   box2-stream sign [status|preview|save|list|restore V|clear]   wall-sign calibration (never moves the camera)
+  box2-stream camera-probe [--json] [--raw] [--out FILE]   read-only NVR/camera capabilities (presets, focus, light)
   box2-stream console-password          set the Director Console password (scrypt hash, mode 600)
   box2-stream console [--bind A --port N]   run the Director Console (127.0.0.1:8765 by default)
   box2-stream auto | done               resume the nightly schedule (9PM-2AM stage, otherwise standby)
@@ -4736,6 +4737,25 @@ def _session_preflight(cfg, config_path):
     return out
 
 
+def _standby_preflight(cfg, config_path):
+    """Issue #11 V1: is the wall sign calibrated, and what standby shows if it is not. Read-only."""
+    try:
+        s = box2_standby.settings(cfg)
+        store = box2_standby.CalibrationStore(Path(config_path).parent / 'standby')
+        cal = store.current()
+        if cal is None:
+            shown = ('the deployed fixed crop, unverified' if s['uncalibrated'] == 'legacy'
+                     else 'the synthetic BOX 2 card')
+            return [('WARN', 'standby-sign', f'not calibrated: standby shows {shown}. In standby, run '
+                     '"box2-stream sign preview" then "box2-stream sign save" (OWNER_COMMANDS section 11)')]
+        ref_ok = store.reference(cal) is not None
+        return [('PASS' if ref_ok else 'FAIL', 'standby-sign',
+                 f"calibration {cal.version}{'' if ref_ok else ' has no readable reference image (sign restore or save)'}"
+                 f"; focus correction {s['focus_correction']}")]
+    except Exception as exc:
+        return [('WARN', 'standby-sign', f'not checked: {type(exc).__name__}')]
+
+
 def preflight_checks(config_path=None, code_dir=None):
     """Read-only checks of this installation. Returns [(PASS|WARN|FAIL|INFO, name, detail)].
 
@@ -4888,6 +4908,8 @@ def preflight_checks(config_path=None, code_dir=None):
     add('PASS' if n_tracks else 'WARN', 'music-library', f'{n_tracks} local tracks in {_home_relative(music_dir)}')
     for status, name, detail in _session_preflight(cfg, config_path):
         add(status, name, detail)
+    for status, name, detail in _standby_preflight(cfg, config_path):
+        add(status, name, detail)
 
     provenance = code_dir / 'INSTALLED_FROM.txt'
     if provenance.exists():
@@ -4911,6 +4933,69 @@ def preflight_checks(config_path=None, code_dir=None):
     else:
         add('INFO', 'installed-files', 'no INSTALLED_FROM.txt (not installed by install_service.sh)')
     return out
+
+
+def run_camera_probe(args, cfg, transport=None):
+    """``box2-stream camera-probe``: read-only Get* commands to the NVR (box2_camera_probe.READ_ONLY), redacted.
+
+    ``transport`` (tests) replaces the NVR: a function (cmd, body) -> reply. The live path finds the NVR by its
+    MAC, opens one API session, sends only allow-listed reads and logs out. Nothing moves or switches.
+    """
+    try:
+        import box2_camera_probe as probe
+    except ImportError:  # pragma: no cover
+        from tools.jetson import box2_camera_probe as probe
+    out_path = _parse_flag(args, '--out')
+    if out_path and Path(out_path).exists():
+        print(f'Refused: {out_path} exists; choose another file.', file=sys.stderr)
+        return 2
+    channel = int(cfg.get('nvr_channel', 0))
+    ip = token = None
+    if transport is None:
+        missing = [k for k in ('nvr_mac', 'nvr_user', 'nvr_password') if _is_placeholder(cfg.get(k, ''))]
+        if missing:
+            print(f"Refused: config.json has no {', '.join(missing)}.", file=sys.stderr)
+            return 2
+        last = _read_json(STATUS).get('nvr_ip') if STATUS.exists() else None
+        ip = find_nvr(cfg['nvr_mac'], last)
+        if not ip:
+            print('NOT RUN: the NVR was not found on this network (it answers by its MAC address).', file=sys.stderr)
+            return 3
+        try:
+            token = nvr_login(ip, cfg)
+        except Exception as exc:
+            print(f'NOT RUN: NVR login failed ({type(exc).__name__}).', file=sys.stderr)
+            return 3
+
+        def transport(cmd, body):
+            probe.guard(cmd)
+            return nvr_call(ip, f'cmd={cmd}&token={token}', body, timeout=6)
+    try:
+        report = probe.run(transport, channel=channel, user=str(cfg.get('nvr_user', '')),
+                           privacy_preset=int(cfg.get('privacy_preset_id', 17)),
+                           stage_preset=int(cfg.get('stage_resting_preset_id', 16)))
+    finally:
+        if ip and token:
+            nvr_logout(ip, token)
+    secrets = [str(cfg.get(k)) for k in ('nvr_user', 'nvr_password', 'nvr_mac', 'twitch_key') if cfg.get(k)]
+    if ip:
+        secrets.append(ip)
+    if '--json' in args:
+        text = json.dumps({k: v for k, v in report.items() if k != 'raw' or '--raw' in args}, indent=1)
+    else:
+        text = probe.render(report)
+        if '--raw' in args:
+            text += '\n```json\n' + json.dumps(report['raw'], indent=1) + '\n```\n'
+    text = scrub(text, secrets)
+    _audit_command('camera-probe', channel=channel, found=[r['id'] for r in report['summary'] if r['status'] == 'FOUND'])
+    if out_path:
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as fh:
+            fh.write(text)
+        print(f'Written to {out_path} (mode 600).')
+    else:
+        print(text)
+    return 0
 
 
 def run_preflight(args):
@@ -5425,6 +5510,8 @@ def main():
         except box2_control.CommandError as exc:
             print(f"Refused: {exc}", file=sys.stderr)
             sys.exit(exc.code)
+    elif command == 'camera-probe':
+        sys.exit(run_camera_probe(sys.argv[2:], control.cfg))
     elif command == 'showtime':
         st = read_state()
         m_cfg = dict(st.get('music', {})) if isinstance(st.get('music'), dict) else {}
