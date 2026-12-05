@@ -55,6 +55,12 @@ RUNTIME_FILES=(
     box2_radio.py
     box2_chessheat.py
     box2_captions.py
+    box2_control.py
+    box2_sessions.py
+    box2_capture.py
+    box2_transcribe.py
+    box2_archive.py
+    box2_session_cli.py
     sync_yurrmom_previews.py
     generate_stage_beds.py
     generate_warmup_tracks.py

@@ -12,7 +12,20 @@ Core commands:
   box2-stream status                    show live stream, view, audio mix & clip status
   box2-stream marathon | vod-mode       longest uninterrupted stream vs 3-hour VOD drops
   box2-stream showtime                  9PM show mode: stage active + auto-ducking music
-  box2-stream rehearse [minutes]        PUBLIC rehearsal: stage camera and mic ON AIR now (auto-reverts)
+  box2-stream rehearse --public [min]   PUBLIC rehearsal: stage camera and mic ON AIR now (auto-reverts)
+  box2-stream rehearse --private [min] [--title T] [--guest-consent REF]
+                                        PRIVATE rehearsal: stage camera and mic recorded and transcribed on
+                                        this device only; Twitch keeps house programming (nothing from the room)
+  box2-stream finish [--then standby|auto|private] | cancel | save [SESSION] [--title T]
+                                        end the rehearsal or recording (kept) / discard it / keep it for good
+  box2-stream record start|stop         record a PUBLIC performance (public modes only)
+  box2-stream restore-standby           end any session and put standby on air
+  box2-stream session | sessions [list|show|restore|delete|purge]   active session, timers, archive
+  box2-stream transcript SESSION [--filtered] [--format txt|srt|vtt|jsonl]   original or filtered text
+  box2-stream transcribe SESSION [--retry-failed] | search WORDS | highlight SESSION START END [LABEL]
+  box2-stream export SESSION [--dest DIR] [--no-media] [--zip] | verify-export FOLDER
+  box2-stream preserve MINUTES [--ending-minutes-ago N]   keep recent broadcast before the ring expires
+  box2-stream import-clips              register earlier saved clips as sessions (files unchanged)
   box2-stream auto | done               resume the nightly schedule (9PM-2AM stage, otherwise standby)
   box2-stream stage | privacy           manual view lock without dropping stream (privacy = standby)
   box2-stream private                   room camera and microphone not acquired; house programming stays on air
@@ -39,6 +52,7 @@ process memory; nothing here prints or logs them.
 """
 import collections
 import concurrent.futures
+import dataclasses
 from datetime import datetime, timezone, timedelta, time as dtime
 import ipaddress
 import json
@@ -109,9 +123,18 @@ except ImportError:
     from tools.jetson import box2_captions
 
 try:
+    import box2_control
+    import box2_session_cli
+except ImportError:  # pragma: no cover - package-style import in tests
+    from tools.jetson import box2_control, box2_session_cli
+
+try:
     import box2_authority
 except ImportError:
     from tools.jetson import box2_authority
+
+# The data files above, for the shared command layer (state lock, audit, sessions).
+PATHS = box2_control.Paths.from_home(HOME)
 
 # Stage Director integration
 
@@ -196,16 +219,16 @@ def read_state():
         return {}
 
 
+def _state_paths():
+    """PATHS, following STATE if a caller (a test, a dry run) points it at another file."""
+    if Path(STATE) == PATHS.state:
+        return PATHS
+    return dataclasses.replace(PATHS, home=Path(STATE).parent, state=Path(STATE))
+
+
 def update_state(**updates):
-    cur = read_state()
-    for k, v in updates.items():
-        if v is None:
-            cur.pop(k, None)
-        else:
-            cur[k] = v
-    cur['set'] = now()
-    write_json(STATE, cur)
-    return cur
+    """Change state.json under the shared lock (the CLI, the console and the service all write it)."""
+    return box2_control.update_state(_state_paths(), **updates)
 
 
 def desired():
@@ -4334,6 +4357,46 @@ def passthrough_allowed(decision):
     return decision.mode in box2_authority.PUBLIC_MODES
 
 
+class _NvrCaptureSource:
+    """The session recorder's own NVR login (never the broadcast's token); called on every (re)start."""
+
+    def __init__(self, cfg, status):
+        self.cfg, self.status = cfg, status
+        self.ip = self.token = None
+
+    def __call__(self):
+        ip = self.status.get('nvr_ip') or find_nvr(self.cfg['nvr_mac'])
+        if not ip:
+            raise RuntimeError('NVR not found on the network')
+        self.release()
+        self.token, self.ip = nvr_login(ip, self.cfg), ip
+        stream = box2_control.session_settings(self.cfg)['source_stream']
+        return flv_url_ch(ip, self.token, int(self.cfg.get('nvr_channel', 0)), stream)
+
+    def release(self):
+        if self.token and self.ip:
+            nvr_logout(self.ip, self.token)
+        self.token = None
+
+
+def _start_capture(cfg, status, secrets):
+    """M5 session capture runs beside the broadcast; a failure here never stops the broadcast."""
+    try:
+        try:
+            import box2_capture
+        except ImportError:  # pragma: no cover
+            from tools.jetson import box2_capture
+        source = _NvrCaptureSource(cfg, status)
+        ctl = box2_capture.CaptureController(PATHS, source, cfg=cfg, log=log, secrets=secrets)
+        ctl.start()
+        log(f"capture: ready (sessions in {ctl.sessions_dir})")
+        return ctl, source
+    except Exception as exc:
+        log(f"capture: unavailable ({exc.__class__.__name__}: {scrub(str(exc), secrets)}); "
+            "rehearsals and recordings cannot be captured until this is fixed")
+        return None, None
+
+
 def run():
     cfg = json.loads(CONFIG.read_text())
     secrets = [cfg['nvr_password'], cfg['twitch_key']]
@@ -4342,7 +4405,17 @@ def run():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     last_refreshed_slot = None
+    capture, capture_source = _start_capture(cfg, status, secrets)
+    try:
+        _run_loop(cfg, secrets, status, backoff, stop, last_refreshed_slot)
+    finally:
+        if capture is not None:
+            capture.stop('service stopped')  # the request stays: a restart resumes the same session
+        if capture_source is not None:
+            capture_source.release()
 
+
+def _run_loop(cfg, secrets, status, backoff, stop, last_refreshed_slot):
     while not stop.is_set():
         mode = desired()
         if mode not in ('on', 'test'):
@@ -4447,6 +4520,55 @@ def _home_relative(path):
 def _is_placeholder(value):
     text = str(value)
     return (not text.strip()) or 'YOUR' in text.upper() or 'XXXX' in text.upper()
+
+
+def _session_preflight(cfg, config_path):
+    """M5 checks: session storage, its free space and the transcription model. Read-only."""
+    out = []
+    try:
+        policy = box2_authority.AuthorityPolicy.from_config(cfg)
+        settings = box2_control.session_settings(cfg)
+        sdir = box2_control.Paths.from_home(Path(config_path).parent).sessions_dir(cfg)
+        probe = sdir
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        writable = os.access(probe, os.W_OK)
+        free = box2_control.disk_free_gb(sdir)
+        status = 'FAIL' if not writable else ('WARN' if free < settings['min_free_gb_to_start'] else 'PASS')
+        out.append((status, 'session-storage',
+                    f"{_home_relative(sdir)} ({'exists' if sdir.exists() else 'created at first use'}) "
+                    f"writable={writable} free={free:.1f} GB; a session needs {settings['min_free_gb_to_start']:g} GB "
+                    f"to start and stops below {settings['stop_free_gb']:g} GB"))
+        out.append(('INFO', 'session-policy',
+                    f"private rehearsal {'on' if policy.private_rehearsal else 'OFF'} (max "
+                    f"{policy.private_rehearsal_max_minutes} min); public capture "
+                    f"{'on' if policy.public_session_capture else 'OFF'}; transcription "
+                    f"{'on' if policy.session_transcription else 'OFF'}; source stream {settings['source_stream']}"))
+        try:
+            import box2_transcribe
+        except ImportError:  # pragma: no cover
+            from tools.jetson import box2_transcribe
+        try:
+            engine = box2_transcribe.engine_from_config(cfg)
+        except box2_transcribe.TranscriptionUnavailable as exc:
+            out.append(('WARN', 'session-asr', str(exc)))
+            engine = None
+        if engine is None:
+            out.append(('INFO', 'session-asr', 'transcription engine switched off (sessions.asr_engine)'))
+        elif policy.session_transcription:
+            try:
+                import faster_whisper  # noqa: F401
+                present = engine.model_files_present()
+                out.append(('PASS' if present else 'WARN', 'session-asr',
+                            f"model {engine.model} {'found' if present else 'NOT found'} in "
+                            f"{_home_relative(engine.model_dir)}" + ('' if present else
+                            '; sessions are recorded but marked "transcript unavailable" until it is installed')))
+            except Exception:
+                out.append(('WARN', 'session-asr', 'faster-whisper not installed; sessions are recorded without '
+                            'transcripts until it is'))
+    except Exception as exc:
+        out.append(('FAIL', 'session-storage', f'cannot check: {type(exc).__name__}: {exc}'))
+    return out
 
 
 def preflight_checks(config_path=None, code_dir=None):
@@ -4599,6 +4721,8 @@ def preflight_checks(config_path=None, code_dir=None):
     music_dir = Path(cfg.get('music_dir', str(DEFAULT_MUSIC_DIR)))
     n_tracks = len([q for q in music_dir.iterdir() if q.suffix.lower() in AUDIO_EXTS]) if music_dir.is_dir() else 0
     add('PASS' if n_tracks else 'WARN', 'music-library', f'{n_tracks} local tracks in {_home_relative(music_dir)}')
+    for status, name, detail in _session_preflight(cfg, config_path):
+        add(status, name, detail)
 
     provenance = code_dir / 'INSTALLED_FROM.txt'
     if provenance.exists():
@@ -5033,12 +5157,6 @@ def _audit_command(command, **details):
         print(f"warning: could not write the audit log at {AUDIT_FILE}", file=sys.stderr)
 
 
-def _describe_mode(decision, auths):
-    on = [k.replace('_', ' ') for k, v in auths.as_dict().items() if v]
-    off = [k.replace('_', ' ') for k, v in auths.as_dict().items() if not v]
-    return f"{decision.mode.value.upper()} ({decision.reason}); allowed: {', '.join(on) or 'nothing'}; not allowed: {', '.join(off) or 'nothing'}"
-
-
 def _handle_mode_cli():
     decision, auths, schedule, policy = current_decision()
     st = read_state()
@@ -5048,39 +5166,25 @@ def _handle_mode_cli():
                                         weakening=box2_authority.privacy_weakening_settings(_read_json(CONFIG))
                                         ).as_status(datetime.now(timezone.utc))
     out['service'] = {k: live.get(k) for k in ('state', 'operating_mode', 'updated', 'operator_action') if k in live}
+    try:  # M5: the active session, its timers and whether a recorder is attached (read-only)
+        sess = box2_control.Control(PATHS).status(create_store=False)
+        out.update({k: sess[k] for k in ('session', 'recording', 'capture', 'disk_free_gb', 'sessions_dir')})
+    except Exception as exc:
+        out['session_status_error'] = f"{exc.__class__.__name__}: {exc}"
     print(json.dumps(out, indent=2))
 
 
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else 'status'
-    cur_desired = desired()
-    live_desired = cur_desired if cur_desired in ('on', 'test') else 'on'
 
-    if command in ('on', 'test', 'off'):
-        update_state(desired=command, view='auto', view_until=None, private=None)
-        _audit_command(command)
-        print({'on': 'Going live (uninterrupted broadcast + nightly stage schedule): streaming to Twitch.',
-               'test': 'Twitch bandwidth test: the Orin streams to Twitch without going live.',
-               'off': 'Stream off.'}[command])
-    elif command in ('auto', 'done'):
-        update_state(desired=live_desired, view='auto', view_until=None, private=None)
-        _audit_command(command)
-        decision, auths, schedule, _ = current_decision()
-        print(f'Auto schedule ON (live stage {schedule.describe()}; standby otherwise). Now: {_describe_mode(decision, auths)}.')
-    elif command in ('privacy', 'standby', 'brb'):
-        update_state(desired=live_desired, view='privacy', view_until=None, private=None)
-        _audit_command(command)
-        print('STANDBY: house programming on air; the room camera stays on, framed on the BOX 2 wall sign '
-              '(preset 17), with the parking-lot picture-in-picture. For no room camera or microphone at all, '
-              'run "box2-stream private". Run "box2-stream auto" to resume the schedule.')
+    control = box2_control.Control(PATHS, origin='cli')
+    if command in ('on', 'test', 'off', 'auto', 'done', 'privacy', 'standby', 'brb', 'stage'):
+        # One command layer for the CLI and the console; any private rehearsal is finished first.
+        print(control.set_view(command, audit_as=command))
     elif command == 'private':
         # "privacy" + flag: a pre-M2 rollback reads this as standby, never as the schedule (see is_private_state).
-        update_state(desired=live_desired, view='privacy', private=True, view_until=None)
-        _audit_command(command)
+        print(control.set_view('private'))
         st = read_state()
-        print('PRIVATE: the room camera and microphone are not acquired and nothing from the room goes on air or '
-              'into the SSD ring. House programming (music, ticker, countdown, parking lot) stays on air. '
-              'Private mode never ends on a timer: run "box2-stream auto" (or stage/rehearse) to leave it.')
         if not st.get('nvr_ack_epoch'):
             print('NOTE: this service does not control the NVR. If the NVR, camera SD cards or a cloud plan record '
                   'the room on their own, they keep recording. Check, then run "box2-stream nvr-ack".')
@@ -5102,27 +5206,15 @@ def main():
         n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
         for entry in box2_authority.AuditLog(AUDIT_FILE).tail(n):
             print(json.dumps(entry))
-    elif command == 'stage':
-        update_state(desired=live_desired, view='stage', view_until=None, private=None)
-        _audit_command(command)
-        print('PUBLIC STAGE: stage camera (preset 16), Stage Director and stage mic ON AIR. '
-              'Run "box2-stream auto" to resume the schedule.')
-    elif command == 'rehearse':
-        mins = float(sys.argv[2]) if len(sys.argv) > 2 else 120.0
-        until_ts = time.time() + max(5.0, mins * 60.0)
-        until_str = datetime.fromtimestamp(until_ts, box2_authority.ZoneInfo(box2_authority.DEFAULT_TZ)).strftime('%I:%M %p').lstrip('0')
-        update_state(desired=live_desired, view='rehearse', view_until=until_ts, manual_set_start_epoch=time.time(),
-                     private=None)
-        _audit_command(command, minutes=mins, until_epoch=round(until_ts, 1))
-        print(f'PUBLIC REHEARSAL until {until_str}: the stage camera and microphone are ON AIR to Twitch '
-              '(background music quiet). Run "box2-stream clip" after a run-through or "box2-stream done" when finished.')
+    elif command in box2_session_cli.COMMANDS:
+        # rehearse --public|--private, finish, cancel, save, record, sessions, transcript, export, ...
+        sys.exit(box2_session_cli.main(sys.argv[1:], paths=PATHS))
     elif command == 'showtime':
         st = read_state()
         m_cfg = dict(st.get('music', {})) if isinstance(st.get('music'), dict) else {}
         if m_cfg.get('mode') == 'off':
             m_cfg['mode'] = 'auto'
-        update_state(desired=live_desired, view='stage', view_until=None, music=m_cfg, private=None)
-        _audit_command(command)
+        control.set_view('stage', extra={'music': m_cfg}, audit_as='showtime')
         print('SHOWTIME ON: stage camera ON AIR + warm-up music with auto-ducking whenever you take the stage or speak into the mic!')
     elif command == 'marathon':
         update_state(cadence='marathon')

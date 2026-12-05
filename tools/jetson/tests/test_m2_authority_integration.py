@@ -473,7 +473,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("owner acknowledged", json.loads(self.cli("mode").stdout)["nvr_independent_recording"])
         self.assertEqual(self.cli("select", "left").returncode, 0)
         self.assertNotEqual(self.cli("select", "tallest").returncode, 0)
-        rehearse = self.cli("rehearse", "5")
+        rehearse = self.cli("rehearse", "--public", "5")  # M5: a rehearsal must say public or private
         self.assertIn("PUBLIC REHEARSAL", rehearse.stdout)
         self.assertEqual(json.loads(self.cli("mode").stdout)["mode"], "public_rehearsal")
         self.assertIn("STANDBY", self.cli("standby").stdout)
@@ -556,7 +556,7 @@ class RollbackCompatibilityTests(unittest.TestCase):
                 self.cli("on")
                 self.cli("private")
                 self.assertEqual(self.mode(), "private")
-                self.cli(*((command, "5") if command == "rehearse" else (command,)))
+                self.cli(*((command, "--public", "5") if command == "rehearse" else (command,)))
                 self.assertNotIn("private", self.state())
                 now_mode = self.mode()
                 self.assertNotEqual(now_mode, "private")
