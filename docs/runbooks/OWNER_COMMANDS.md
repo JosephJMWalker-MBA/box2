@@ -637,6 +637,70 @@ air:
 box2-stream message preview --phase live --performer "Sample Comic" --png ~/preview-live.png
 ```
 
+### The stage manager: line-up, set timer and performer cues
+
+The stage manager runs inside the stream service. The console's **Stage** card, the website's Director page
+(once granted), Twitch moderators (once granted) and these commands all reach it through the same gateway.
+(`box2-stream stage` is unchanged: it still puts the stage on air.)
+
+<!-- verify: run -->
+```bash
+box2-stream lineup
+box2-stream lineup status --json
+```
+These show the set timer, the line-up counts, and the cue state (light, chimes, actuator, faults).
+
+During a show:
+
+<!-- verify: syntax -->
+```bash
+box2-stream lineup add "Sample Comic" --minutes 10
+box2-stream lineup checkin w1
+box2-stream lineup start
+box2-stream timer extend 2
+box2-stream lineup advance
+box2-stream cue clear
+```
+
+- **Check-in** puts a booking (or a walk-up, `w1`, `w2`, ...) in tonight's line-up. A walk-up's name is
+  shown on air only if you type it, so leave it out if they did not agree.
+- **`lineup start`** calls up the next checked-in performer and arms the timer. The timer then starts by
+  itself once someone has been tracked on stage for 3 seconds **and** there has been a second of speech on
+  the stage microphone. Nobody is identified; it is presence and voice activity only. Without an
+  authorized microphone, start it yourself with `box2-stream timer start`.
+- **The timer never resets on pauses.** Walking into the crowd or a long silence does not stop it. Out of
+  frame for 45 seconds ends the set, frozen at the moment they were last seen; `timer start` within
+  5 minutes resumes it without losing time.
+- `lineup advance` ends the set and arms the next performer. With someone armed but not started, it moves
+  them to the back of the line. `lineup noshow` skips the next performer. `lineup remove REF` takes someone
+  out (a cancellation) and, if they are on stage, ends the set and clears the cues at once.
+- **Cues** (bounded, and never a siren or rapid flashing):
+  - a 3-second spotlight pulse at every 5-minute mark;
+  - a steady wrap-up light from 1 minute before time, for at most 2 minutes;
+  - when time is up **and** the next performer is checked in and waiting, a soft chime, at most 3 times,
+    a minute apart.
+- **The cues clear at once** when:
+  - the performer leaves the frame;
+  - the set ends, or is cancelled;
+  - the mode leaves the public stage;
+  - you run `cue clear` (it also silences the rest of that set's chimes);
+  - the light or sound device reports a fault.
+- **Safety limits on the light:**
+  - a switch-on that arrives more than 1.5 seconds late is dropped;
+  - the light never switches on sooner than 2 seconds after its last change;
+  - it goes off if the stage manager stops ticking, and it is never on for more than about 3 minutes.
+- **Until you enable them, the cues are not physical.** `"stage": {"actuator": "fake"}` (the default)
+  only records what would have happened (`box2-stream lineup`, `box2-stream audit`).
+  - The camera spotlight (`"actuator": "camera_spotlight"`) and the soft local chime (`"chime": "local"`,
+    `"chime_device": "..."`) are switched on only after the physical validation procedure in
+    `docs/runbooks/ISSUE11_PHYSICAL_VALIDATION.md`.
+  - The camera's siren is never used.
+- Every limit has a ceiling in the program: volume at most 60 of 100, a pulse at most 5 seconds, a
+  wrap-up light at most 3 minutes, and at most 3 chimes.
+- The website needs `stage.manage` and `timer.control` grants for these buttons. A Twitch moderator can
+  `!b2 clear` by default; anything else needs a named grant. Chat replies say only "Done." and never
+  list the line-up.
+
 ## 11. Health checks (safe at any time; they change nothing)
 
 <!-- verify: run -->

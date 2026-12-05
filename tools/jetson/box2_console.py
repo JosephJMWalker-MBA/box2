@@ -58,10 +58,11 @@ try:
     import box2_capture
     import box2_control
     import box2_gateway
+    import box2_presentation
     import box2_sessions
 except ImportError:  # pragma: no cover
     from tools.jetson import (box2_archive, box2_authority, box2_capture, box2_control, box2_gateway,  # type: ignore
-                              box2_sessions)
+                              box2_presentation, box2_sessions)
 
 STATIC_DIR = CODE_DIR / "console"
 STATIC_FILES = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8"}
@@ -649,12 +650,54 @@ class ConsoleApp:
                       "<input type=\"hidden\" name=\"confirm_public\" value=\"yes\">",
                       confirm="Start streaming? The nightly schedule puts the stage on air from 9 PM."))
             + "</div></section>")
+        stage_html = self._stage_card(button, hidden)
         info_html = (f"<section class=\"card muted\"><p>Schedule: {esc(st['schedule'])}. Next live window: "
                      f"{esc(window_text(st.get('next_live_window_local')))}.</p>"
                      f"<p>{esc(st.get('nvr_independent_recording') or '')}</p>"
                      f"<p>Now: <span id=\"now\">{esc(st['now_local'])}</span></p></section>")
-        body = status_html + session_html + modes_html + info_html
+        body = status_html + session_html + stage_html + modes_html + info_html
         return Response(200, self.page("Status", body, ws, self._take_flash(ws)).encode())
+
+    def _stage_card(self, button, hidden: str) -> str:
+        """Issue #11 V5: the line-up, the set timer and the cues, from the stream service's own report."""
+        sm = (box2_control.read_json(self.paths.status) or {}).get("stage_manager") or {}
+        timer = sm.get("timer") or "idle"
+        if timer == "running":
+            line = (f"Set running: {box2_presentation.mmss(sm.get('elapsed_s'))} of "
+                    f"{box2_presentation.mmss(sm.get('allotted_s'))}" + (f" · {sm['performer']}" if sm.get("performer") else ""))
+        elif timer == "armed":
+            line = f"Armed: {sm.get('current')} (starts when they are on stage and speaking)"
+        elif timer == "stopped":
+            line = f"Set ended at {box2_presentation.mmss(sm.get('elapsed_s'))} ({sm.get('ended_reason') or 'stopped'})"
+        else:
+            line = "No set running"
+        q = sm.get("queue") or {}
+        cue = sm.get("cue") or {}
+        facts = (f"<p id=\"stage-line\">{esc(line)}</p><p class=\"muted\">Line-up: {esc(q.get('checked_in', 0))} checked in, "
+                 f"{esc(q.get('waiting', 0))} waiting, {esc(q.get('done', 0))} done. Next: {esc(sm.get('next') or 'nobody')}. "
+                 f"Cue light {'ON' if cue.get('light') else 'off'} ({esc(cue.get('actuator', '-'))})"
+                 + (f"; fault: {esc(cue['fault'])}" if cue.get("fault") else "") + ".</p>")
+        return (
+            "<section id=\"stage\" class=\"card\"><h2>Stage</h2>" + facts + "<div class=\"buttons\">"
+            + button("stage-start", "Call up next")
+            + button("timer-start", "Start timer now", "secondary")
+            + button("timer-stop", "Stop timer", "secondary")
+            + button("stage-advance", "End set, next performer", "primary")
+            + button("stage-noshow", "Next is a no-show", "secondary")
+            + button("cue-clear", "Clear cues now", "danger")
+            + "</div>"
+            f"<form method=\"post\" action=\"/action/timer-extend\" class=\"inline\">{hidden}"
+            "<label for=\"ext-min\">Extend (minutes)</label><input id=\"ext-min\" name=\"minutes\" type=\"number\" "
+            "min=\"1\" max=\"10\" value=\"2\" inputmode=\"numeric\"><button type=\"submit\">Extend</button></form>"
+            f"<form method=\"post\" action=\"/action/stage-checkin\" class=\"inline\">{hidden}"
+            "<label for=\"booking\">Check in (booking or walk-up reference)</label><input id=\"booking\" "
+            "name=\"booking\" maxlength=\"40\" required><button type=\"submit\">Check in</button></form>"
+            "<details><summary>Add a walk-up</summary>"
+            f"<form method=\"post\" action=\"/action/stage-add\">{hidden}"
+            "<label for=\"walk-name\">Name on air (optional; leave empty if they did not agree)</label>"
+            "<input id=\"walk-name\" name=\"name\" maxlength=\"40\"><label for=\"walk-min\">Minutes</label>"
+            "<input id=\"walk-min\" name=\"minutes\" type=\"number\" min=\"1\" max=\"60\" value=\"10\" "
+            "inputmode=\"numeric\"><button type=\"submit\">Add</button></form></details></section>")
 
     def sessions_page(self, req: Request, ws: WebSession) -> Response:
         q = req.q("q").strip()[:200]
@@ -877,6 +920,11 @@ class ConsoleApp:
         "off": ("view.off", ()), "on": ("view.on", ()), "stage": ("view.stage", ()),
         "rehearse-public": ("rehearse.public", ("minutes",)), "restore-standby": ("restore-standby", ()),
         "record-start": ("record.start", ("title",)), "record-stop": ("record.stop", ()),
+        # Issue #11 V5: the stage manager (line-up, set timer, cues) and V4 ticker messages
+        "stage-add": ("stage.add", ("name", "minutes")), "stage-checkin": ("stage.checkin", ("booking",)),
+        "stage-start": ("stage.start", ()), "stage-advance": ("stage.advance", ()),
+        "stage-noshow": ("stage.noshow", ()), "timer-start": ("timer.start", ()), "timer-stop": ("timer.stop", ()),
+        "timer-extend": ("timer.extend", ("minutes",)), "cue-clear": ("cue.clear", ()),
     }
 
     def action(self, name: str, form: Dict[str, str], ws: WebSession) -> str:

@@ -52,8 +52,9 @@ try:
     import box2_authority
     import box2_control
     import box2_presentation
+    import box2_stage
 except ImportError:  # pragma: no cover
-    from tools.jetson import box2_authority, box2_control, box2_presentation  # type: ignore
+    from tools.jetson import box2_authority, box2_control, box2_presentation, box2_stage  # type: ignore
 
 M = box2_authority.OperatingMode
 
@@ -372,6 +373,25 @@ def _message_list(ctx: Ctx, args: Dict[str, Any]) -> str:
     return "\n".join(out)
 
 
+def _stage_op(op: str) -> Callable[[Ctx, Dict[str, Any]], str]:
+    """A stage-manager op, run inside the stream service (box2_stage inbox). Chat replies say only "Done."."""
+    def handler(ctx: Ctx, args: Dict[str, Any]) -> str:
+        if op == "list" and ctx.principal.source == "twitch":
+            raise ValueError("the line-up is not posted in chat")
+        a = {k: v for k, v in args.items() if k != "confirm_public"}
+        try:
+            r = box2_stage.request(ctx.gateway.paths, op, a, by=f"{ctx.principal.source}:{ctx.principal.subject}")
+        except box2_control.CommandError as exc:
+            if op == "cue_clear":
+                raise ValueError(f"{exc} No cue can be on from it; if the spotlight is lit, switch it off in the "
+                                 "camera app.")
+            raise
+        if not r.get("ok"):
+            raise ValueError(str(r.get("message", "refused")))
+        return "Done." if ctx.principal.source == "twitch" else str(r.get("message", ""))
+    return handler
+
+
 def _finish(ctx: Ctx, args: Dict[str, Any]) -> str:
     then = args.get("then", "standby")
     if then == "auto" and "view.auto" not in ctx.caps:
@@ -414,6 +434,27 @@ def default_registry() -> Registry:
                     summary="record the public performance"))
     add(CommandSpec("record.stop", "capture.stop", lambda c, a: c.control.record_stop()[1],
                     summary="stop recording the public performance"))
+    add(CommandSpec("stage.list", "stage.manage", _stage_op("list"), summary="tonight's line-up (not in chat)"))
+    add(CommandSpec("stage.add", "stage.manage", _stage_op("add"),
+                    args={"name": Arg("str", max_len=60, audit=False), "minutes": Arg("float", lo=1, hi=60),
+                          "ref": Arg("str", max_len=40)},
+                    summary="add a walk-up performer (name optional; shown on air only if given)"))
+    add(CommandSpec("stage.checkin", "stage.manage", _stage_op("checkin"),
+                    args={"booking": Arg("str", required=True, max_len=40)}, summary="check a performer in"))
+    add(CommandSpec("stage.start", "stage.manage", _stage_op("start"),
+                    summary="call up the next checked-in performer (arms the timer)"))
+    add(CommandSpec("stage.advance", "stage.manage", _stage_op("advance"),
+                    summary="end this set, arm the next performer"))
+    add(CommandSpec("stage.noshow", "stage.manage", _stage_op("noshow"), summary="the next performer is a no-show"))
+    add(CommandSpec("stage.remove", "stage.manage", _stage_op("remove"),
+                    args={"booking": Arg("str", required=True, max_len=40)}, summary="take a performer out of the line-up"))
+    add(CommandSpec("timer.arm", "timer.control", _stage_op("arm"), summary="arm the timer for the next performer"))
+    add(CommandSpec("timer.start", "timer.control", _stage_op("timer_start"),
+                    summary="start (or resume) the set timer now"))
+    add(CommandSpec("timer.stop", "timer.control", _stage_op("timer_stop"), summary="stop the set timer; cues clear"))
+    add(CommandSpec("timer.extend", "timer.control", _stage_op("timer_extend"),
+                    args={"minutes": Arg("float", required=True, lo=1, hi=10)}, summary="give the set more time"))
+    add(CommandSpec("cue.clear", "cue.clear", _stage_op("cue_clear"), summary="switch the light and sound cues off now"))
     add(CommandSpec("message.add", "message.post", _message_add,
                     args={"text": Arg("str", required=True, max_len=200, audit=False),
                           "phase": Arg("choice", choices=("all",) + box2_presentation.PHASES),

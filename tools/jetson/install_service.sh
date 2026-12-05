@@ -70,6 +70,8 @@ RUNTIME_FILES=(
     box2_link.py
     box2_presentation.py
     box2_message_cli.py
+    box2_stage.py
+    box2_stage_cli.py
     box2_console.py
     console/console.css
     console/console.js

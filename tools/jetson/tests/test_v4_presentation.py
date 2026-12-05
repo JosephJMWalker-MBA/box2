@@ -126,8 +126,10 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual((p.phase, p.badge), (pr.BETWEEN, "BETWEEN SETS"))
         self.assertEqual(p.messages[:2], ["UP NEXT: Sam R", "Jo Q: next show Dec 12 at box2.yurrmom.com"])
         self.assertIsNone(p.lower_third)
-        nobody = pr.plan(ts(2026, 12, 5, 22), M.PUBLIC_STAGE, pr.StageView("performing", ""), {}, {}, [], None)
-        self.assertEqual(nobody.phase, pr.BETWEEN, "no name, no lower third")
+        unnamed = pr.plan(ts(2026, 12, 5, 22), M.PUBLIC_STAGE, pr.StageView("performing", "", 30, 600), {}, {}, [], None)
+        self.assertEqual(unnamed.phase, pr.LIVE, "a set without an opted-in name is still live")
+        self.assertEqual(unnamed.lower_third["name"], "", "timer only; the lower third says ON STAGE")
+        self.assertFalse(any("NOW ON STAGE" in m for m in unnamed.messages))
 
 
 class SafeTextTests(unittest.TestCase):

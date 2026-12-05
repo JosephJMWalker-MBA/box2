@@ -9,8 +9,9 @@ Phases:
 * ``house``: STANDBY, PRIVATE, PRIVATE_REHEARSAL and OFF look exactly alike on air. The countdown runs to the
   next real show, and owner messages for ``house`` run in the ticker. Nothing says "on stage", "private",
   "rehearsal" or a performer's name, so the broadcast never reveals that the room is in private use.
-* ``live``: a public mode with a checked-in performer on stage. The lower third shows the performer's approved
-  display name with the elapsed time (and the allotted time, if the owner chooses).
+* ``live``: a public mode with a checked-in performer's set running. The lower third shows their approved
+  display name (only if they opted in; otherwise "ON STAGE") with the elapsed time and, if the owner
+  chooses, the allotted time.
 * ``between``: a public mode with nobody on stage: "BETWEEN SETS", the next performer if they opted in, promos.
 
 Seasonal themes retire on their own (built-in windows, or ``seasonal_theme_until`` in ticker.json), and the
@@ -243,7 +244,7 @@ def mmss(seconds: Optional[float]) -> str:
 def phase_for(mode: M, stage: StageView) -> str:
     if mode not in box2_authority.PUBLIC_MODES:
         return HOUSE
-    return LIVE if stage.state in ("performing", "wrapup") and stage.performer else BETWEEN
+    return LIVE if stage.state in ("performing", "wrapup") else BETWEEN
 
 
 def plan(now: float, mode: M, stage: Optional[StageView], ticker: Dict[str, Any], jokes: Dict[str, Any],
@@ -274,7 +275,8 @@ def plan(now: float, mode: M, stage: Optional[StageView], ticker: Dict[str, Any]
     greeting = str(jokes.get("seasonal_greeting") or "").strip()
     lead: List[str] = []
     if phase == LIVE:
-        lead.append(f"NOW ON STAGE: {stage.performer}")
+        if stage.performer:  # only an approved, opted-in name; otherwise the timer runs without a name
+            lead.append(f"NOW ON STAGE: {stage.performer}")
         if stage.next_performer:
             lead.append(f"UP NEXT: {stage.next_performer}")
     elif phase == BETWEEN:
@@ -368,7 +370,7 @@ class LowerThird:
             img[:] = (18, 16, 22)
             cv2.rectangle(img, (0, 0), (max(3, w // 90), h), (40, 190, 250), -1)
             s = h / 72.0
-            cv2.putText(img, lower["name"][:40], (int(18 * s), int(30 * s)), cv2.FONT_HERSHEY_DUPLEX, 0.78 * s,
+            cv2.putText(img, (lower["name"] or "ON STAGE")[:40], (int(18 * s), int(30 * s)), cv2.FONT_HERSHEY_DUPLEX, 0.78 * s,
                         (240, 240, 244), 1, cv2.LINE_AA)
             cv2.putText(img, timer, (int(18 * s), int(60 * s)), cv2.FONT_HERSHEY_DUPLEX, 0.66 * s,
                         (60, 170, 255) if lower.get("over") else (190, 200, 210), 1, cv2.LINE_AA)

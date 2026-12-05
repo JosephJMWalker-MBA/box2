@@ -137,9 +137,10 @@ try:
     import box2_standby
     import box2_standby_cli
     import box2_presentation
+    import box2_stage
 except ImportError:  # pragma: no cover - package-style import in tests
     from tools.jetson import box2_control, box2_session_cli, box2_sessions, box2_standby, box2_standby_cli
-    from tools.jetson import box2_presentation
+    from tools.jetson import box2_presentation, box2_stage
 
 try:
     import box2_authority
@@ -3507,6 +3508,23 @@ class DirectorStream:
         self._plan_error_logged = False
         self._lower_rect_key = None
         self._lower_rect = None
+        # Issue #11 V5: the stage manager (line-up, set timer, performer cues). Cues start on the fake actuator;
+        # a physical one only by the owner's configuration after the validation procedure.
+        self.stage_settings = box2_stage.settings(cfg)
+        actuator = box2_stage.make_actuator(self.stage_settings, camera_call=self._camera_set,
+                                            channel=int(cfg.get('nvr_channel', 0)), workdir=PATHS.home / 'stage')
+        self.stage_worker = box2_stage.CueWorker(actuator, brightness=self.stage_settings['brightness'],
+                                                 volume=self.stage_settings['chime_volume'])
+        self.stage_worker.clear()  # whatever a previous run left on goes off first
+        self.stage_worker.start()
+        self.stage_manager = box2_stage.StageManager(
+            self.stage_settings, self.stage_worker, path=PATHS.home / 'stage' / 'stage.json',
+            audit=lambda event, **kw: self.audit.record(event, **kw))
+        self._stage_seq = int(read_state().get('stage_seq', 0) or 0)
+        self._stage_presence = None
+        self._stage_error_logged = False
+        if getattr(actuator, 'physical', False):
+            log(f"Stage cues: physical actuator {actuator.name} (owner configured)")
         self.countdown_overlay = ShowtimeCountdownOverlay(
             config_path=str(TICKER_FILE),
             base_w=self.out_w,
@@ -4023,6 +4041,31 @@ class DirectorStream:
         except Exception:
             return box2_presentation.StageView()
 
+    def _camera_set(self, cmd, param):
+        """One NVR set command for the physical cue actuator (only ever SetWhiteLed)."""
+        if cmd != 'SetWhiteLed':
+            raise ValueError(f"{cmd} is not a cue command")
+        token = self.get_token()
+        if not self.ip or not token:
+            raise ConnectionError("camera not connected")
+        res = nvr_call(self.ip, f'cmd={cmd}&token={token}', [{'cmd': cmd, 'action': 0, 'param': param}], timeout=3)
+        if res.get('code') != 0:
+            raise RuntimeError(f"camera refused {cmd}")
+        return res
+
+    def _tick_stage(self, cur_mono):
+        try:
+            public = self.current_mode in box2_authority.PUBLIC_MODES
+            present = self._stage_presence if (public and self.current_view_mode != "privacy") else None
+            mic_ok = bool(self.authorities.room_audio and self.audio_mixer.stage_mic_enabled)
+            dbfs = self.audio_mixer._raw_pre_mix_dbfs if mic_ok else None
+            self.stage_manager.tick(cur_mono, public, present, dbfs, mic_ok)
+        except Exception as exc:
+            self.stage_manager.fault(type(exc).__name__)
+            if not self._stage_error_logged:
+                log(f"Stage manager fault ({type(exc).__name__}: {exc}); cues cleared")
+                self._stage_error_logged = True
+
     def _update_plan(self, cur_mono):
         if cur_mono - self._plan_mono < 0.5:
             return self._plan
@@ -4047,6 +4090,10 @@ class DirectorStream:
         self.countdown_overlay.theme_override = plan.theme
         self.countdown_overlay.target_epoch = plan.countdown_epoch
         self.stats['presentation'] = plan.as_dict()
+        try:
+            self.stats['stage_manager'] = self.stage_manager.snapshot()
+        except Exception:
+            self.stats['stage_manager'] = {"state": "fault"}
         if prev is None or (prev.phase, prev.theme) != (plan.phase, plan.theme):
             if plan.theme_note and (prev is None or prev.theme_note != plan.theme_note):
                 log(f"Presentation: {plan.theme_note}")
@@ -4142,6 +4189,10 @@ class DirectorStream:
         self.schedule, self.auth_policy = schedule, policy
         self.countdown_overlay.schedule = schedule
         self._nvr_ack_epoch = st.get('nvr_ack_epoch')
+        try:  # Issue #11 V5: stage ops from the gateway (stale ones are answered, never run)
+            self._stage_seq = box2_stage.drain(self.stage_manager, PATHS.home, st, self._stage_seq)
+        except Exception as exc:
+            log(f"Stage inbox: {type(exc).__name__}: {exc}")
         sel = st.get('subject_select') if isinstance(st.get('subject_select'), dict) else None
         if sel and int(sel.get('seq', 0) or 0) > self._subject_select_seq and time.time() - float(sel.get('epoch', 0) or 0) <= 120.0:
             self._pending_select = sel
@@ -4480,6 +4531,7 @@ class DirectorStream:
                         or self._active_optical_zoom_pos > self.shot_director.config.optical_zoom_wide_pos
                     )
                     self._is_performer_framed = is_performer_framed
+                    self._stage_presence = proposal.tracking_state in ("tracking", "holding")
                     self._update_set_tracker(is_performer_framed)
 
                     if self.cam2_overlay is not None and self.cam2_overlay.enabled and self.cam2_overlay.active:
@@ -4500,6 +4552,7 @@ class DirectorStream:
                     self.chessheat_overlay.x = self.countdown_overlay.x
                     self.chessheat_overlay.draw(rendered, standby_mode=True, top_matte_h=self.top_matte_h)
 
+                self._tick_stage(cur_mono)
                 self._update_plan(cur_mono)
                 if self.top_matte_h > 0:
                     # Only push sponsor break alerts into scrolling ticker text; song titles display in the dedicated tab below!
@@ -4562,6 +4615,7 @@ class DirectorStream:
                     time.sleep(sleep_needed)
         finally:
             self._update_set_tracker(False, force_close=True)
+            self.stage_worker.stop()  # every cue off before the service goes
             self.cam_reader.stop()
             self.audio_mixer.stop()
             self.caption_engine.stop()
@@ -4611,6 +4665,7 @@ class DirectorStream:
 
     def stop(self):
         self._stop_event.set()
+        self.stage_worker.stop()
         self.cam_reader.stop()
         self.audio_mixer.stop()
         self.caption_engine.stop()
@@ -4883,6 +4938,26 @@ def _gateway_preflight(cfg):
     return out
 
 
+def _stage_preflight(cfg):
+    """Issue #11 V5: which cue actuator the stage manager would use, and its bounds. Read-only; switches nothing."""
+    s = box2_stage.settings(cfg)
+    act = s['actuator']
+    if act in ('fake', 'none'):
+        detail = (f"{act}: no physical light or sound is switched (cues are recorded only). The physical spotlight "
+                  "and chime are enabled by the owner after docs/runbooks/ISSUE11_PHYSICAL_VALIDATION.md")
+        out = [('INFO', 'stage-cues', detail)]
+    elif act == 'camera_spotlight':
+        out = [('WARN', 'stage-cues', f"camera_spotlight (physical): brightness {s['brightness']}, pulse "
+                f"{s['spot_pulse_s']:g} s every {s['spot_every_s']:g} s, wrap-up light at most {s['wrap_max_s']:g} s; "
+                "confirm the validation procedure was signed off")]
+    else:
+        out = [('WARN', 'stage-cues', f"unknown actuator {act!r}: the fake actuator is used")]
+    if s['chime'] == 'local':
+        out.append(('WARN', 'stage-chime', f"local chime on {s['chime_device'] or 'the default audio output'}, "
+                    f"volume {s['chime_volume']} of 100 (capped at 60), at most {s['chime_max']} per set"))
+    return out
+
+
 def preflight_checks(config_path=None, code_dir=None):
     """Read-only checks of this installation. Returns [(PASS|WARN|FAIL|INFO, name, detail)].
 
@@ -5038,6 +5113,8 @@ def preflight_checks(config_path=None, code_dir=None):
     for status, name, detail in _standby_preflight(cfg, config_path):
         add(status, name, detail)
     for status, name, detail in _gateway_preflight(cfg):
+        add(status, name, detail)
+    for status, name, detail in _stage_preflight(cfg):
         add(status, name, detail)
 
     provenance = code_dir / 'INSTALLED_FROM.txt'
@@ -5753,6 +5830,16 @@ def main():
         _handle_theme_cli(sys.argv[2:])
     elif command in ('message', 'messages'):
         sys.exit(_handle_message_cli(sys.argv[2:]))
+    elif command in ('lineup', 'timer', 'cue'):
+        try:
+            import box2_stage_cli
+        except ImportError:  # pragma: no cover
+            from tools.jetson import box2_stage_cli
+        try:
+            sys.exit(box2_stage_cli.main(command, sys.argv[2:], box2_control.Control(PATHS, origin='cli')))
+        except box2_control.CommandError as exc:
+            print(f"Refused: {exc}", file=sys.stderr)
+            sys.exit(exc.code)
     elif command in ('captions', 'caption', 'subtitles'):
         _handle_captions_cli(sys.argv[2:])
     elif command in ('integrity', 'signal', 'cinematography'):

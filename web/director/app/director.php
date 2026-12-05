@@ -38,6 +38,8 @@ const DIRECTOR_COMMANDS = [
     'stage.start' => ['cap' => 'stage.manage', 'label' => 'Start the next set', 'group' => 'stage'],
     'stage.advance' => ['cap' => 'stage.manage', 'label' => 'End this set, next performer', 'group' => 'stage'],
     'stage.noshow' => ['cap' => 'stage.manage', 'label' => 'Mark the next performer no-show', 'group' => 'stage'],
+    'timer.start' => ['cap' => 'timer.control', 'label' => 'Start (or resume) the set timer now', 'group' => 'stage'],
+    'timer.stop' => ['cap' => 'timer.control', 'label' => 'Stop the set timer', 'group' => 'stage'],
     'timer.extend' => ['cap' => 'timer.control', 'label' => 'Extend the set', 'group' => 'stage', 'args' => ['minutes' => [1, 10]]],
     'view.off' => ['cap' => 'stream.off', 'label' => 'Stream off', 'group' => 'stream'],
     'view.stage' => ['cap' => 'view.public', 'label' => 'Public stage ON AIR', 'group' => 'public', 'confirm' => true],
