@@ -1,5 +1,5 @@
 {
-  "_comment": "BOX 2 stream configuration template. Copy to ~/box2-stream/config.json (chmod 600)",
+  "_comment": "BOX 2 stream configuration template. Copy to ~/box2-stream/config.json (chmod 600). Privacy and schedule keys are read at start-up and recorded in audit.jsonl; see docs/runbooks/OPERATING_MODES.md.",
   "nvr_mac": "YOUR:NVR:MAC:AD:DR:ES",
   "nvr_user": "OBS",
   "nvr_password": "YOUR_NVR_PASSWORD_HERE",
@@ -13,7 +13,7 @@
   "output_height": 720,
   "output_fps": 10.0,
   "bitrate": "2500k",
-  "headroom_fraction": 0.50,
+  "headroom_fraction": 0.5,
   "target_face_fraction": 0.28,
   "max_zoom": 2.6,
   "stage_left_x_640": 12,
@@ -22,8 +22,24 @@
   "acquisition_confirm_frames": 4,
   "stage_resting_preset_id": 16,
   "privacy_preset_id": 17,
-  "show_start_hour": 21,
-  "show_end_hour": 2,
+  "show_schedule": {
+    "timezone": "America/New_York",
+    "start": "21:00",
+    "end": "02:00",
+    "weekdays": [
+      "sun",
+      "mon",
+      "tue",
+      "wed",
+      "thu",
+      "fri",
+      "sat"
+    ],
+    "exceptions": {}
+  },
+  "nightly_live_stage": {
+    "enabled": true
+  },
   "enable_clip_buffer": true,
   "clip_dir": "/mnt/ssd/box2-clips",
   "clip_segment_seconds": 15,
@@ -33,11 +49,27 @@
   "dj_mode": "rotate",
   "suno_tracks_per_block": 3,
   "spotify_tracks_per_block": 3,
-  "allowed_spotify_artists": ["yurrmom.com", "yurrmom", "yurr mom"],
+  "allowed_spotify_artists": [
+    "yurrmom.com",
+    "yurrmom",
+    "yurr mom"
+  ],
   "mic_gain": 1.85,
   "voice_threshold_dbfs": -35.0,
   "music_idle_volume": 0.34,
   "music_ducked_volume": 0.05,
   "music_onstage_volume": 0.06,
-  "music_onstage_mode": "bed"
+  "music_onstage_mode": "bed",
+  "exterior_camera": {
+    "enabled": true,
+    "in_private": true
+  },
+  "mute_mic_in_privacy": true,
+  "gate_mic_offstage": true,
+  "offstage_mic_scale": 0.0,
+  "operator_confirmation_required": true,
+  "live_captions_enabled": true,
+  "stage_mic_enabled": true,
+  "radio_control_enabled": true,
+  "chessheat_enabled": true
 }

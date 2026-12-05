@@ -51,6 +51,7 @@ BACKUP_DIR="${TARGET_DIR}/.backup/${STAMP}"
 # Program files the service needs at runtime (box2_stream.py and the modules it imports first).
 RUNTIME_FILES=(
     box2_stream.py
+    box2_authority.py
     box2_radio.py
     box2_chessheat.py
     box2_captions.py

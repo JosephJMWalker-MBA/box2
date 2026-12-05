@@ -223,14 +223,18 @@ class OffSwitchTests(unittest.TestCase):
                                            view_getter=lambda: "privacy", policy_getter=lambda: "auto",
                                            ticker_path=str(empty / "ticker.json"))
             drained = threading.Event()
+            read_fd = os.dup(mixer.read_fd)
+            mixer.close_fd("read_fd")
 
             def drain():
                 try:
                     while not drained.is_set():
-                        if not os.read(mixer.read_fd, 65536):
+                        if not os.read(read_fd, 65536):
                             break
                 except OSError:
                     pass
+                finally:
+                    os.close(read_fd)
             threading.Thread(target=drain, daemon=True).start()
             time.sleep(2.0)
             drained.set()

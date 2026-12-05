@@ -12,9 +12,14 @@ Core commands:
   box2-stream status                    show live stream, view, audio mix & clip status
   box2-stream marathon | vod-mode       longest uninterrupted stream vs 3-hour VOD drops
   box2-stream showtime                  9PM show mode: stage active + auto-ducking music
-  box2-stream rehearse [minutes]        stage active now for rehearsal (auto-reverts to schedule)
-  box2-stream auto | done               resume 9PM-2AM stage / 2AM-9PM privacy schedule
-  box2-stream stage | privacy           manual view lock without dropping stream
+  box2-stream rehearse [minutes]        PUBLIC rehearsal: stage camera and mic ON AIR now (auto-reverts)
+  box2-stream auto | done               resume the nightly schedule (9PM-2AM stage, otherwise standby)
+  box2-stream stage | privacy           manual view lock without dropping stream (privacy = standby)
+  box2-stream private                   room camera and microphone not acquired; house programming stays on air
+  box2-stream nvr-ack                   record that you checked the NVR is not recording the room independently
+  box2-stream select largest|left|right|center   choose the performer when two people are framed
+  box2-stream mode                      current operating mode, authorities and next live window
+  box2-stream audit [n]                 last n audit-log entries (mode and authority changes, commands)
   box2-stream music [auto|on|off|next|undertone|bed|walkup|vol <0..1>|onstage-vol <0..1>]   live music & mix control
   box2-stream sync-catalog              pull any new YurrMom.Com releases into rotation live
   box2-stream dj [status|spotify|rotate|suno|house|ad-every <m|off>|ad-now|skip-ad|launch]  Spotify Connect + Ad Scheduler
@@ -25,7 +30,7 @@ Core commands:
   box2-stream clips                     list recent detected sets and saved .mp4 clips
   box2-stream run                       the service loop (systemd runs this)
   box2-stream preflight [--json]        read-only installation check (no camera, NVR or Twitch access)
-  box2-stream dry-run [--seconds N] [--view stage|privacy] [--keep]
+  box2-stream dry-run [--seconds N] [--view stage|privacy|private] [--keep]
                                         full pipeline on a synthetic source into a local file
                                         (no camera, microphone, NVR, Twitch, Spotify or network)
 
@@ -34,7 +39,7 @@ process memory; nothing here prints or logs them.
 """
 import collections
 import concurrent.futures
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, time as dtime
 import ipaddress
 import json
 import math
@@ -66,6 +71,7 @@ HOME = Path(os.environ.get('BOX2_HOME') or CODE_DIR).expanduser()
 CONFIG, STATE, STATUS = HOME / 'config.json', HOME / 'state.json', HOME / 'status.json'
 JOKES_FILE = HOME / 'jokes.json'
 TICKER_FILE = HOME / 'ticker.json'
+AUDIT_FILE = HOME / 'audit.jsonl'
 STALL_SECONDS = 20
 
 
@@ -101,6 +107,11 @@ try:
     import box2_captions
 except ImportError:
     from tools.jetson import box2_captions
+
+try:
+    import box2_authority
+except ImportError:
+    from tools.jetson import box2_authority
 
 # Stage Director integration
 
@@ -214,30 +225,55 @@ def effective_refresh_hours(cfg=None, state_data=None):
     return int((cfg or {}).get('scheduled_refresh_hours', 0))
 
 
+def _read_json(path):
+    try:
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _utc_from(now_dt=None, now_epoch=None):
+    """Aware UTC instant. Naive datetimes are New York wall-clock time (the venue's schedule)."""
+    if now_dt is not None:
+        return box2_authority.localize_naive(now_dt)
+    if now_epoch is not None:
+        return datetime.fromtimestamp(float(now_epoch), timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def show_schedule(cfg=None, start_hour=None, end_hour=None):
+    """The configured nightly live-stage schedule (America/New_York, DST-safe)."""
+    cfg = dict(cfg if cfg is not None else _read_json(CONFIG))
+    if start_hour is not None:
+        cfg.setdefault('show_start_hour', start_hour)
+    if end_hour is not None:
+        cfg.setdefault('show_end_hour', end_hour)
+    return box2_authority.ShowSchedule.from_config(cfg)
+
+
 def is_within_show_hours(now_dt=None, start_hour=21, end_hour=2):
-    """Return True if local time falls inside the active live stage window (default 9:00 PM - 2:00 AM)."""
-    if now_dt is None:
-        now_dt = datetime.now()
-    h = now_dt.hour
-    start_hour = int(start_hour) % 24
-    end_hour = int(end_hour) % 24
-    if start_hour == end_hour:
-        return True
-    if start_hour < end_hour:
-        return start_hour <= h < end_hour
-    return h >= start_hour or h < end_hour
+    """True inside the nightly live-stage window (default 9:00 PM - 2:00 AM New York time)."""
+    return show_schedule({}, start_hour, end_hour).is_live(_utc_from(now_dt))
 
 
-def seconds_until_showtime(now_dt=None, start_hour=21, end_hour=2):
-    """Return seconds until next `start_hour:00:00` showtime (0.0 if currently within show hours)."""
-    if now_dt is None:
-        now_dt = datetime.now()
-    if is_within_show_hours(now_dt=now_dt, start_hour=start_hour, end_hour=end_hour):
-        return 0.0
-    target = now_dt.replace(hour=int(start_hour) % 24, minute=0, second=0, microsecond=0)
-    if target <= now_dt:
-        target += timedelta(days=1)
-    return max(0.0, (target - now_dt).total_seconds())
+def seconds_until_showtime(now_dt=None, start_hour=21, end_hour=2, schedule=None):
+    """Seconds until the next window opens (0.0 inside a window); real elapsed seconds across DST."""
+    sched = schedule or show_schedule({}, start_hour, end_hour)
+    secs = sched.seconds_until_live(_utc_from(now_dt))
+    return 0.0 if secs is None else float(secs)
+
+
+def current_decision(now_utc=None, state_data=None, cfg=None, ticker=None):
+    """Resolve the single operating mode and its authorities from state, schedule and config."""
+    cfg = cfg if cfg is not None else _read_json(CONFIG)
+    schedule = box2_authority.ShowSchedule.from_config(cfg)
+    policy = box2_authority.AuthorityPolicy.from_config(cfg)
+    st = state_data if state_data is not None else read_state()
+    tk = ticker if ticker is not None else _read_json(TICKER_FILE)
+    decision = box2_authority.resolve_mode(st, now_utc or datetime.now(timezone.utc), schedule, policy,
+                                           ticker_privacy_forced=box2_authority.ticker_privacy_forced(tk))
+    return decision, box2_authority.authorities_for(decision.mode, policy), schedule, policy
 
 
 def normalize_seasonal_theme(raw_theme, default="black_friday"):
@@ -297,6 +333,8 @@ def view_policy(now_epoch=None, state_data=None):
     """Return ('privacy' | 'stage' | 'rehearse' | 'auto'). Timed rehearse overrides auto-expire."""
     st = state_data if state_data is not None else read_state()
     v = st.get('view', 'auto')
+    if v == 'private':
+        return 'private'  # private never expires on a timer
     until = st.get('view_until')
     if until is not None:
         cur_ts = float(now_epoch if now_epoch is not None else time.time())
@@ -315,21 +353,21 @@ def view_policy(now_epoch=None, state_data=None):
 
 
 def desired_view(ticker_path=str(TICKER_FILE), now_dt=None, start_hour=21, end_hour=2, now_epoch=None):
-    """Resolve active view ('privacy' vs 'stage') from explicit overrides, timed rehearsal, or 9PM-2AM schedule."""
-    try:
-        if ticker_path and os.path.exists(ticker_path):
-            tk = json.loads(Path(ticker_path).read_text())
-            if tk.get('privacy_mode') is True or tk.get('privacy_placeholder', {}).get('enabled') is True:
-                return 'privacy'
-    except (OSError, ValueError):
-        pass
+    """Legacy view name ('stage' | 'privacy') for the mode resolved by box2_authority.
 
-    pol = view_policy(now_epoch=now_epoch)
-    if pol == 'privacy':
-        return 'privacy'
-    if pol in ('stage', 'rehearse'):
-        return 'stage'
-    return 'stage' if is_within_show_hours(now_dt=now_dt, start_hour=start_hour, end_hour=end_hour) else 'privacy'
+    'privacy' covers both standby and private mode; use current_decision() for the precise mode.
+    """
+    st = dict(read_state())
+    if view_policy(now_epoch=now_epoch, state_data=st) == 'auto':
+        st['view'] = 'auto'
+    st.pop('view_until', None)  # expiry already evaluated (honours now_epoch for callers and tests)
+    cfg = _read_json(CONFIG)
+    decision = box2_authority.resolve_mode(
+        st, _utc_from(now_dt, now_epoch), show_schedule(cfg, start_hour, end_hour),
+        box2_authority.AuthorityPolicy.from_config(cfg),
+        ticker_privacy_forced=box2_authority.ticker_privacy_forced(_read_json(ticker_path) if ticker_path else {}),
+    )
+    return decision.view
 
 
 # ----- finding and logging in to the NVR -----
@@ -743,9 +781,14 @@ class BroadcastAudioMixer:
         caption_engine=None,
         secrets=None,
         ticker_path=str(TICKER_FILE),
+        authority_getter=None,
     ):
         self.cfg = cfg or {}
         self.ip = ip
+        # M2: room audio and ASR are acquired only while the current authorities grant them.
+        self.authority_getter = authority_getter or (lambda: box2_authority.DENY_ALL)
+        self.mic_open_count = 0
+        self._ignored_privacy_keys_logged = False
         # Off switches (default on). A dry run turns both off so it can never touch the production
         # Spotify Connect speaker, MPRIS players, the PipeWire DJ bus or the stage microphone.
         self.radio_control_enabled = bool(self.cfg.get("radio_control_enabled", True))
@@ -803,6 +846,7 @@ class BroadcastAudioMixer:
         )
 
         self.read_fd, self.write_fd = os.pipe()
+        self._fd_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._mic_queue = collections.deque(maxlen=5)   # max 250ms buffer for tight lip-sync
         self._music_queue = collections.deque(maxlen=16)
@@ -912,12 +956,12 @@ class BroadcastAudioMixer:
                         self.envelope.mic_gain = float(am["mic_gain"])
                     if "voice_threshold_dbfs" in am:
                         self.envelope.voice_threshold_dbfs = float(am["voice_threshold_dbfs"])
-                    if "mute_mic_in_privacy" in am:
-                        self._mute_mic_in_privacy = bool(am["mute_mic_in_privacy"])
-                    if "gate_mic_offstage" in am:
-                        self._gate_mic_offstage = bool(am["gate_mic_offstage"])
-                    if "offstage_mic_scale" in am:
-                        self._offstage_mic_scale = max(0.0, min(1.0, float(am["offstage_mic_scale"])))
+                    # M2: privacy settings no longer hot-reload from ticker.json; set them in config.json,
+                    # where they are read at start-up and recorded in the audit log.
+                    ignored = box2_authority.ignored_ticker_privacy_keys(tk)
+                    if ignored and not self._ignored_privacy_keys_logged:
+                        self._ignored_privacy_keys_logged = True
+                        log(f"Privacy: ignored ticker.json audio_mixer keys {ignored} (set them in config.json)")
                     if "stage_dj_mode" in am and str(am["stage_dj_mode"]).lower() in ("beds", "rotate", "suno", "spotify", "house"):
                         self._stage_dj_mode = str(am["stage_dj_mode"]).lower()
             except Exception:
@@ -1049,6 +1093,12 @@ class BroadcastAudioMixer:
         auth_ch = int(self.audio_policy.authorized_nvr_channel)
         fail_streak = 0
         while not self._stop_event.is_set():
+            if not self._room_audio_allowed():
+                # M2: not authorized -> the room microphone is not opened at all (not merely gated).
+                with self._mic_lock:
+                    self._mic_queue.clear()
+                time.sleep(0.2)
+                continue
             src = None
             input_args = []
 
@@ -1108,9 +1158,16 @@ class BroadcastAudioMixer:
             proc = None
             got_audio = False
             try:
+                if not self._room_audio_allowed():
+                    continue
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.mic_open_count += 1
                 self._mic_proc = proc
                 while not self._stop_event.is_set():
+                    if not self._room_audio_allowed():
+                        with self._mic_lock:
+                            self._mic_queue.clear()
+                        break
                     buf = proc.stdout.read(self.CHUNK_BYTES)
                     if not buf or len(buf) < self.CHUNK_BYTES:
                         break
@@ -1129,6 +1186,18 @@ class BroadcastAudioMixer:
                 fail_streak += 1
             if not self._stop_event.is_set():
                 time.sleep(1.0)
+
+    def _room_audio_allowed(self):
+        try:
+            return bool(self.authority_getter().room_audio)
+        except Exception:
+            return False
+
+    def _asr_allowed(self):
+        try:
+            return bool(self.authority_getter().asr)
+        except Exception:
+            return False
 
     def _list_tracks(self, folder=None):
         target_dir = Path(folder) if folder is not None else self.music_dir
@@ -1409,6 +1478,8 @@ class BroadcastAudioMixer:
 
                 with self._mic_lock:
                     mic_raw = self._mic_queue.popleft() if self._mic_queue else None
+                if not self._room_audio_allowed():
+                    mic_raw = None  # M2 belt and braces: never mix unauthorized room audio
 
                 # P1 Fail-Closed Audio Provenance Check on every mixer tick
                 mic_age_s = max(0.0, now_mono - self._last_mic_chunk_mono)
@@ -1462,7 +1533,8 @@ class BroadcastAudioMixer:
                         mic_clean = (mic_f32 - rumble) * self._mic_stage_gate
                         mic_dbfs = self.envelope.compute_rms_dbfs(mono_hp * self._mic_stage_gate)
                         # Strictly pre-mix, provenance-verified speech routed to ASR before any music track!
-                        if self.caption_engine is not None and is_onstage and self.mic_verdict.authorized:
+                        if (self.caption_engine is not None and is_onstage and self.mic_verdict.authorized
+                                and self._asr_allowed()):
                             self.caption_engine.push_mic_pcm48_mono(mono_hp * self.envelope.mic_gain, is_onstage=True)
                     else:
                         mic_clean = zero_stereo
@@ -1574,7 +1646,8 @@ class BroadcastAudioMixer:
                     out_i16 = self.envelope.mix_and_limit(mic_clean, music_f32, music_gain)
                     out_bytes = out_i16.tobytes()
                 else:
-                    out_bytes = mic_raw if (mic_raw and not mute_mic) else zero_bytes
+                    # No NumPy: never pass raw room audio (the gate cannot be applied).
+                    out_bytes = zero_bytes
 
                 next_ad_s = (
                     max(0, int(round(self._next_scheduled_ad_mono - now_mono)))
@@ -1606,8 +1679,17 @@ class BroadcastAudioMixer:
                 except OSError:
                     break
         finally:
+            self.close_fd("write_fd")
+
+    def close_fd(self, attr):
+        """Close a pipe end exactly once. Closing an fd number twice can close an unrelated file
+        that has since reused the number (seen in M2 integration tests)."""
+        with self._fd_lock:
+            fd = getattr(self, attr, None)
+            setattr(self, attr, None)
+        if fd is not None:
             try:
-                os.close(self.write_fd)
+                os.close(fd)
             except OSError:
                 pass
 
@@ -1618,32 +1700,42 @@ class BroadcastAudioMixer:
         self._terminate_proc(self._ads_proc)
         self._terminate_proc(self._stage_bed_proc)
         self._terminate_proc(self._music_proc)
-        try:
-            os.close(self.write_fd)
-        except OSError:
-            pass
-        try:
-            os.close(self.read_fd)
-        except OSError:
-            pass
+        # The mixer loop owns write_fd and closes it on exit; close it here only if the loop is gone,
+        # so the loop can never write into a reused descriptor number.
+        if self._mix_thread.is_alive() and threading.current_thread() is not self._mix_thread:
+            self._mix_thread.join(timeout=2.0)
+        if not self._mix_thread.is_alive():
+            self.close_fd("write_fd")
+        self.close_fd("read_fd")
 
 
 # ----- non-blocking primary camera capture -----
 class PrimaryCameraReader:
     """Dedicated background reader for NVR Channel 0 so DirectorStream never blocks on TCP stalls."""
 
-    def __init__(self, initial_url, url_getter=None, on_reconnect=None, pace_fps=None):
+    def __init__(self, initial_url, url_getter=None, on_reconnect=None, pace_fps=None, start_paused=False):
         self.url_getter = url_getter or (lambda: initial_url)
         self.on_reconnect = on_reconnect
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._paused = threading.Event()
         self.latest_frame = None
         self.last_frame_mono = 0.0
         self.frame_seq = 0
         # File sources (dry run) decode faster than real time; live cameras pace themselves.
         self.pace_s = (1.0 / float(pace_fps)) if pace_fps else 0.0
+        self.open_count = 0
+        self._cap = None
+
+        if start_paused:
+            # M2: room video not authorized -> never open the camera.
+            self._paused.set()
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
+            return
 
         cap = self._open_capture(initial_url)
+        self.open_count += 1
         if not cap.isOpened():
             raise RuntimeError("PrimaryCameraReader: Failed to open initial video source")
         ret, frame = cap.read()
@@ -1671,9 +1763,36 @@ class PrimaryCameraReader:
         cap.open(url)
         return cap
 
+    @property
+    def paused(self):
+        return self._paused.is_set()
+
+    def pause(self):
+        """Stop acquiring room video now: drop the latest frame; the worker releases the capture."""
+        self._paused.set()
+        with self._lock:
+            self.latest_frame = None
+            self.last_frame_mono = 0.0
+
+    def resume(self):
+        self._paused.clear()
+
     def _worker(self):
         fail_count = 0
         while not self._stop_event.is_set():
+            if self._paused.is_set():
+                if self._cap is not None:
+                    try:
+                        self._cap.release()
+                    except Exception:
+                        pass
+                    self._cap = None
+                with self._lock:
+                    self.latest_frame = None
+                time.sleep(0.05)
+                continue
+            if self._cap is None and self.last_frame_mono == 0.0:
+                fail_count = 99  # resumed (or never opened): open immediately
             cap = self._cap
             if cap is None or not cap.isOpened():
                 fail_count = 99
@@ -1683,7 +1802,7 @@ class PrimaryCameraReader:
                 except Exception:
                     ret, frame = False, None
 
-                if ret and frame is not None:
+                if ret and frame is not None and not self._paused.is_set():
                     fail_count = 0
                     with self._lock:
                         self.latest_frame = frame
@@ -1707,8 +1826,9 @@ class PrimaryCameraReader:
                     except Exception:
                         pass
                 url = self.url_getter()
-                if url and not self._stop_event.is_set():
+                if url and not self._stop_event.is_set() and not self._paused.is_set():
                     new_cap = self._open_capture(url)
+                    self.open_count += 1
                     if new_cap.isOpened():
                         ret, frame = new_cap.read()
                         if ret and frame is not None:
@@ -1733,6 +1853,8 @@ class PrimaryCameraReader:
 
     def get_frame(self):
         """Non-blocking (<0.01ms) access to latest camera frame and freshness flag."""
+        if self._paused.is_set():
+            return None, False
         with self._lock:
             age = time.monotonic() - self.last_frame_mono
             frame = self.latest_frame.copy() if self.latest_frame is not None else None
@@ -2292,7 +2414,7 @@ class TickerOverlay:
             cv2.putText(frame_bgr, standby_label, (tx, ty), cv2.FONT_HERSHEY_DUPLEX, 0.50, tx_c, 1, cv2.LINE_AA)
 
         # 5. Live moving timestamp (updates each second)
-        now_str = datetime.now().strftime("%m/%d/%Y  %I:%M:%S %p")
+        now_str = datetime.now(box2_authority.ZoneInfo(box2_authority.DEFAULT_TZ)).strftime("%m/%d/%Y  %I:%M:%S %p")
         cv2.putText(frame_bgr, now_str, (w - 380, 33), cv2.FONT_HERSHEY_DUPLEX, 0.58, (220, 225, 230), 1, cv2.LINE_AA)
 
         # 6. Ticker tape box (y=50 to 96)
@@ -2496,6 +2618,7 @@ class ShowtimeCountdownOverlay:
         self.base_h = base_h
         self.start_hour = int(start_hour)
         self.end_hour = int(end_hour)
+        self.schedule = None  # box2_authority.ShowSchedule, set by DirectorStream
 
         self.enabled = True
         self.theme = "black_friday"
@@ -2764,7 +2887,8 @@ class ShowtimeCountdownOverlay:
         if theme == "thanksgiving" and self.show_falling_leaves:
             self._draw_falling_leaves(frame_bgr, top_matte_h=top_matte_h)
 
-        rem_sec = int(round(seconds_until_showtime(now_dt=now_dt, start_hour=self.start_hour, end_hour=self.end_hour)))
+        rem_sec = int(round(seconds_until_showtime(now_dt=now_dt, start_hour=self.start_hour, end_hour=self.end_hour,
+                                                   schedule=self.schedule)))
         cache_key = (rem_sec, theme)
         if cache_key != self._cached_key or self._cached_bgr is None:
             self._cached_bgr, self._cached_alpha = self._build_card(rem_sec, theme)
@@ -2956,6 +3080,8 @@ class CameraFeedWallOverlay:
         self._ema_frame = None
         self._lock = threading.Lock()
         self._running = True
+        self.active = True       # M2: exterior_camera authority; inactive = feed not opened
+        self.open_count = 0
         self.last_check = 0
         self.last_mtime = 0
 
@@ -3001,20 +3127,31 @@ class CameraFeedWallOverlay:
             self._ema_frame = self._ema_frame + alpha * (resized_f - self._ema_frame)
         return np.clip(self._ema_frame, 0.0, 255.0).astype(np.uint8)
 
+    def set_active(self, active):
+        self.active = bool(active)
+        if not self.active:
+            with self._lock:
+                self.latest_frame = None
+                self._ema_frame = None
+
     def _worker(self):
         time.sleep(2.0)
         fail_count = 0
         while self._running:
             try:
+                if not self.active:
+                    time.sleep(0.2)
+                    continue
                 url = self.cam_url_getter()
                 if not url:
                     time.sleep(2.0)
                     continue
                 cap = PrimaryCameraReader._open_capture(url)
+                self.open_count += 1
                 if not cap.isOpened():
                     time.sleep(2.0)
                     continue
-                while self._running:
+                while self._running and self.active:
                     ret, frame = cap.read()
                     if not ret or frame is None:
                         fail_count += 1
@@ -3023,6 +3160,8 @@ class CameraFeedWallOverlay:
                         time.sleep(0.05)
                         continue
                     fail_count = 0
+                    if not self.active:
+                        break
                     processed = self._preprocess_cam_frame(frame)
                     with self._lock:
                         self.latest_frame = processed
@@ -3073,7 +3212,7 @@ class CameraFeedWallOverlay:
             pass
 
     def draw(self, frame_bgr, is_performer_framed=False, pos_override=None, opacity_override=None):
-        if not self.enabled:
+        if not self.enabled or not self.active:
             return
         self.reload_if_needed()
 
@@ -3152,8 +3291,34 @@ class DirectorStream:
         self.privacy_preset_id = int(cfg.get("privacy_preset_id", 17))
         self.show_start_hour = int(cfg.get("show_start_hour", 21))
         self.show_end_hour = int(cfg.get("show_end_hour", 2))
-        self.current_view_mode = desired_view(start_hour=self.show_start_hour, end_hour=self.show_end_hour)
-        self._current_policy = view_policy()
+        # M2: exactly one operating mode with separate authorities; every change is audited.
+        self.audit = box2_authority.AuditLog(Path(cfg.get("audit_log", str(AUDIT_FILE))))
+        start_state = read_state()
+        self._decision, self.authorities, self.schedule, self.auth_policy = current_decision(
+            state_data=start_state, cfg=cfg)
+        self.current_mode = self._decision.mode
+        self.current_view_mode = self._decision.view
+        # Overlays label the show time from the schedule (show_schedule wins over the legacy hour keys).
+        self.show_start_hour = self.schedule.start.hour
+        self.show_end_hour = self.schedule.end.hour
+        self._current_policy = view_policy(state_data=start_state)
+        self._weakening = box2_authority.privacy_weakening_settings(cfg)
+        self._nvr_ack_epoch = start_state.get('nvr_ack_epoch')
+        self._director_key = None
+        self._last_arm_attempt_mono = -1e9
+        # Subject selections made before this start are stale: only newer ones are honoured.
+        self._subject_select_seq = int((start_state.get('subject_select') or {}).get('seq', 0) or 0)
+        self._pending_select = None
+        self._private_canvas = None
+        self.audit.record(
+            "service_start", **self._decision.as_dict(), authorities=self.authorities.as_dict(),
+            schedule=self.schedule.describe(), privacy_weakening_settings=self._weakening,
+            ignored_ticker_privacy_keys=box2_authority.ignored_ticker_privacy_keys(_read_json(TICKER_FILE)))
+        log(f"Authority: mode={self.current_mode.value} ({self._decision.reason}); "
+            f"room video={'on' if self.authorities.room_video else 'OFF'}, "
+            f"room audio={'on' if self.authorities.room_audio else 'OFF'}; schedule {self.schedule.describe()}")
+        for item in self._weakening:
+            log(f"Authority: privacy-weakening setting {item['key']}={item['value']}: {item['effect']}")
         self._is_performer_framed = False
         self._last_view_check = 0.0
         self._ptz_slew_until = 0.0
@@ -3184,7 +3349,8 @@ class DirectorStream:
             'out_time': '00:00:00',
             'mode': 'director',
             'view': self.current_view_mode,
-            'view_policy': f"{self._current_policy} ({self.show_start_hour:02d}:00-{self.show_end_hour:02d}:00 stage)",
+            'operating_mode': self.current_mode.value,
+            'view_policy': f"{self._current_policy} ({self.schedule.describe()})",
             'clip_buffer': str(self.ring_dir) if self.enable_clip_buffer else 'disabled',
             'active_set_start_epoch': None,
         }
@@ -3203,10 +3369,14 @@ class DirectorStream:
             if osd_live:
                 cfg = dict(cfg)
                 cfg["verified_stage_osd"] = osd_live
-            probed_url, is_hi = probe_stage_video_source(self.ip, self.token, cfg)
-            if is_hi:
-                self._high_res_rtsp_url = probed_url
-                self._high_res_ingest = True
+            if self.authorities.room_video:
+                probed_url, is_hi = probe_stage_video_source(self.ip, self.token, cfg)
+                if is_hi:
+                    self._high_res_rtsp_url = probed_url
+                    self._high_res_ingest = True
+            else:
+                # Probing opens the room camera stream: not while room video is not authorized.
+                log("Authority: room video not authorized at start; 4K source probe skipped (sub stream geometry)")
 
         default_out_w = 1920 if self._high_res_ingest else 1280
         default_out_h = 1080 if self._high_res_ingest else 720
@@ -3224,6 +3394,7 @@ class DirectorStream:
             start_hour=self.show_start_hour,
             end_hour=self.show_end_hour,
         )
+        self.countdown_overlay.schedule = self.schedule
         self.chessheat_overlay = box2_chessheat.ChessHeatLiveOverlay(
             start_worker=bool(cfg.get("chessheat_enabled", True)),
             config_path=str(TICKER_FILE),
@@ -3248,6 +3419,8 @@ class DirectorStream:
 
         cam2_getter = self.get_cam2_url if (self.ip and self.token) else cam2_url
         self.cam2_overlay = CameraFeedWallOverlay(cam2_getter, config_path=str(TICKER_FILE), base_w=self.out_w, base_h=self.out_h) if (cam2_url or self.ip) else None
+        if self.cam2_overlay is not None:
+            self.cam2_overlay.set_active(self.authorities.exterior_camera)
 
         initial_url = self.get_cam0_url() if (self.ip and self.token) else source
         self.cam_reader = PrimaryCameraReader(
@@ -3255,9 +3428,15 @@ class DirectorStream:
             url_getter=(self.get_cam0_url if self.ip else (lambda: source)),
             on_reconnect=(self._renew_nvr_token if self.ip else None),
             pace_fps=cfg.get("source_pace_fps"),
+            start_paused=not self.authorities.room_video,
         )
-        test_frame, _ = self.cam_reader.get_frame()
-        src_h, src_w = test_frame.shape[:2]
+        if self.cam_reader.paused:
+            # Room video not authorized: geometry from configuration; the camera is never opened.
+            src_w = int(cfg.get("stage_source_width", 640))
+            src_h = int(cfg.get("stage_source_height", 360))
+        else:
+            test_frame, _ = self.cam_reader.get_frame()
+            src_h, src_w = test_frame.shape[:2]
 
         scale_x = src_w / 640.0
         scale_y = src_h / 360.0
@@ -3338,10 +3517,9 @@ class DirectorStream:
             allow_proximity_reacquisition=True,
         )
 
-        self.session_expires = None
         self._last_logged_state = None
         now_utc = datetime.now(timezone.utc)
-        self.ensure_session(now_utc, time.monotonic())
+        self._sync_director_authorization(now_utc, time.monotonic())
 
         # Start real-time local audio mixer (stage mic + auto-ducked show music -> local OS pipe)
         self.audio_mixer = BroadcastAudioMixer(
@@ -3353,6 +3531,7 @@ class DirectorStream:
             onstage_getter=(lambda: self._is_performer_framed),
             caption_engine=self.caption_engine,
             secrets=secrets,
+            authority_getter=(lambda: self.authorities),
         )
 
         # P2/#C/#I: Autonomous Shot Director, Optical Slew Concealer & Signal Integrity Monitor
@@ -3420,11 +3599,8 @@ class DirectorStream:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             pass_fds=(self.audio_mixer.read_fd,), start_new_session=True)
 
-        # Parent closes its duplicate of read_fd now that FFmpeg child owns it
-        try:
-            os.close(self.audio_mixer.read_fd)
-        except OSError:
-            pass
+        # Parent closes its duplicate of read_fd now that FFmpeg child owns it (exactly once)
+        self.audio_mixer.close_fd("read_fd")
 
         self.last_progress = time.monotonic()
         if self.ip and self.token:
@@ -3573,23 +3749,175 @@ class DirectorStream:
                 self._active_set_last_seen_epoch = None
                 self.stats["active_set_start_epoch"] = None
 
-    def ensure_session(self, now_utc, cur_mono):
-        if (self.session_expires is None or
-            now_utc >= self.session_expires - timedelta(hours=1) or
-            self.adapter.director.mode != Mode.LIVE):
-            self.session_expires = now_utc + timedelta(days=7)
-            booking = BookingSnapshot(
-                booking_id=f"live-box2-{int(time.time())}", revision=1,
-                slot_start_utc=now_utc - timedelta(seconds=5),
-                slot_end_utc=self.session_expires,
-                issued_at_utc=now_utc - timedelta(seconds=10),
-                expires_at_utc=self.session_expires + timedelta(days=1),
-                stage_seconds=7 * 86400, privacy_class="public",
-                checked_in=True, live_consent=True, tracking_consent=True, capture_verified=True,
-            )
-            self.adapter.arm(booking, now_utc)
-            self.adapter.start_set(now_utc, cur_mono, host_confirmed=True)
-            log("Stage Director: session armed and started (perpetual live mode)")
+    # ----- M2 authority enforcement --------------------------------------------------------------
+    def _director_key_for(self, decision, fields):
+        if decision.reason == "nightly_live_window":
+            return (decision.mode.value, decision.reason, fields["booking_id"])
+        if decision.mode == box2_authority.OperatingMode.PUBLIC_REHEARSAL and decision.window:
+            return (decision.mode.value, decision.reason, int(decision.window[1].timestamp()))
+        return (decision.mode.value, decision.reason, None)
+
+    def _sync_director_authorization(self, now_utc, cur_mono):
+        """Arm the Stage Director only for the interval the current public mode authorizes.
+
+        Replaces the former perpetual 7-day synthetic consent. Outside public modes the director is
+        stopped (tracking disabled). The snapshot is the owner's authorization for house
+        programming (nightly window or an operator command), not a guest performer's consent.
+        """
+        decision = self._decision
+        fields = box2_authority.house_snapshot_fields(decision, now_utc)
+        if fields is None:
+            if self.adapter.director.mode != Mode.OFF:
+                self.adapter.stop(reason=f"authority_{self.current_mode.value}", now_utc=now_utc,
+                                  monotonic_seconds=cur_mono)
+                self.audit.record("director_disarmed", mode=self.current_mode.value, reason=decision.reason)
+                log(f"Stage Director: disarmed ({self.current_mode.value}: {decision.reason}); tracking off")
+            self._director_key = None
+            return
+        key = self._director_key_for(decision, fields)
+        live = self.adapter.director.mode == Mode.LIVE
+        if key == self._director_key and (live or cur_mono - self._last_arm_attempt_mono < 5.0):
+            return
+        self._last_arm_attempt_mono = cur_mono
+        if live:
+            self.adapter.stop(reason="authorization_changed", now_utc=now_utc, monotonic_seconds=cur_mono)
+        self.adapter.arm(BookingSnapshot(**fields), now_utc)
+        self.adapter.start_set(now_utc, cur_mono, host_confirmed=True)
+        ok = self.adapter.director.mode == Mode.LIVE
+        self._director_key = key
+        self.audit.record("director_armed" if ok else "director_arm_failed", mode=decision.mode.value,
+                          reason=decision.reason, authorization=decision.authorization,
+                          booking_id=fields["booking_id"], valid_until_utc=fields["slot_end_utc"].isoformat())
+        log(f"Stage Director: {'armed' if ok else 'ARM FAILED'} for {decision.mode.value} ({decision.reason}) "
+            f"until {fields['slot_end_utc'].astimezone(self.schedule.tz).strftime('%Y-%m-%d %H:%M %Z')}")
+
+    def _render_private_canvas(self):
+        """House-programming background for PRIVATE (and while the room camera connects): no room pixels."""
+        if self._private_canvas is None:
+            ramp = np.linspace(8.0, 30.0, self.out_h, dtype=np.float32)[:, None, None]
+            base = np.array([14.0, 10.0, 10.0], dtype=np.float32)[None, None, :]
+            canvas = np.clip(base + ramp * np.array([0.6, 0.5, 0.9], dtype=np.float32), 0, 255).astype(np.uint8)
+            canvas = np.ascontiguousarray(np.broadcast_to(canvas, (self.out_h, self.out_w, 3)))
+            font = cv2.FONT_HERSHEY_DUPLEX
+            scale = self.out_h / 200.0
+            thick = max(2, int(round(scale * 2.2)))
+            (tw, th), _ = cv2.getTextSize("BOX 2", font, scale, thick)
+            vis_mid = self.top_matte_h + (self.out_h - self.top_matte_h) // 2
+            cv2.putText(canvas, "BOX 2", ((self.out_w - tw) // 2 - int(self.out_w * 0.08), vis_mid - th // 4),
+                        font, scale, (64, 150, 240), thick, cv2.LINE_AA)
+            sub_scale = scale * 0.28
+            (sw, _), _ = cv2.getTextSize("CANTON REFINERY", font, sub_scale, max(1, thick // 3))
+            cv2.putText(canvas, "CANTON REFINERY", ((self.out_w - sw) // 2 - int(self.out_w * 0.08), vis_mid + th // 2),
+                        font, sub_scale, (190, 190, 200), max(1, thick // 3), cv2.LINE_AA)
+            self._private_canvas = canvas
+        return self._private_canvas.copy()
+
+    def _draw_exterior_pip(self, rendered):
+        if self.cam2_overlay is None or not self.authorities.exterior_camera:
+            return
+        p_cfg = self.ticker.data.get("privacy_placeholder", {})
+        if p_cfg.get("show_cam2_in_privacy", True):
+            self.cam2_overlay.draw(rendered, pos_override=(int(p_cfg.get("cam2_x", 26)), int(p_cfg.get("cam2_y", 495))),
+                                   opacity_override=float(p_cfg.get("cam2_opacity", 0.78)))
+
+    def _pending_subject_rule(self):
+        """Operator choice for an ambiguous stage (two or more people framed), or None to keep waiting."""
+        if not self.auth_policy.operator_confirmation_required:
+            return "largest"  # legacy behaviour, recorded as a privacy-weakening setting at start
+        sel = self._pending_select
+        if not sel:
+            return None
+        return sel.get("rule") if sel.get("rule") in box2_authority.SELECT_RULES else None
+
+    def _consume_subject_rule(self, rule):
+        if self._pending_select:
+            self._subject_select_seq = int(self._pending_select.get("seq", self._subject_select_seq))
+        self._pending_select = None
+        self.audit.record("subject_confirmed", rule=rule, mode=self.current_mode.value)
+        log(f"Stage Director: operator subject selection '{rule}' confirmed")
+
+    def _poll_authority(self, cur_utc, cur_mono):
+        """Re-resolve the operating mode; revoke first, then grant; audit every change."""
+        st = read_state()
+        pol = view_policy(state_data=st)
+        self._current_policy = pol
+        decision, auths, schedule, policy = current_decision(now_utc=cur_utc, state_data=st, cfg=self.cfg)
+        self.schedule, self.auth_policy = schedule, policy
+        self.countdown_overlay.schedule = schedule
+        self._nvr_ack_epoch = st.get('nvr_ack_epoch')
+        sel = st.get('subject_select') if isinstance(st.get('subject_select'), dict) else None
+        if sel and int(sel.get('seq', 0) or 0) > self._subject_select_seq and time.time() - float(sel.get('epoch', 0) or 0) <= 120.0:
+            self._pending_select = sel
+        else:
+            self._pending_select = None
+
+        prev_decision, prev_auth = self._decision, self.authorities
+        if (decision.mode, decision.reason) != (prev_decision.mode, prev_decision.reason):
+            self.audit.record("mode_change", previous=prev_decision.mode.value, previous_reason=prev_decision.reason,
+                              **decision.as_dict())
+            log(f"Authority: {prev_decision.mode.value} -> {decision.mode.value} ({decision.reason})")
+        changes = prev_auth.diff(auths)
+        if changes:
+            self.audit.record("authority_change", mode=decision.mode.value,
+                              changes={k: {"from": a, "to": b} for k, (a, b) in changes.items()})
+        # The mixer reads self.authorities on every 50 ms tick, so room audio stops at once.
+        self._decision, self.authorities, self.current_mode = decision, auths, decision.mode
+        if not auths.room_video and not self.cam_reader.paused:
+            self.cam_reader.pause()
+            log("Authority: room camera released (not authorized)")
+        if self.cam2_overlay is not None and self.cam2_overlay.active != auths.exterior_camera:
+            self.cam2_overlay.set_active(auths.exterior_camera)
+        if auths.room_video and self.cam_reader.paused:
+            self.cam_reader.resume()
+            log("Authority: room camera authorized; connecting")
+
+        target_view = decision.view
+        if target_view != self.current_view_mode:
+            log(f"Stage Director view transition: {self.current_view_mode} -> {target_view}")
+            live_frame, _ = self.cam_reader.get_frame() if auths.room_video else (None, False)
+            if live_frame is not None and live_frame.shape[:2] != (self.src_h, self.src_w):
+                live_frame = cv2.resize(live_frame, (self.src_w, self.src_h))
+            if target_view == "privacy":
+                self._is_performer_framed = False
+                self._update_set_tracker(False, force_close=True)
+                if live_frame is not None and decision.mode != box2_authority.OperatingMode.PRIVATE:
+                    self._held_canvas = self._render_stage_box2_fallback(live_frame)
+                    self._ptz_slew_until = cur_mono + 2.8
+                else:
+                    self._held_canvas = None
+                    self._ptz_slew_until = 0.0
+                if self.ip:
+                    threading.Thread(
+                        target=nvr_goto_preset,
+                        args=(self.ip, self.get_token(), self.privacy_preset_id),
+                        kwargs={"settle_confirm": True},
+                        daemon=True,
+                    ).start()
+            else:
+                self._held_canvas = (self._render_privacy_canvas(live_frame) if live_frame is not None
+                                     else self._render_private_canvas())
+                self._ptz_slew_until = cur_mono + 2.8
+                self._empty_stage_gray = None
+                self._torso_hold_started_mono = None
+                self._active_optical_zoom_pos = self.shot_director.config.optical_zoom_wide_pos
+                self.shot_director.reset(monotonic_seconds=cur_mono)
+                self.adapter.framing.reset(monotonic_seconds=cur_mono)
+                if self.ip:
+                    def _enter_stage_hw():
+                        nvr_goto_preset(self.ip, self.get_token(), self.stage_preset_id)
+                        nvr_configure_stage_optics(self.ip, self.get_token(), channel=int(self.cfg.get('nvr_channel', 0)))
+                    threading.Thread(target=_enter_stage_hw, daemon=True).start()
+            self.current_view_mode = target_view
+        elif decision.mode == box2_authority.OperatingMode.PRIVATE and self._held_canvas is not None:
+            self._held_canvas = None  # never hold a room-derived canvas on air in PRIVATE
+            self._ptz_slew_until = 0.0
+
+        self.stats['view'] = self.current_view_mode
+        self.stats['operating_mode'] = decision.mode.value
+        self.stats['view_policy'] = f"{pol} ({schedule.describe()})"
+        self.stats['authority'] = box2_authority.AuthorityState(
+            decision=decision, authorities=auths, policy=policy, schedule=schedule,
+            nvr_ack_epoch=self._nvr_ack_epoch, weakening=self._weakening).as_status(cur_utc)
 
     def run_worker(self):
         frame_interval = 1.0 / max(1.0, float(self.fps))
@@ -3598,75 +3926,44 @@ class DirectorStream:
         try:
             while not self._stop_event.is_set() and self.proc.poll() is None:
                 loop_start = time.monotonic()
-                frame, is_fresh = self.cam_reader.get_frame()
-                if frame is None:
-                    frame = np.zeros((self.src_h, self.src_w, 3), dtype=np.uint8)
-
                 cur_mono = time.monotonic()
                 cur_utc = datetime.now(timezone.utc)
-                self.ensure_session(cur_utc, cur_mono)
 
-                # Poll desired view mode & marathon/VOD cadence every 0.5s with zero stream drops
+                # M2: resolve mode and authorities (every 0.5 s) BEFORE reading a frame, so a revocation
+                # never lets one more room frame through.
                 if cur_mono - self._last_view_check >= 0.5:
                     self._last_view_check = cur_mono
                     self.ticker.set_refresh_hours(effective_refresh_hours(self.cfg))
-                    pol = view_policy()
-                    self._current_policy = pol
-                    target_view = desired_view(start_hour=self.show_start_hour, end_hour=self.show_end_hour)
-                    self.stats['view_policy'] = f"{pol} ({self.show_start_hour:02d}:00-{self.show_end_hour:02d}:00 stage)"
-                    if target_view != self.current_view_mode:
-                        log(f"Stage Director view transition: {self.current_view_mode} -> {target_view}")
-                        if target_view == "privacy":
-                            self._is_performer_framed = False
-                            self._update_set_tracker(False, force_close=True)
-                            self._held_canvas = self._render_stage_box2_fallback(frame)
-                            self._ptz_slew_until = cur_mono + 2.8
-                            if self.ip:
-                                threading.Thread(
-                                    target=nvr_goto_preset,
-                                    args=(self.ip, self.get_token(), self.privacy_preset_id),
-                                    kwargs={"settle_confirm": True},
-                                    daemon=True,
-                                ).start()
-                        else:
-                            self._held_canvas = self._render_privacy_canvas(frame)
-                            self._ptz_slew_until = cur_mono + 2.8
-                            self._empty_stage_gray = None
-                            self._torso_hold_started_mono = None
-                            self._active_optical_zoom_pos = self.shot_director.config.optical_zoom_wide_pos
-                            self.shot_director.reset(monotonic_seconds=cur_mono)
-                            self.adapter.framing.reset(monotonic_seconds=cur_mono)
-                            self.adapter.tracker.enable()
-                            if self.ip:
-                                def _enter_stage_hw():
-                                    nvr_goto_preset(self.ip, self.get_token(), self.stage_preset_id)
-                                    nvr_configure_stage_optics(self.ip, self.get_token(), channel=int(self.cfg.get('nvr_channel', 0)))
-                                threading.Thread(target=_enter_stage_hw, daemon=True).start()
-                        self.current_view_mode = target_view
-                        self.stats['view'] = target_view
+                    self._poll_authority(cur_utc, cur_mono)
+                self._sync_director_authorization(cur_utc, cur_mono)
 
-                if cur_mono < self._ptz_slew_until and self._held_canvas is not None:
+                frame, is_fresh = self.cam_reader.get_frame() if self.authorities.room_video else (None, False)
+                room_frame = frame is not None
+                if frame is None:
+                    frame = np.zeros((self.src_h, self.src_w, 3), dtype=np.uint8)
+                elif frame.shape[:2] != (self.src_h, self.src_w):
+                    frame = cv2.resize(frame, (self.src_w, self.src_h), interpolation=cv2.INTER_AREA)
+
+                if self.current_mode == box2_authority.OperatingMode.PRIVATE or not room_frame:
+                    # PRIVATE (or the room camera still connecting): synthetic house canvas, no room pixels.
+                    self._is_performer_framed = False
+                    if cur_mono < self._ptz_slew_until and self._held_canvas is not None and room_frame:
+                        rendered = self._held_canvas.copy()
+                    else:
+                        rendered = self._render_private_canvas()
+                    self._draw_exterior_pip(rendered)
+                elif cur_mono < self._ptz_slew_until and self._held_canvas is not None:
                     rendered = self._held_canvas.copy()
-                    if self.current_view_mode == "privacy" and self.cam2_overlay is not None:
-                        p_cfg = self.ticker.data.get("privacy_placeholder", {})
-                        if p_cfg.get("show_cam2_in_privacy", True):
-                            px = int(p_cfg.get("cam2_x", 26))
-                            py = int(p_cfg.get("cam2_y", 495))
-                            pop = float(p_cfg.get("cam2_opacity", 0.78))
-                            self.cam2_overlay.draw(rendered, pos_override=(px, py), opacity_override=pop)
+                    if self.current_view_mode == "privacy":
+                        self._draw_exterior_pip(rendered)
                 elif self.current_view_mode == "privacy":
                     self._is_performer_framed = False
                     rendered = self._render_privacy_canvas(frame)
-                    p_cfg = self.ticker.data.get("privacy_placeholder", {})
-                    if self.cam2_overlay is not None and p_cfg.get("show_cam2_in_privacy", True):
-                        px = int(p_cfg.get("cam2_x", 26))
-                        py = int(p_cfg.get("cam2_y", 495))
-                        pop = float(p_cfg.get("cam2_opacity", 0.78))
-                        self.cam2_overlay.draw(rendered, pos_override=(px, py), opacity_override=pop)
+                    self._draw_exterior_pip(rendered)
                 else:
                     candidate_boxes = []
                     onstage_count = 0
-                    if is_fresh:
+                    if is_fresh and self.authorities.face_tracking:
                         if (self.src_w, self.src_h) == (640, 360):
                             det_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                             sx = 1.0
@@ -3774,9 +4071,17 @@ class DirectorStream:
                                     self._torso_hold_started_mono = None
 
                         if self.adapter.tracker.state.value == "ambiguous" and candidate_boxes:
-                            primary = max(candidate_boxes, key=lambda b: b.area)
-                            if self.adapter.tracker._check_acquisition_persistence(primary, cur_mono):
-                                self.adapter.confirm_subject(primary, cur_mono)
+                            # M2: never auto-pick between two framed people; the operator chooses
+                            # (`box2-stream select largest|left|right|center`).
+                            rule = self._pending_subject_rule()
+                            primary = box2_authority.choose_subject(candidate_boxes, rule, self.src_w) if rule else None
+                            self.stats['operator_action'] = (
+                                None if rule else "two or more people framed: run `box2-stream select largest|left|right|center`")
+                            if primary is not None and self.adapter.tracker._check_acquisition_persistence(primary, cur_mono):
+                                if self.adapter.confirm_subject(primary, cur_mono):
+                                    self._consume_subject_rule(rule)
+                        elif self.stats.get('operator_action'):
+                            self.stats['operator_action'] = None
 
                         proposal = self.adapter.process_frame(candidate_boxes, cur_utc, cur_mono)
 
@@ -3866,7 +4171,7 @@ class DirectorStream:
                     self._is_performer_framed = is_performer_framed
                     self._update_set_tracker(is_performer_framed)
 
-                    if self.cam2_overlay is not None and self.cam2_overlay.enabled:
+                    if self.cam2_overlay is not None and self.cam2_overlay.enabled and self.cam2_overlay.active:
                         self.cam2_overlay.draw(rendered, is_performer_framed=is_performer_framed)
                     else:
                         self.wall_overlay.draw(rendered, is_performer_framed=is_performer_framed)
@@ -3903,7 +4208,7 @@ class DirectorStream:
                     sig_snap = self.integrity_monitor.evaluate(
                         now_epoch=time.time(),
                         now_mono=cur_mono,
-                        camera_verified=bool(is_fresh),
+                        camera_verified=bool(is_fresh and room_frame),
                         camera_source_id=f"nvr://{self.ip or 'local'}/ch{int(self.cfg.get('nvr_channel', 0))} ({self.src_w}x{self.src_h})",
                         video_fresh=bool(is_fresh),
                         audio_verdict=self.audio_mixer.mic_verdict,
@@ -4005,6 +4310,11 @@ class DirectorStream:
             threading.Thread(target=nvr_logout, args=(self.ip, token), daemon=True).start()
 
 
+def passthrough_allowed(decision):
+    """The raw passthrough stream bypasses every privacy control: only in public stage modes."""
+    return decision.mode in box2_authority.PUBLIC_MODES
+
+
 def run():
     cfg = json.loads(CONFIG.read_text())
     secrets = [cfg['nvr_password'], cfg['twitch_key']]
@@ -4035,11 +4345,19 @@ def run():
                 cam2_url = flv_url_ch(ip, token, 1, 'sub')
                 stream = DirectorStream(flv_url(ip, token, cfg), rtmp_url(cfg, mode), secrets + [token], cfg, cam2_url=cam2_url, ip=ip, token=token)
             else:
+                decision = current_decision(cfg=cfg)[0]
+                if not passthrough_allowed(decision):
+                    box2_authority.AuditLog(AUDIT_FILE).record("passthrough_blocked", **decision.as_dict())
+                    raise RuntimeError(f'passthrough stream blocked in {decision.mode.value} mode (it bypasses privacy); '
+                                       'use stream_mode "director"')
+                box2_authority.AuditLog(AUDIT_FILE).record("passthrough_start", **decision.as_dict())
                 log(f"streaming (Passthrough {'live' if mode == 'on' else 'Twitch bandwidth test'}) from NVR at {ip}")
                 stream = Stream(flv_url(ip, token, cfg), rtmp_url(cfg, mode), secrets + [token], cfg)
 
             status.update(state='live' if mode == 'on' else 'testing', since=now(), last_error=None)
             while not stop.is_set() and stream.proc.poll() is None and desired() == mode:
+                if isinstance(stream, Stream) and not passthrough_allowed(current_decision(cfg=cfg)[0]):
+                    raise RuntimeError('passthrough stopped: no longer in a public stage mode')
                 if stream.stalled():
                     raise RuntimeError(f'no new video for {STALL_SECONDS} s; restarting')
                 if time.monotonic() - stream.started > 60:
@@ -4223,6 +4541,31 @@ def preflight_checks(config_path=None, code_dir=None):
         except (OSError, ValueError) as exc:
             add('FAIL', name, f'invalid: {type(exc).__name__}')
 
+    try:
+        sched = box2_authority.ShowSchedule.from_config(cfg)
+        sched.next_window(datetime.now(timezone.utc))
+        add('PASS', 'show-schedule', sched.describe())
+    except Exception as exc:
+        add('FAIL', 'show-schedule', f'invalid show_schedule: {type(exc).__name__}: {exc}')
+    try:
+        decision, auths, _, policy = current_decision(cfg=cfg)
+        add('INFO', 'operating-mode', f'{decision.mode.value} ({decision.reason}); room video '
+            f"{'on' if auths.room_video else 'off'}, room audio {'on' if auths.room_audio else 'off'}, "
+            f"parking lot {'on' if auths.exterior_camera else 'off'}; nightly live stage "
+            f"{'on' if policy.nightly_live_stage else 'OFF'}")
+    except Exception as exc:
+        add('FAIL', 'operating-mode', f'cannot resolve: {type(exc).__name__}: {exc}')
+    for item in box2_authority.privacy_weakening_settings(cfg):
+        add('WARN', 'privacy-setting', f"{item['key']}={item['value']}: {item['effect']}")
+    ignored = box2_authority.ignored_ticker_privacy_keys(_read_json(TICKER_FILE))
+    if ignored:
+        add('WARN', 'ticker-privacy-keys', f"ticker.json audio_mixer {', '.join(ignored)} are ignored now; "
+            'set them in config.json')
+    audit_path = Path(cfg.get('audit_log', str(AUDIT_FILE)))
+    audit_dir = audit_path.parent
+    add('PASS' if os.access(audit_dir if audit_dir.exists() else audit_dir.parent, os.W_OK) else 'FAIL',
+        'audit-log', f'{_home_relative(audit_path)}' + (' (exists)' if audit_path.exists() else ' (created at start)'))
+
     clip_base = Path(cfg.get('clip_dir', str(DEFAULT_CLIP_BASE)))
     if clip_base.exists():
         writable = os.access(clip_base, os.W_OK)
@@ -4297,8 +4640,8 @@ def run_dry_run(args):
     """Parent: build an isolated BOX2_HOME with a synthetic source and re-run this script inside it."""
     seconds = max(5.0, min(600.0, _parse_flag(args, '--seconds', 20.0, float)))
     view = _parse_flag(args, '--view', None)
-    if view not in (None, 'stage', 'privacy'):
-        sys.exit('--view must be stage or privacy')
+    if view not in (None, 'stage', 'privacy', 'private'):
+        sys.exit('--view must be stage, privacy (standby) or private')
     work = Path(tempfile.mkdtemp(prefix='box2-dryrun-'))
     os.chmod(work, 0o700)
     base_cfg = _read_json_file(CONFIG) or _read_json_file(CODE_DIR / 'config.json.example')
@@ -4325,8 +4668,8 @@ def run_dry_run(args):
     state['captions'] = {'enabled': False}
     if view == 'stage':
         state.update(view='stage', view_until=None)
-    elif view == 'privacy':
-        state.update(view='privacy', view_until=None)
+    elif view in ('privacy', 'private'):
+        state.update(view=view, view_until=None)
     state = {k: v for k, v in state.items() if v is not None}
     write_json(work / 'state.json', state)
 
@@ -4390,6 +4733,9 @@ def run_dry_run_child(args):
             views.add(stream.stats.get('view'))
             time.sleep(0.5)
         report['views_seen'] = sorted(v for v in views if v)
+        report['operating_mode'] = stream.stats.get('operating_mode')
+        report['room_camera_opens'] = stream.cam_reader.open_count
+        report['room_microphone_opens'] = stream.audio_mixer.mic_open_count
         report['encoder_frames'] = stream.stats.get('frame', 0)
     except Exception as exc:
         report['reason'] = f'{type(exc).__name__}: {exc}'
@@ -4659,6 +5005,30 @@ def _handle_clips_list():
     }, indent=2))
 
 
+def _audit_command(command, **details):
+    entry = box2_authority.AuditLog(AUDIT_FILE).record("operator_command", command=command, **details)
+    if entry is None:
+        print(f"warning: could not write the audit log at {AUDIT_FILE}", file=sys.stderr)
+
+
+def _describe_mode(decision, auths):
+    on = [k.replace('_', ' ') for k, v in auths.as_dict().items() if v]
+    off = [k.replace('_', ' ') for k, v in auths.as_dict().items() if not v]
+    return f"{decision.mode.value.upper()} ({decision.reason}); allowed: {', '.join(on) or 'nothing'}; not allowed: {', '.join(off) or 'nothing'}"
+
+
+def _handle_mode_cli():
+    decision, auths, schedule, policy = current_decision()
+    st = read_state()
+    live = _read_json(STATUS)
+    out = box2_authority.AuthorityState(decision=decision, authorities=auths, policy=policy, schedule=schedule,
+                                        nvr_ack_epoch=st.get('nvr_ack_epoch'),
+                                        weakening=box2_authority.privacy_weakening_settings(_read_json(CONFIG))
+                                        ).as_status(datetime.now(timezone.utc))
+    out['service'] = {k: live.get(k) for k in ('state', 'operating_mode', 'updated', 'operator_action') if k in live}
+    print(json.dumps(out, indent=2))
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else 'status'
     cur_desired = desired()
@@ -4666,32 +5036,70 @@ def main():
 
     if command in ('on', 'test', 'off'):
         update_state(desired=command, view='auto', view_until=None)
-        print({'on': 'Going live (uninterrupted marathon + 9PM-2AM stage schedule): streaming to Twitch.',
+        _audit_command(command)
+        print({'on': 'Going live (uninterrupted broadcast + nightly stage schedule): streaming to Twitch.',
                'test': 'Twitch bandwidth test: the Orin streams to Twitch without going live.',
                'off': 'Stream off.'}[command])
     elif command in ('auto', 'done'):
         update_state(desired=live_desired, view='auto', view_until=None)
-        cur_v = desired_view()
-        print(f'Auto schedule ON (Stage Director 9:00 PM - 2:00 AM EST, Privacy Standby 2:00 AM - 9:00 PM EST). Current active view: {cur_v}.')
+        _audit_command(command)
+        decision, auths, schedule, _ = current_decision()
+        print(f'Auto schedule ON (live stage {schedule.describe()}; standby otherwise). Now: {_describe_mode(decision, auths)}.')
     elif command in ('privacy', 'standby', 'brb'):
         update_state(desired=live_desired, view='privacy', view_until=None)
-        print('Manual override: Privacy placeholder ON (Box 2 wall sign + bottom-left parking lot). Run "box2-stream auto" to resume 9PM-2AM schedule.')
+        _audit_command(command)
+        print('STANDBY: house programming on air; the room camera stays on, framed on the BOX 2 wall sign '
+              '(preset 17), with the parking-lot picture-in-picture. For no room camera or microphone at all, '
+              'run "box2-stream private". Run "box2-stream auto" to resume the schedule.')
+    elif command == 'private':
+        update_state(desired=live_desired, view='private', view_until=None)
+        _audit_command(command)
+        st = read_state()
+        print('PRIVATE: the room camera and microphone are not acquired and nothing from the room goes on air or '
+              'into the SSD ring. House programming (music, ticker, countdown, parking lot) stays on air. '
+              'Private mode never ends on a timer: run "box2-stream auto" (or stage/rehearse) to leave it.')
+        if not st.get('nvr_ack_epoch'):
+            print('NOTE: this service does not control the NVR. If the NVR, camera SD cards or a cloud plan record '
+                  'the room on their own, they keep recording. Check, then run "box2-stream nvr-ack".')
+    elif command == 'nvr-ack':
+        update_state(nvr_ack_epoch=time.time())
+        _audit_command(command, note="owner checked NVR/SD/cloud recording for the room")
+        print('Recorded: you checked that the NVR, camera SD cards and cloud are not recording the room independently.')
+    elif command == 'select':
+        rule = (sys.argv[2] if len(sys.argv) > 2 else '').lower()
+        if rule not in box2_authority.SELECT_RULES:
+            sys.exit(f"usage: box2-stream select {'|'.join(box2_authority.SELECT_RULES)}")
+        prev = read_state().get('subject_select') or {}
+        update_state(subject_select={'rule': rule, 'seq': int(prev.get('seq', 0) or 0) + 1, 'epoch': time.time()})
+        _audit_command(command, rule=rule)
+        print(f"Subject selection '{rule}' sent; it applies to the next ambiguous stage moment within 2 minutes.")
+    elif command == 'mode':
+        _handle_mode_cli()
+    elif command == 'audit':
+        n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+        for entry in box2_authority.AuditLog(AUDIT_FILE).tail(n):
+            print(json.dumps(entry))
     elif command == 'stage':
         update_state(desired=live_desired, view='stage', view_until=None)
-        print('Manual override: Stage view ON (Preset 16 + Stage Director). Run "box2-stream auto" to resume 9PM-2AM schedule.')
+        _audit_command(command)
+        print('PUBLIC STAGE: stage camera (preset 16), Stage Director and stage mic ON AIR. '
+              'Run "box2-stream auto" to resume the schedule.')
     elif command == 'rehearse':
         mins = float(sys.argv[2]) if len(sys.argv) > 2 else 120.0
         until_ts = time.time() + max(5.0, mins * 60.0)
-        until_str = datetime.fromtimestamp(until_ts).strftime('%I:%M %p').lstrip('0')
+        until_str = datetime.fromtimestamp(until_ts, box2_authority.ZoneInfo(box2_authority.DEFAULT_TZ)).strftime('%I:%M %p').lstrip('0')
         update_state(desired=live_desired, view='rehearse', view_until=until_ts, manual_set_start_epoch=time.time())
-        print(f'Rehearsal mode ON: Camera switched to Stage Active (Preset 16 + Stage Director, background music quiet) until {until_str} — zero stream drop! Run "box2-stream clip" after a run-through or "box2-stream done" when finished.')
+        _audit_command(command, minutes=mins, until_epoch=round(until_ts, 1))
+        print(f'PUBLIC REHEARSAL until {until_str}: the stage camera and microphone are ON AIR to Twitch '
+              '(background music quiet). Run "box2-stream clip" after a run-through or "box2-stream done" when finished.')
     elif command == 'showtime':
         st = read_state()
         m_cfg = dict(st.get('music', {})) if isinstance(st.get('music'), dict) else {}
         if m_cfg.get('mode') == 'off':
             m_cfg['mode'] = 'auto'
         update_state(desired=live_desired, view='stage', view_until=None, music=m_cfg)
-        print('SHOWTIME ON: Stage camera active + warm-up music playing with smart auto-ducking whenever you take the stage or speak into the mic!')
+        _audit_command(command)
+        print('SHOWTIME ON: stage camera ON AIR + warm-up music with auto-ducking whenever you take the stage or speak into the mic!')
     elif command == 'marathon':
         update_state(cadence='marathon')
         print('Marathon mode ON: Uninterrupted continuous stream (3-hour VOD drops disabled; 12-hour SSD rolling clip buffer active).')
