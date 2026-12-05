@@ -6,6 +6,8 @@
 
 **Status: STOPPED AT THE OWNER REVIEW GATE.** Implementation starts only after separate owner authorization.
 
+**Update 2026-12-05:** the owner answered decisions 1–3 and asked for chat music voting. They are recorded in §15.1; §1, §8, §12 and §13 carry dated annotations. Implementation authorization (decision 12) is still open.
+
 ---
 
 ## 0. How to read this report
@@ -32,9 +34,9 @@ Code references are to **`feature/stage-director-antigravity-kickoff` @ `41a3122
 ## 1. Executive summary
 
 1. **The production code path bypasses every consent and authorization gate.** `DirectorStream.ensure_session()` (`tools/jetson/box2_stream.py:3524-3540`) creates a perpetual, self-renewing 7-day `BookingSnapshot` with `privacy_class="public"`, `live_consent=True`, `tracking_consent=True`, `capture_verified=True`, and then calls `start_set(..., host_confirmed=True)`. It was introduced in `2f601a6` ("auto-renewing session … auto-reacquisition", 2026-11-16), one day after the production deployment. The Milestone 7 lifecycle tests (zero reads/writes after revoke, private bookings fail closed) all pass, but they test a library path that production never takes. **FAIL (P0).**
-2. **The stage camera and mic go live to Twitch every night from 9 PM to 2 AM with face tracking, captions and SSD recording.** No booking, check-in or consent check is involved. The schedule uses naive device-local time and ignores **Tuesday** and date exceptions (`box2_stream.py:180-205, 280-295`). This conflicts with AGENTS.md §4 and §8 and with `PRIVATE_REHEARSAL_BROADCAST_CONTINUITY.md`. **FAIL (P0).**
+2. **The stage camera and mic go live to Twitch every night from 9 PM to 2 AM with face tracking, captions and SSD recording.** No booking, check-in or consent check is involved. The schedule uses naive device-local time and ignores **Tuesday** and date exceptions (`box2_stream.py:180-205, 280-295`). This conflicts with AGENTS.md §4 and §8 and with `PRIVATE_REHEARSAL_BROADCAST_CONTINUITY.md`. **FAIL (P0).** *Owner decision 2026-12-05: keep the nightly 9 PM–2 AM live stage running (§15.1).*
 3. **Genuinely private, locally recorded rehearsal is not supported.** `rehearse` is a **public** stage broadcast. `privacy` is a *standby presentation*: the room mic is software-gated to zero, but camera and mic are still acquired and decoded, and the exterior camera keeps broadcasting. `off` stops all recording. Recording authorization does not exist separately from broadcast activation. **FAIL** against the P1 requirement.
-4. **The exterior parking-lot camera (NVR ch1) is composited into the public stream.** This happens during standby (the default PIP) and on stage (the "wall projection"). It can reveal arrivals and departures, which the canon forbids for private guests, and it films neighbors' surroundings. **FAIL (P0 privacy).**
+4. **The exterior parking-lot camera (NVR ch1) is composited into the public stream.** This happens during standby (the default PIP) and on stage (the "wall projection"). It can reveal arrivals and departures, which the canon forbids for private guests, and it films neighbors' surroundings. ~~FAIL (P0 privacy).~~ **Re-rated 2026-12-05:** the owner keeps it on, and Issue #10 itself lists parking-lot overlays as programming to preserve, so P0 overstated it. The residual risk is limited to private-guest arrivals and neighbors (§8 R3, §15.1).
 5. **None of the four quota-interrupted repairs is in the repository.** Commit `41a3122` is the last on any branch.
    - **Silent Twitch tee failure:** health is the encoder frame counter, the Twitch FLV slave and the SSD ring share one FFmpeg process, and there is no independent delivery check. Unfixed.
    - **Optical whip-saw:** I reproduced the mechanism with the real `ShotDirector`. Lens zoom is read as performer movement, so every close-up is aborted when lens settle is ≥1.8 s.
@@ -45,7 +47,7 @@ Code references are to **`feature/stage-director-antigravity-kickoff` @ `41a3122
 6. **Tests: the 125-test claim at `41a3122` holds. All 125 pass with 0 skipped once OpenCV is installed.** **CI passes with 18 tests skipped**, including the privacy-critical capture-lifecycle tests, because the workflow installs no dependencies. The PHP MVP suites (PR #1 and PR #5) and the OBS probe suite also pass in isolation.
 7. **A fresh rebuild from the repository fails.** `install_service.sh` deploys only `box2_stream.py`, which then crashes on import (`No module named 'tools'`). `STAGE_DIR` is hardcoded to `/home/joseph1/stage-director`. The disaster-recovery guide's test command fails. Faster-whisper, PipeWire, go-librespot, Stockfish and python-chess are not installed by any script. **FAIL (P1 operational continuity).**
 8. **Deployment ran ahead of the written review gate.** The last owner review in PR #9 covers Milestone 6 (`41ab9f8`). Its Milestone 7 assignment says "no live camera/mic, NVR, Twitch, OBS, PTZ, website, or host service changes." The 42 later commits are unreviewed in PR #9. They include "deploy Stage Director to live production Twitch service" (`56a654f`, Nov 15), Spotify/Suno radio with ad interception, ChessHeat, captions and optical cinematography. Issue #10 acknowledges that production deployment happened, but there is no written authorization record for it in the repository.
-9. **Rights and terms exposure.** `box2_radio.py` routes the Spotify Free web player into Twitch, swaps out Spotify's ad breaks, and "DMCA-shields" third-party tracks after they start. `sync_yurrmom_previews.py` pulls Apple and Spotify *preview clips* to use as broadcast music. Issue #10 forbids replacing platform ads and generating artificial streaming royalties. **Owner decision required.**
+9. **Rights and terms exposure.** `box2_radio.py` routes the Spotify Free web player into Twitch, swaps out Spotify's ad breaks, and "DMCA-shields" third-party tracks after they start. `sync_yurrmom_previews.py` pulls Apple and Spotify *preview clips* to use as broadcast music. Issue #10 forbids replacing platform ads and generating artificial streaming royalties. **Owner decision required.** *Owner 2026-12-05: Spotify Premium is available and chat should vote on songs and skips. Premium removes the ad problem, not the broadcast-rights problem (§15.1).*
 10. **Worth preserving:** a working, well-tested pure-Python decision core (`stage_director/*`); real on-device Jetson benchmarks; a hot-reloadable programming layer (ticker, countdown, ChessHeat, beds, ads); an SSD ring with clip and SRT export that works end-to-end in my sandbox; the read-only OBS probe; and the PHP/SQLite booking MVP with 300+ passing checks.
 
 **Bottom line:** the system broadcasts and records reliably enough to be useful, but its privacy model is synthetic. Before any guest performer, private rehearsal or audience-interaction feature, the first implementation milestone must replace the fabricated consent with real, separate authorities for broadcast, room capture, local recording, ASR and the exterior camera.
@@ -164,7 +166,7 @@ Isolation used for every test: separate `git worktree`s under scratch, a sandbox
 | V8 | PR #5 @`0f7de0e` | Same plus `p1.php`, `p1-upgrade.php` | 78 + 64 + 65 + ops + **67 privacy/capture/editorial** + upgrade + **67 HTTP**; browser 17 PASS | **PASS** |
 | V9 | OBS read-only probe | `python -m unittest discover -s tools/jetson -p 'test_*.py'` (`jetson/obs-readonly-probe`) | 11/11 OK (mock server on loopback) | **PASS** |
 | V10 | Installer and rebuild reproducibility | Sandbox `install_service.sh` with stubbed `sudo`/`systemctl`/`loginctl`, no network | `06_…txt`: deployed service fails on import; DR test command fails; deployed layout gives 12 failed tests | **FAIL** |
-| V11 | Secrets in Git (all refs, full history) | `git log --all -p -G '<stream-key | rtsp-cred | password patterns>'` plus tree scans | Only placeholders and test fakes | **PASS** |
+| V11 | Secrets in Git (all refs, full history) | `git log --all -p -G '<stream-key \| rtsp-cred \| password patterns>'` plus tree scans | Only placeholders and test fakes | **PASS** |
 | V12 | Identifiers in Git | `git grep` for RFC1918 addresses and MACs | A private LAN address and the NVR MAC are committed in the DR guide (lines 21/66/97), `config.json.example:3`, `signal_integrity.py:39`, `box2_stream.py:724`, and tests | **FAIL** (low severity; Issue #10 asks to redact identifiers) |
 | V13 | Committed images contain no real people | Contact sheet of committed stills | Synthetic cartoon faces only | **PASS** |
 | V14 | Production consent and authorization enforcement | Code inspection `box2_stream.py:3524-3540` | Perpetual synthetic consent | **FAIL (P0)** |
@@ -232,16 +234,16 @@ Preset 17 is recalled with a settle pass (`:3575`), and focus is left to camera 
 
 | # | Risk | Severity | Evidence | Canon conflict |
 | --- | --- | --- | --- | --- |
-| R1 | Synthetic perpetual consent in production. Any person on stage from 9 PM to 2 AM is face-tracked, broadcast, recorded to SSD and captioned. | **P0** | `:3524-3540` | AGENTS.md §4; PRIVATE_REHEARSAL; Issue #8 "fail closed" |
+| R1 | Synthetic perpetual consent in production. Any person on stage from 9 PM to 2 AM is face-tracked, broadcast, recorded to SSD and captioned. *Owner-accepted interim 2026-12-05: nightly live stage kept. Until M2 there is no private option from 9 PM to 2 AM.* | **P0** (owner-accepted interim) | `:3524-3540` | AGENTS.md §4; PRIVATE_REHEARSAL; Issue #8 "fail closed" |
 | R2 | No private-rehearsal mode. "Privacy" standby gates the mic in software (acquisition continues); NVR/SD/cloud are untouched. | **P0** | `:1382-1405`, M6 review | PRIVATE_REHEARSAL §Broadcast boundary |
-| R3 | The exterior parking-lot camera is broadcast (standby PIP and stage wall projection). It reveals arrivals and departures and films neighbor areas. | **P0** | `:3598-3613, :3817` | PRIVATE_REHEARSAL ("without publicly revealing … arriving/leaving") |
+| R3 | The exterior parking-lot camera is broadcast (standby PIP and stage wall projection). It reveals arrivals and departures and films neighbor areas. *Owner keeps it on (2026-12-05); Issue #10 preserves parking-lot overlays. Residual: a private guest's arrival is a BOX2 transmission of their presence; neighbors' areas are in frame (decision 15).* | P1 (re-rated from P0) | `:3598-3613, :3817` | PRIVATE_REHEARSAL ("without publicly revealing … arriving/leaving") |
 | R4 | `mute_mic_in_privacy` and `gate_mic_offstage` are hot-reloadable. A config edit sends room audio to Twitch at 0.12× during "privacy". | P1 | `:797-799, :873-878, :1393` | Fail-closed principle |
 | R5 | No-numpy fallback references the undefined `mute_mic`, and is designed to pass raw mic audio regardless of gate. | P2 (latent) | `:1531` | Fail-closed |
 | R6 | AMBIGUOUS tracking state auto-confirms the largest face (`reacquire_confirm_frames=1`). | P1 | `:3724-3727`, `:3281` | PR #9 review P1 (explicit host confirmation) |
-| R7 | Auto-live every night including Tuesday and exception dates; device-local time. | P1 | `:180-205` | AGENTS.md §8 |
+| R7 | Auto-live every night including Tuesday and exception dates; device-local time. *Owner keeps the 9 PM–2 AM window (2026-12-05). M2 keeps today's every-night behavior as the default and makes weekdays, exceptions and the time zone explicit.* | P1 | `:180-205` | AGENTS.md §8 |
 | R8 | ASR filter discards real speech ("thank you", "yeah", "bye", "okay", "um", anything with `www.`/`https://`) and strips "(Laughter)". Only filtered text is stored and it is pruned at 24 h. | P1 (creative provenance) | `box2_captions.py:63-110, :232` | P1 creative-capture requirement |
 | R9 | Saved clips are retained indefinitely with no consent linkage. The ring records standby and exterior footage for 12 h. | P1 | §5 | AGENTS.md §6 retention |
-| R10 | Spotify Free into Twitch with ad interception, a post-start "DMCA shield", and Apple/Spotify preview clips as broadcast music. | P1 (legal / terms) | `box2_radio.py:2-7, :74-116`; `sync_yurrmom_previews.py` | Issue #10 (no platform ad replacement, no artificial royalties) |
+| R10 | Spotify Free into Twitch with ad interception, a post-start "DMCA shield", and Apple/Spotify preview clips as broadcast music. *Owner has Spotify Premium (2026-12-05): ad interception becomes moot once playback moves to Premium. Broadcast rights remain: Twitch prohibits radio-style broadcasts of unowned, unlicensed recorded music, and Spotify licenses personal, non-commercial use (§15.1).* | P1 (legal / terms) | `box2_radio.py:2-7, :74-116`; `sync_yurrmom_previews.py` | Issue #10 (no platform ad replacement, no artificial royalties) |
 | R11 | Service writes camera AI/ISP config at every start. | P2 | `:400-431` | "No firmware/config edits" (operational surprise) |
 | R12 | Subnet-wide ping sweep on restart whenever the last-known NVR address fails. | P2 | `:312-325` | PR #9 review ("no auto-discovery/scanning") |
 | R13 | NVR TLS verification disabled; cleartext FLV token on LAN. | P2 | `:328-333, :462` | AGENTS.md §6 |
@@ -252,7 +254,7 @@ Preset 17 is recalled with a settle pass (`:3575`), and focus is left to camera 
 | R18 | Clips come from the overlay composite. There is no clean performance master and recording rights are implicit. | P1 | §9.4 | Issue #10 (clean capture, explicit recording rights) |
 | R19 | Historical owner transcripts exposed an NVR account credential (Issue #2). Whether it was rotated is unknown. | P1 | Issue #2 comments | AGENTS.md §6 |
 
-**Operational note.** I did not stop, restart or reconfigure anything. If the owner wants interim risk reduction before implementation, the existing CLI provides `box2_stream.py privacy` (forces standby for all hours) or `box2_stream.py off` (stops the stream and ring). Both are owner decisions (§13). Neither stops NVR, SD or cloud recording.
+**Operational note.** I did not stop, restart or reconfigure anything. If the owner wants interim risk reduction before implementation, the existing CLI provides `box2_stream.py privacy` (forces standby for all hours) or `box2_stream.py off` (stops the stream and ring). Both are owner decisions (§13). Neither stops NVR, SD or cloud recording. *2026-12-05: the owner chose to keep current behavior; nothing was changed.*
 
 ---
 
@@ -366,6 +368,7 @@ Target, from the owner requirement: a spontaneous stage riff is automatically tr
 | Scene compositor (clean vs interactive) | **Low** | Single composite; no clean master |
 | Graphics and effects engine (`!nuts`, chat bubbles, collision avoidance) | **Low** | Overlays are bespoke classes; no effect registry or layout reservation for face and captions. CPU budget unmeasured. |
 | Twitch chat command gateway (subs/mods, rate limits, audit, emergency disable) | **None** | No chat, EventSub or Helix integration. Greenfield, and it must verify roles from trusted platform events. |
+| Chat music vote (owner request 2026-12-05) | **Low–Medium** | Playback control already exists: the go-librespot Spotify Connect speaker exposes a loopback REST API, and `box2_radio.py` wraps `/player/next` and `/player/add_to_queue` (its docstring anticipates a "Chat DJ"). Missing: the chat gateway, vote engine, on-screen tally and a cleared catalog. |
 | Ad and programming scheduler (rights, windows, caps, disclosure) | **Low** | Ads directory and interval timer only; no rights metadata, caps or disclosure |
 | Comedian promotion with verified show metadata | **None** | Needs the booking snapshot and verified ticket metadata; no invented dates |
 | Audio mixer with authority and ducking | **Medium** | Solid mixer and authority checks; needs separated speech/music stems and clean capture |
@@ -377,6 +380,8 @@ Target, from the owner requirement: a spontaneous stage riff is automatically tr
 ---
 
 ## 13. Proposed implementation milestones (cumulative, prioritized)
+
+**Recommended order after the 2026-12-05 owner decisions:** M0 → M1 → M2 → **MV** → M3 → M4 → M5 → M6 → M7 → M8 → M9 → M10 → M11. MV does not depend on M3 or M4, so it can move if the owner prefers.
 
 Each milestone keeps all prior behavior that the owner chooses to keep. It must pass its acceptance tests in CI with dependencies installed (0 skipped) and in a sandbox before any device step, and it needs explicit owner authorization for any production change.
 
@@ -392,14 +397,26 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 
 **M2 — Privacy and authorization kernel (P0).**
 - Replace synthetic consent with explicit operator modes and **separate authorities**: `broadcast_output`, `room_capture`, `local_recording`, `asr`, `exterior_camera`. Each defaults to fail-closed.
+- Model the nightly 21:00–02:00 live stage as the owner's standing, logged authorization (owner decision 2026-12-05), not as a fabricated performer booking with invented consent flags. Booked performers' consents (M7) layer on top, and a private booking always overrides to private.
 - `PRIVATE` stops acquisition of room audio and video, not just gating.
 - Add a human-acknowledged NVR/SD/cloud gate, logged with a timestamp. It is an acknowledgment, not claimed control.
-- Turn the exterior camera off by default.
-- Schedule in America/New_York with Tuesday and date exceptions, DST-safe.
+- Keep the exterior camera on by default (owner decision 2026-12-05), as its own authority so that a mode or a private booking can switch it independently.
+- Schedule in America/New_York, DST-safe. The default keeps today's every-night 21:00–02:00 window (owner decision 2026-12-05); Tuesday and date exceptions become configurable rather than changed silently.
 - AMBIGUOUS requires operator selection.
 - Config can no longer hot-enable privacy-weakening options without an audit entry.
 
 *Acceptance:* counted mock source and sink show **0 reads/writes** in private; revocation mid-set; restart, fault and reboot never resume room capture; Tuesday/DST/exception tests; ambiguous reacquisition denied.
+
+**MV — Chat music vote (owner request 2026-12-05).** A narrow first slice of the M9 chat gateway.
+- **When it applies:** only while music is the active programming (standby, breaks, after-hours). During a performer's set, votes pause and nothing changes the audio (Issue #10: protect active sets; chat never overrides consent).
+- **Skip:** `!skip` passes when skip votes exceed half of the *active chatters*, with at least 2 votes, inside a 60-second window. Active chatters are unique, non-bot accounts that sent a message in the last 10 minutes. At most one skip per song, with a cooldown. Defaults are configurable (decision 14).
+- **Choose the next song:** during each song the overlay shows 3 candidates from the allowlisted catalog. Chat votes `!1`, `!2` or `!3`, and the most votes plays next. A tie goes to the earliest leader; no votes means the normal rotation continues. An optional `!request <title>` matches only the allowlisted catalog.
+- **Fairness and control:** one vote per account per round. Roles come from Twitch-supplied badges, never from message text. Moderators can veto or force-skip. The owner has a kill switch (config plus CLI). Rate limits and an audit log of each round, with configurable retention.
+- **Honest display:** the on-screen tally shows the real count against the real threshold (e.g. "Skip 3/5"), never invented numbers (AGENTS.md).
+- **Playback adapters:** (a) a local cleared catalog: owned masters, YurrMom.com tracks, Suno output under a plan that grants commercial use, licensed stream-safe libraries (recommended). (b) Spotify Premium through the existing go-librespot speaker (`send_librespot_command` → `/player/next`, `queue_librespot_uri` → `/player/add_to_queue`), limited to tracks on an owner-confirmed allowlist and subject to the terms note in §15.1. Premium Individual plays on one device at a time, so a separate account for the stream keeps the owner's own listening from stopping the broadcast music.
+- **Needs:** a Twitch bot account and token (decision 8), the catalog choice (decision 13), and the vote rules (decision 14).
+
+*Acceptance:* simulated chat with no Twitch connection covers majority math, quorum, one vote per account, de-duplication, role claims in message text ignored, votes ignored during a set, moderator veto, kill switch, and an on-screen tally that matches the ledger. A mock player receives exactly one `next` or `queue` call per decided round. Then a dry run against a local mock player. Production enablement needs separate owner authorization.
 
 **M3 — Delivery observability and recording continuity (fix #1).**
 - Independent ring recorder and publisher.
@@ -440,7 +457,7 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 - Measured Jetson headroom, or a compositing offload plan.
 
 **M9 — Audience interaction.**
-- Twitch chat/EventSub gateway with **roles verified from trusted platform events**.
+- Twitch chat/EventSub gateway with **roles verified from trusted platform events** (generalizing the MV slice).
 - Allowlisted scene, preset and licensed-music commands; rate limits, cooldowns, queues, votes and dedupe; moderation, opt-out, expiry, safe text; audit; emergency disable.
 - Chat bubbles placed to avoid the face, captions and critical graphics.
 - `!nuts` implemented through the effect registry with intensity, duration, cooldown and no flashing hazards.
@@ -473,18 +490,31 @@ Each milestone keeps all prior behavior that the owner chooses to keep. It must 
 
 ## 15. Decisions requiring owner authorization
 
-1. **Interim production posture (urgent).** Keep the current nightly auto-live stage with synthetic consent (owner-only use, written acknowledgment that no guests may perform)? Or force `privacy` standby or `off` until M2 ships? I have changed nothing.
-2. **Exterior parking-lot camera** on the public stream: keep, disable by default, or allow only in specific modes?
-3. **Music and terms:** Spotify Free into Twitch, ad interception, the "DMCA shield", and Apple/Spotify preview clips as broadcast music. Continue, replace with owned local masters only, or suspend?
+1. *(Answered 2026-12-05, §15.1.)* **Interim production posture (urgent).** Keep the current nightly auto-live stage with synthetic consent (owner-only use, written acknowledgment that no guests may perform)? Or force `privacy` standby or `off` until M2 ships? I have changed nothing.
+2. *(Answered 2026-12-05, §15.1.)* **Exterior parking-lot camera** on the public stream: keep, disable by default, or allow only in specific modes?
+3. *(Partly answered 2026-12-05, §15.1; the source question continues as decision 13.)* **Music and terms:** Spotify Free into Twitch, ad interception, the "DMCA shield", and Apple/Spotify preview clips as broadcast music. Continue, replace with owned local masters only, or suspend?
 4. **Retention policy:** ring hours, saved clips, raw and filtered transcripts, telemetry, and owner-only riff archives.
 5. **Recording authority for owner-only private rehearsals** (the creative workflow) vs guest sessions.
 6. **Camera config writes at service start** (`aiTrack`, ISP): allow, or move them to a one-time manual step?
 7. **NVR discovery:** replace the subnet sweep with a pinned address or DHCP reservation?
-8. **Twitch API credential** (owner-provisioned) for `public_live_confirmed` delivery observability: authorize or not.
+8. **Twitch API credential** (owner-provisioned) for `public_live_confirmed` delivery observability: authorize or not. Chat voting (MV) also needs an owner-created Twitch bot account with chat-read scope (plus send-message, if the bot should announce votes).
 9. **Identifier cleanup:** remove the LAN address and MAC going forward only, or also rewrite history on the feature branch? A history rewrite needs explicit approval.
 10. **Branch strategy:** split PR #9 into (a) the `stage_director` library and (b) a production service PR? Path to review, merge and deploy PR #1/#5 as the booking source of truth?
 11. **Credential hygiene:** confirm rotation of the NVR account exposed in earlier transcripts (Issue #2), and of any stream key ever pasted in chats.
-12. **Implementation authorization:** approve M0 → M1 → M2 (and the M3/M4 order) before any code change.
+12. **Implementation authorization:** approve M0 → M1 → M2 (and the M3/M4 order) before any code change. *Still open after 2026-12-05.*
+13. **Music source for the chat vote:** (a) a local cleared catalog only (recommended); (b) Spotify Premium limited to an owner-confirmed cleared allowlist, accepting the Spotify-terms risk; or (c) Spotify Premium unrestricted (not recommended: Twitch lists channel suspension for radio-style broadcasts). The Apple/Spotify preview-clip catalog and the "DMCA shield" follow the same choice.
+14. **Vote rules:** confirm or change the MV defaults: who counts as "people in chat" (active chatters in the last 10 minutes, or everyone connected, which lurkers make hard to reach), the quorum, the window, the cooldown, and whether subscribers or moderators get anything beyond the moderator veto.
+15. **Private guests and the parking-lot feed:** while a private booking's arrival window is active, keep the feed, swap in house programming, or delay it? The canon promises that BOX2 transmissions will not reveal a private guest's presence. Not needed until private guests are booked.
+
+### 15.1 Owner decisions recorded 2026-12-05
+
+| # | Decision | Production change | Consequences recorded |
+| --- | --- | --- | --- |
+| 1 | **Keep the nightly 9 PM–2 AM live stage running.** | None (the current behavior continues) | Until M2, anyone on stage from 9 PM to 2 AM goes live, is face-tracked, is recorded to the SSD ring and is captioned. No private option exists in that window, so a performer who wants privacy cannot use it yet. Tuesday also goes live under the current code. M2 keeps the window as an explicit owner authorization (§13). |
+| 2 | **Keep the parking-lot camera on.** The owner's rationale: the lot is the psychological entry point. Performers arrive through it, and the audience sees a performer arrive. | None | Consistent with Issue #10 ("preserve … parking-lot overlays"). R3 re-rated from P0 to P1. Residual: a private guest's arrival would be shown, and neighbors' areas are in frame (decision 15). |
+| 3 | **Spotify Premium is available. Chat should choose what plays by voting, and skip a song when a majority of chat votes for it.** | None yet | Premium ends the ad-interception problem, because there are no ads to replace. It does not grant broadcast rights. Twitch's Music Guidelines prohibit radio-style broadcasts of recorded music without a live visual performance unless you own the rights and have Twitch's prior written authorization, and they list channel suspension as a penalty. Spotify's terms grant personal, non-commercial use. A chat-voted jukebox during standby is the radio-style case, so the track list decides the risk, not the subscription. Issue #10 already calls for "licensed music selection". Planned as milestone MV (§13); open questions are decisions 13 and 14. |
+
+Sources consulted for decision 3: [Twitch Music Guidelines](https://legal.twitch.com/legal/music/), [Twitch reporting process for participating music rights holders](https://legal.twitch.com/legal/dmca-guidelines/music-reporting-process), [Spotify Terms of Use](https://www.spotify.com/legal/end-user-agreement/). Check the current versions before relying on penalty details.
 
 ---
 
