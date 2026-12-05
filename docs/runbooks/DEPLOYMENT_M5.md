@@ -176,7 +176,12 @@ transitions. Then the M5 checks below. The command reference is `OWNER_COMMANDS.
     7. Run `box2-stream transcript last`. It shows the sentence, or `unavailable` if the model is missing.
     8. Run `box2-stream export last --no-media`, then `box2-stream verify-export <the printed folder>`.
        It prints `OK`.
-    9. Run `box2-stream sessions delete <ID> --confirm <ID>` if you do not want to keep the drill.
+    9. Run `box2-stream save last --title "drill"`, then
+       `box2-stream acceptance-report --out ~/m5-acceptance.md`. Rows A1–A7 should read `PASS`. A4 reads
+       `NOT RUN` until the speech model is installed (step 11). The file holds no titles or transcript
+       text; attach it to the acceptance record.
+    10. Run `box2-stream sessions delete <ID> --confirm <ID>` if you do not want to keep the drill. Do
+        this only after the report.
 
     **Stop and roll back** if any room picture or sound reaches Twitch during step 2.
 

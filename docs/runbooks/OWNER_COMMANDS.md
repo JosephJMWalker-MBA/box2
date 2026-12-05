@@ -539,6 +539,21 @@ box2-stream capture-selftest --asr
 Also loads the speech model from disk, never from the network. If that check fails, the model is
 missing; see section 12.
 
+<!-- verify: syntax -->
+```bash
+box2-stream acceptance-report --out ~/m5-acceptance.md
+```
+After the private rehearsal drill, this writes the evidence for the M5 acceptance record. It reads the
+session ledger read-only and changes nothing.
+
+- It checks that a private rehearsal finished with media, was saved, and has a transcript. It checks that
+  every recorded segment still matches its hash, that there is no capture gap, and that each export
+  folder verifies. It also lists which drill commands are in the audit log.
+- Each line is `PASS`, `FAIL` or `NOT RUN`, and `NOT RUN` says what to do first. The command exits 1 if
+  any line is `FAIL`.
+- It never includes titles, notes, guest names or transcript text, so you can share the file.
+- `--no-hash` skips hashing the media, which is faster. `--json` gives machine-readable output.
+
 ## 12. When something goes wrong
 
 | What you see | What it means | What to do |

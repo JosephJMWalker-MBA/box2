@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -37,16 +38,17 @@ if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
 try:
+    import box2_acceptance
     import box2_archive
     import box2_control
     import box2_sessions
     import box2_transcribe
 except ImportError:  # pragma: no cover
-    from tools.jetson import box2_archive, box2_control, box2_sessions, box2_transcribe  # type: ignore
+    from tools.jetson import box2_acceptance, box2_archive, box2_control, box2_sessions, box2_transcribe  # type: ignore
 
 COMMANDS = ("rehearse", "finish", "cancel", "save", "record", "restore-standby", "session", "sessions",
             "transcript", "transcribe", "search", "highlight", "highlights", "export", "verify-export",
-            "preserve", "import-clips", "capture-selftest")
+            "preserve", "import-clips", "capture-selftest", "acceptance-report")
 CommandError = box2_control.CommandError
 
 
@@ -229,6 +231,25 @@ def _dispatch(argv: List[str], c: "box2_control.Control") -> int:
         c.audit("export", session_id=sid, media=not a.no_media, zip=a.zip)
         print(f"Exported {sid} to {out} (format {box2_archive.EXPORT_FORMAT} v{box2_archive.EXPORT_VERSION}).")
         return 0
+    if cmd == "acceptance-report":
+        p = _Parser(prog="box2-stream acceptance-report", add_help=False)
+        p.add_argument("--json", action="store_true")
+        p.add_argument("--no-hash", action="store_true")
+        p.add_argument("--limit", type=int, default=10)
+        p.add_argument("--out", default="")
+        a = p.parse_args(rest)
+        report = box2_acceptance.collect(c.paths, c.cfg, verify_hashes=not a.no_hash, limit=max(1, min(a.limit, 100)))
+        text = json.dumps(report, indent=1) if a.json else box2_acceptance.render(report)
+        if a.out:
+            out = Path(a.out).expanduser()
+            if out.exists():
+                raise CommandError(f"{out} exists; choose a new file name.")
+            out.write_text(text)
+            os.chmod(out, 0o600)
+            print(f"Report written to {out} (mode 600).")
+        else:
+            print(text, end="")
+        return box2_acceptance.worst(report)
     if cmd == "verify-export":
         if len(rest) != 1:
             raise CommandError("usage: box2-stream verify-export FOLDER")
