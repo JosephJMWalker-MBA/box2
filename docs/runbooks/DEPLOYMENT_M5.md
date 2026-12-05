@@ -52,7 +52,7 @@ The command runs these steps in order and prints each step's result as it goes:
 |---|---|---|
 | 1 guards | refuses as root, during show hours, or if a folder would overlap production | nothing |
 | 2 snapshot | SHA-256 of every file in `~/box2-stream` and `~/stage-director`, the unit file, and `systemctl --user show box2-stream.service` | nothing |
-| 3 backup | `.tar.gz` of `~/box2-stream`, `~/stage-director`, the unit and the go-librespot settings. Recordings are excluded and left in place. | `~/box2-stage-evidence-<UTC>/private/` (mode 700; the archive is mode 600) |
+| 3 backup | `.tar.gz` of `~/box2-stream`, `~/stage-director`, the unit and the go-librespot settings. Recordings and media are excluded and left in place. | `~/box2-stage-evidence-<UTC>/private/` (mode 700; the archive is mode 600) |
 | 4 m0 | the M0 read-only evidence capture (`docs/runbooks/M0_EVIDENCE_CAPTURE.md`) | inside the evidence folder |
 | 5 stage | `install_service.sh --prefix ~/box2-staging-<UTC> --no-systemd` | `~/box2-staging-<UTC>/box2-stream/` only |
 | 6 preflight | the **new** code checks the **production** settings (read-only) | nothing in production |

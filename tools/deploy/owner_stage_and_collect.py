@@ -58,9 +58,12 @@ M0_CAPTURE = REPO / "tools" / "m0" / "m0_capture.py"
 UNIT_NAME = "box2-stream.service"
 VIEWS = ("private", "private-rehearsal", "privacy", "stage")
 STAGED_READONLY = ("preflight", "mode", "dry-run", "capture-selftest")
-# Written by the running service (or by the owner's own commands) while this runs: watched, not required equal.
-WATCHED = {"state.json", "status.json", "capture_status.json", "audit.jsonl", ".state.lock"}
-SKIP_DIRS = {"__pycache__", "sessions", "clips"}        # recordings fall back into these when there is no SSD
+# Written by the running service or by the owner's own commands (theme, joke, mode commands) while this runs:
+# listed when they change, not required to be equal. This command never writes them (the sandbox test hashes all).
+WATCHED = {"state.json", "status.json", "capture_status.json", "audit.jsonl", ".state.lock", "ticker.json",
+           "jokes.json"}
+# Recordings and media fall back into these folders when there is no SSD: never hashed, copied or touched.
+SKIP_DIRS = {"__pycache__", "sessions", "clips", "music", "ads", "stage-beds"}
 SECRET_KEYS = ("password", "twitch_key", "stream_key", "token", "secret", "api_key", "apikey", "nvr_mac", "nvr_user")
 PASS, FAIL, BLOCKED, NOT_RUN = "PASS", "FAIL", "BLOCKED", "NOT RUN"
 

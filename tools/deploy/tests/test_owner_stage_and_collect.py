@@ -142,6 +142,21 @@ class AllowListTests(unittest.TestCase):
         for argv in bad:
             self.assertFalse(osc.allowed(argv, staged), argv)
 
+    def test_compare_separates_watched_files_from_differences(self):
+        f = {"sha256": "a", "bytes": 1, "mode": "0o600"}
+        g = {"sha256": "b", "bytes": 1, "mode": "0o600"}
+        svc = {"ActiveState": "active", "MainPID": "7", "NRestarts": "0", "ActiveEnterTimestamp": "t"}
+        before = {"prod": {"config.json": f, "ticker.json": f, "box2_stream.py": f}, "stage_director": {},
+                  "unit": "u", "service": svc}
+        after = {"prod": {"config.json": f, "ticker.json": g, "box2_stream.py": g, "new.py": f}, "stage_director": {},
+                 "unit": "v", "service": dict(svc, MainPID="8")}
+        d = osc.compare(before, after)
+        self.assertEqual(d["watched_changed"], ["prod/ticker.json"])
+        self.assertEqual(d["changed"], ["prod/box2_stream.py", "systemd unit"])
+        self.assertEqual(d["added"], ["prod/new.py"])
+        self.assertFalse(d["service_same"])
+        self.assertIsNone(osc.compare(dict(before, service=None), before)["service_same"])
+
     def test_show_window(self):
         from datetime import datetime
         for hm, inside in (("20:29", False), ("20:30", True), ("23:59", True), ("02:29", True), ("02:30", False),
