@@ -7,6 +7,10 @@ host. No development agent is needed.
 This runbook covers what software tests cannot show: the real camera, the real room, the real website.
 `docs/audit/ISSUE11_EVIDENCE_2026-12-06.md` lists what *was* verified offline, with dispositions.
 
+**Commissioning `a87ac5c` together with its successor `8705263`?** Use `COMMISSIONING_CHECKLIST.md`. It
+orders the steps of this runbook for both candidates, with two install gates and three rollback
+checkpoints, so that checks shared by both are run once.
+
 ## How to use this runbook
 
 - **Record each check** as `PASS`, `FAIL`, `BLOCKED` (a prerequisite or an authorization is missing) or
@@ -529,28 +533,32 @@ the `a87ac5c` commissioning above and does not interrupt it:
 - O1 onwards needs a newer revision installed, so it starts only after Stage C of `a87ac5c` has been signed
   off (or rolled back), with its own authorization.
 
-`REV` below is the exact commit named in the Issue #11 handoff comment for this work. Use the full 40-character
-hash and check it as in A1.
+The revision for this stage is `87052632a08c0b17bc0a5b72d8001b5e6d0c71fd` (`8705263`; GitHub Actions run 47612476167 passed; the owner accepted
+it as an offline checkpoint on 2026-12-06). Check the printed hash as in A1.
+
+`COMMISSIONING_CHECKLIST.md` puts this stage and the `a87ac5c` stages A–C into one sequence with two install
+gates and three rollback checkpoints, so that checks shared by both are run once. Follow the checklist; this
+section remains the detailed reference for each O step.
 
 **O0. Off-air previews on the Jetson (no authorization; read-only for production; any time).** This checks
 that the Jetson's own OpenCV draws each profile's titles and colours. No service, camera or stream is involved.
 
 ```bash
-git clone https://github.com/JosephJMWalker-MBA/box2.git ~/box2-oration-REV
-cd ~/box2-oration-REV && git checkout --detach REV && git log -1 --format='%H %s'
+git clone https://github.com/JosephJMWalker-MBA/box2.git ~/box2-issue11-8705263
+cd ~/box2-issue11-8705263 && git checkout --detach 87052632a08c0b17bc0a5b72d8001b5e6d0c71fd && git log -1 --format='%H %s'
 mkdir -p ~/box2-o0 && cd ~/box2-o0
-BOX2_HOME=~/box2-o0 python3 ~/box2-oration-REV/tools/jetson/box2_stream.py profile select scripture
-BOX2_HOME=~/box2-o0 python3 ~/box2-oration-REV/tools/jetson/box2_stream.py profile set book=John chapter=3 verses=16-21 translation=KJV
-BOX2_HOME=~/box2-o0 python3 ~/box2-oration-REV/tools/jetson/box2_stream.py profile preview --png ~/box2-o0/scripture.png
+BOX2_HOME=~/box2-o0 python3 ~/box2-issue11-8705263/tools/jetson/box2_stream.py profile select scripture
+BOX2_HOME=~/box2-o0 python3 ~/box2-issue11-8705263/tools/jetson/box2_stream.py profile set book=John chapter=3 verses=16-21 translation=KJV
+BOX2_HOME=~/box2-o0 python3 ~/box2-issue11-8705263/tools/jetson/box2_stream.py profile preview --png ~/box2-o0/scripture.png
 ```
 
 Expected: the printed preview says `SCRIPTURE READING`, `John 3:16-21 - KJV`, `Sound: silence, no sponsor
 breaks`, `Performer cues: off`, `Framing: still`. `scripture.png` shows a dark blue and gold header, ticker and
 lower third. Repeat with `literary`, `book_club`, `speech_practice`, `public_address` and `news` (fields in
-`PROGRAMMING_PROFILES.md`). Each looks different. Remove `~/box2-o0` and `~/box2-oration-REV` afterwards if you
+`PROGRAMMING_PROFILES.md`). Each looks different. Remove `~/box2-o0` and `~/box2-issue11-8705263` afterwards if you
 like. Production's `~/box2-stream` is not read or written.
 
-**O1. Install (AUTHORIZATION: install and restart, outside show hours).** Install `REV` as in Stage C. Then:
+**O1. Install (AUTHORIZATION: install and restart, outside show hours).** Install `8705263` as in Stage C (checklist Gate 2). Then:
 
 ```bash
 box2-stream preflight

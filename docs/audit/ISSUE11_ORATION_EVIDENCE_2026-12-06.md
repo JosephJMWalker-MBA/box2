@@ -12,7 +12,13 @@ comments 7449466473 and 7449483546).
 | `25b5e52` | O3b | Director Console card and website controls |
 | `72ed38a` | O2 | a live program in the stream service |
 | `c603070` | O4 | reading practice, alignment and exports |
-| the commit that adds this file | O5 | previews, fixtures, runbook and this evidence |
+| `8705263` | O5 | previews, fixtures, runbook and this evidence |
+
+**Status (2026-12-06).** The owner accepted `87052632a08c0b17bc0a5b72d8001b5e6d0c71fd` as the **offline**
+checkpoint for this work (CI run 47612476167, success). That acceptance covers the offline implementation and
+the offline checks below. It is not physical acceptance: every physical and production check (OP0–OP6) is
+still `NOT RUN` or `BLOCKED`. New feature development is frozen until commissioning is done. The combined
+owner procedure for the `a87ac5c` candidate and this one is `docs/runbooks/COMMISSIONING_CHECKLIST.md`.
 
 **What was not done.**
 
@@ -78,7 +84,7 @@ service, and invented metadata (`tools/jetson/tests/fixtures/program_previews.js
 | OE8 | Sessions, CLI, console, install and O3 suites after O4 | `python3 -m unittest tests.test_o4_reading tests.test_m5_console tests.test_m5_sessions tests.test_m5_cli tests.test_owner_commands_doc tests.test_m1_install tests.test_o3_program_control` | `Ran 128 tests`, `OK` | **PASS** |
 | OE9 | A live reading in the running stream service | O2 `ServiceTests.test_a_live_reading_in_the_running_service` (a real `DirectorStream` on the M2 rig) | passes. On the public stage: `scripture` presentation, music cap 0, no performer cues, still framing, and no private note in the service stats. When the room leaves the stage: the program ends, cues return, `program_end` is audited `by: stream service`, and no private note is in the audit | **PASS** (inside OE1) |
 | OE11 | The console's Reading practice card and export options at phone size | Playwright, 390×844, a seeded session with a source text attached | the card shows the program details (the private note labelled), the spoken / source / aligned layers, the feedback, the timed lines and "not heard" lines, and the paste box. The export form shows three tick boxes, with only media ticked by default. | **PASS** |
-| OE10 | CI on the pushed head | GitHub Actions "BOX2 Python tests" | checked after the push and reported in the Issue #11 handoff (this file cannot name its own run) | **NOT RUN** at the time of writing |
+| OE10 | CI on the pushed head `87052632a08c0b17bc0a5b72d8001b5e6d0c71fd` | GitHub Actions "BOX2 Python tests" | run 47612476167, conclusion `success`; independently confirmed by the owner | **PASS** |
 
 ### Physical and production (owner-run, `ISSUE11_PHYSICAL_VALIDATION.md` Stage O)
 
@@ -116,6 +122,17 @@ service, and invented metadata (`tools/jetson/tests/fixtures/program_previews.js
   review waits for Issue #12, as the owner asked.
 - **Camera roles are inert.** `camera_preset_roles` is empty by default, so every program uses the stage
   preset until the owner maps a preset verified with the read-only probe.
+
+## Known issue found during commissioning planning (not fixed: feature freeze)
+
+- **K1. The console's on-air banner overstates standby.** `ConsoleApp.status_payload` in
+  `tools/jetson/box2_console.py` shows "ON AIR: stage camera and microphone (PUBLIC)" whenever room video *or*
+  room audio is on air. In standby the wall-sign room camera is on air with no room audio, so the console
+  banner claims the microphone is live when it is not. The authority's own `on_air` text ("room camera (wall
+  sign), house programming") and the stream itself are correct. The defect is already in `ab97b31` (deployed),
+  `a87ac5c` and `8705263`; it overstates rather than hides what is public. A defect-only fix is offered as a
+  separate candidate, if the owner approves an exception to the freeze. Until then, in standby, trust Twitch,
+  the console's **Room and schedule** card's mode, or the `on_air` line of `box2-stream mode`.
 
 ## Rollback
 
