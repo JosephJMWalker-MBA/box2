@@ -519,6 +519,126 @@ Set up as in `OWNER_COMMANDS.md`, "Twitch chat commands". Then, in #cantonrefine
 
 ---
 
+## Stage O. Programming profiles: readings, talks and news (incremental)
+
+This stage checks the Oration and Programming Profiles work (`PROGRAMMING_PROFILES.md`). It is separate from
+the `a87ac5c` commissioning above and does not interrupt it:
+
+- O0 runs in its own folder and its own scratch home, so it touches neither production nor the `a87ac5c`
+  staged copy;
+- O1 onwards needs a newer revision installed, so it starts only after Stage C of `a87ac5c` has been signed
+  off (or rolled back), with its own authorization.
+
+`REV` below is the exact commit named in the Issue #11 handoff comment for this work. Use the full 40-character
+hash and check it as in A1.
+
+**O0. Off-air previews on the Jetson (no authorization; read-only for production; any time).** This checks
+that the Jetson's own OpenCV draws each profile's titles and colours. No service, camera or stream is involved.
+
+```bash
+git clone https://github.com/JosephJMWalker-MBA/box2.git ~/box2-oration-REV
+cd ~/box2-oration-REV && git checkout --detach REV && git log -1 --format='%H %s'
+mkdir -p ~/box2-o0 && cd ~/box2-o0
+BOX2_HOME=~/box2-o0 python3 ~/box2-oration-REV/tools/jetson/box2_stream.py profile select scripture
+BOX2_HOME=~/box2-o0 python3 ~/box2-oration-REV/tools/jetson/box2_stream.py profile set book=John chapter=3 verses=16-21 translation=KJV
+BOX2_HOME=~/box2-o0 python3 ~/box2-oration-REV/tools/jetson/box2_stream.py profile preview --png ~/box2-o0/scripture.png
+```
+
+Expected: the printed preview says `SCRIPTURE READING`, `John 3:16-21 - KJV`, `Sound: silence, no sponsor
+breaks`, `Performer cues: off`, `Framing: still`. `scripture.png` shows a dark blue and gold header, ticker and
+lower third. Repeat with `literary`, `book_club`, `speech_practice`, `public_address` and `news` (fields in
+`PROGRAMMING_PROFILES.md`). Each looks different. Remove `~/box2-o0` and `~/box2-oration-REV` afterwards if you
+like. Production's `~/box2-stream` is not read or written.
+
+**O1. Install (AUTHORIZATION: install and restart, outside show hours).** Install `REV` as in Stage C. Then:
+
+```bash
+box2-stream preflight
+box2-stream profile list
+```
+
+Expected: `INFO profiles 7 available (standup, book_club, …); default standup; camera roles: none`. Standby
+on Twitch looks exactly as before, and the next show night is the comedy show as before (stand-up is the
+default). **Rollback:** reinstall the previous revision as in Stage C.
+
+**O2. Private practice in the room (no public output; outside show hours; you in the room).**
+
+```bash
+box2-stream profile select speech_practice
+box2-stream profile set topic="Test talk" target_minutes=2
+box2-stream profile begin private --minutes 5
+```
+
+Speak for about two minutes, reading from a printed page. Then:
+
+```bash
+box2-stream profile end
+box2-stream reading last attach ~/page.txt
+box2-stream reading last feedback
+box2-stream reading last aligned
+```
+
+Expected:
+
+- Twitch (watched on a phone) shows house programming the whole time, with nothing about a program or a
+  rehearsal;
+- the session is kept, and its transcript is present;
+- the feedback gives pace, pauses, filler words and coverage of the page;
+- `aligned` times the lines you read and marks lines you skipped as not heard;
+- on the Director Console the session page has a **Reading practice** card;
+- `box2-stream audit` shows `program_begin` and `program_end` and no text you typed.
+
+**O3. A public program (AUTHORIZATION: a public test window or a show night you choose).**
+
+```bash
+box2-stream profile select literary
+box2-stream profile set work_title="Test Reading" author="Owner" rights=own_work
+box2-stream profile begin public --rehearsal-minutes 10
+```
+
+Read aloud for a few minutes. Check on Twitch:
+
+- the `LITERARY READING` badge, the burgundy and copper colours, the work in the lower third and ticker;
+- no music under the voice and no sponsor break;
+- no light or chime cue, and no automatic set timer;
+- one steady shot: no optical zoom and no cut to a close-up;
+- captions only if captions are already authorized and on.
+
+Then:
+
+```bash
+box2-stream restore-standby
+```
+
+Expected: within about a second the program's titles leave Twitch and standby returns. `box2-stream profile
+show` says no program is live, and `box2-stream audit` shows `program_end`.
+
+**O4. News sound level (optional; AUTHORIZATION for the configuration change and the restart).** During an
+authorized public test with the `news` profile, listen to the quiet bed. If it is too loud or too quiet, change
+`program_restrained_music_gain` (default `0.05`, at most `0.25`) and restart outside show hours.
+
+**O5. Website controls (AUTHORIZATION: needs the website link, stages L1–L5).** Grant `profile.manage` to the
+website admin (`PROGRAMMING_PROFILES.md`, section 8). Choose, describe, begin and end a program from the
+Director page. Expected:
+
+- the page shows the program's label only;
+- private notes cannot be typed there;
+- beginning a public program asks for confirmation and needs the public-stage grant;
+- `box2-stream gateway revoke 'website:*'` stops it.
+
+**O6. A camera role (optional; AUTHORIZATION: configuration, restart and a preset recall in a public
+test).** Only after A3 lists a preset you have checked for a lectern or reading position:
+
+- set `"camera_preset_roles": {"lectern": N}` (never 17 or 18; the program refuses them);
+- set `"programming": {"profiles": {"scripture": {"camera": {"preset_role": "lectern"}}}}`;
+- run a public scripture program and confirm the camera recalls preset `N` once, at the start;
+- remove the role to go back to the stage preset.
+
+**Rollback for every O step:** `box2-stream profile end --then standby` or `box2-stream restore-standby`
+ends a program at once. Reinstalling the previous revision (Stage C) removes the feature.
+
+---
+
 ## Staged acceptance plan (summary)
 
 | Stage | What | Authorization | Depends on | Status |
@@ -535,6 +655,11 @@ Set up as in `OWNER_COMMANDS.md`, "Twitch chat commands". Then, in #cantonrefine
 | T | stage manager in a real set (fake cues) | **yes** (public test) or a show night | C | NOT RUN |
 | P5 | physical spotlight and chime | **yes** (each switch-on, each restart) | A3, C | NOT RUN |
 | TW | Twitch chat | **yes** (token, outbound) | C | NOT RUN |
+| O0 | programming-profile previews on the Jetson, in a scratch folder | none (read-only for production) | — | NOT RUN |
+| O1 | install the programming-profiles revision | **yes** (install, restart) | C signed off, O0 | NOT RUN |
+| O2 | private practice and reading feedback in the room | none beyond running a private rehearsal yourself | O1 | NOT RUN |
+| O3 | a public reading on Twitch, then standby | **yes** (public test) or a show night | O1 | NOT RUN |
+| O4–O6 | news bed level, website controls, camera role | **yes** (configuration, link, restart, preset recall) | O3, L1–L5, A3 | NOT RUN |
 
 ## Results (copy and fill in)
 
@@ -551,6 +676,11 @@ Set up as in `OWNER_COMMANDS.md`, "Twitch chat commands". Then, in #cantonrefine
 | T1–T10 | | NOT RUN | |
 | P5.1–P5.4 | | NOT RUN | |
 | TW1–TW5 | | NOT RUN | |
+| O0 (each profile previewed) | | NOT RUN | |
+| O1 | | NOT RUN | |
+| O2 | | NOT RUN | |
+| O3 | | NOT RUN | |
+| O4–O6 | | NOT RUN | |
 
 ---
 

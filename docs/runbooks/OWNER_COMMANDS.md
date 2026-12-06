@@ -62,6 +62,8 @@ echo "alias box2-stream='python3 ~/box2-stream/box2_stream.py'" >> ~/.bashrc && 
 | find a line | `box2-stream search airline food` |
 | take a session off the device | `box2-stream export ID --zip` |
 | keep the last half hour of the broadcast | `box2-stream preserve 30` |
+| prepare a reading, talk or news program | `box2-stream profile select scripture` (`PROGRAMMING_PROFILES.md`) |
+| compare a recording with the text you read | `box2-stream reading ID feedback` (`PROGRAMMING_PROFILES.md`) |
 
 `ID` is a session id such as `20261205-214501-pr-3f9a`. Instead of the full id you can type any part of
 it that matches only one session (`3f9a`), or `last` for the newest session with something recorded in it.
@@ -383,6 +385,9 @@ box2-stream verify-export ~/box2-exports/20261205-214501-pr-3f9a
 - An earlier export is never overwritten: the next export of the same session is named `<ID>-2`.
 - Without `--dest` the folder goes next to the sessions folder: `/mnt/ssd/box2-exports` on the Jetson.
 - `verify-export` checks every file again.
+- A program session's export also has its practice feedback. A text you attached for reading practice, and
+  the program's private notes, are added only with `--include-reference` and `--include-private`
+  (`PROGRAMMING_PROFILES.md`, section 7).
 
 The format is described in `docs/design/SESSION_EXPORT_FORMAT.md`. Any program can read it, and BOX2 is
 not needed to open it.
@@ -636,6 +641,14 @@ air:
 ```bash
 box2-stream message preview --phase live --performer "Sample Comic" --png ~/preview-live.png
 ```
+
+### Programs: readings, talks and news (programming profiles)
+
+Stand-up is the default and the nightly show is unchanged. For a Scripture or literary reading, a book club,
+speech practice, a public address or news, choose a profile, type its details, preview it, then practise it
+privately or put it on air. The program has its own badge, colours, ticker, quiet sound and still camera, and
+it never changes whether the room is on air. Everything is on its own page, `PROGRAMMING_PROFILES.md`, which
+is checked the same way as this one.
 
 ### The stage manager: line-up, set timer and performer cues
 
@@ -984,6 +997,8 @@ records. The service does the same by itself once an hour. Saved and finished se
 | Service | `systemctl --user status box2-stream.service` |
 | Tonight's line-up from the website | `~/box2-stream/lineup.json` (mode 600) |
 | Twitch chat token | `~/box2-stream/twitch_token` (mode 600; you create it) |
+| Program draft and live program | `~/box2-stream/program.json` (mode 600) |
+| A text attached for reading practice | the session's folder, `media/reading/` (owner-only) |
 
 **Settings and their defaults:**
 

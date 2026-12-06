@@ -2,7 +2,7 @@
 
     box2-stream message list
     box2-stream message add TEXT --hours N [--phase all|house|live|between] [--from "YYYY-MM-DD HH:MM"]
-                                           [--until "YYYY-MM-DD HH:MM"] [--order N]
+                                           [--until "YYYY-MM-DD HH:MM"] [--order N] [--profile ID]
     box2-stream message remove ID
     box2-stream message preview [--phase house|live|between] [--performer NAME] [--next NAME] [--png FILE]
 
@@ -10,7 +10,8 @@ Every message expires (``--hours`` or ``--until``; at most 90 days). Times are s
 zone, America/New_York by default). ``house`` is what runs in standby and private alike, so a house message
 never reveals whether the room is in use. Text is checked before it is saved: printable characters, one line,
 at most 140 characters, links only to the allowed domains. Adding and removing go through the shared command
-gateway, the same path the website and the console use, and are audited without the text.
+gateway, the same path the website and the console use, and are audited without the text. ``--profile ID``
+writes a message for one programming profile: it runs only while that program is live on the public stage.
 """
 from __future__ import annotations
 
@@ -69,8 +70,11 @@ def main(argv: List[str], c: "box2_control.Control") -> int:
         p.add_argument("--from", dest="start", default="")
         p.add_argument("--until", default="")
         p.add_argument("--order", type=int)
+        p.add_argument("--profile", default="")
         a = p.parse_args(rest)
         args = {"text": a.text, "phase": a.phase}
+        if a.profile:
+            args["profile"] = a.profile
         if a.start:
             args["start_epoch"] = parse_local(a.start, tz)
         if a.until:

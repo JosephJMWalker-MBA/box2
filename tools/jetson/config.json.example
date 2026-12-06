@@ -71,5 +71,11 @@
   "live_captions_enabled": true,
   "stage_mic_enabled": true,
   "radio_control_enabled": true,
-  "chessheat_enabled": true
+  "chessheat_enabled": true,
+  "programming": {
+    "_comment": "Programming profiles (docs/runbooks/PROGRAMMING_PROFILES.md, section 9). Built-in: standup (the nightly default), scripture, literary, book_club, speech_practice, public_address, news. Add one with {\"my_id\": {\"extends\": \"literary\", \"label\": ..., \"badge\": ...}} or change a built-in by naming it. A profile never decides whether the room is on air.",
+    "profiles": {}
+  },
+  "camera_preset_roles": {},
+  "program_restrained_music_gain": 0.05
 }
