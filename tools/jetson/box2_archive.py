@@ -34,9 +34,10 @@ try:
     import box2_authority
     import box2_capture
     import box2_control
+    import box2_reading
     import box2_sessions
 except ImportError:  # pragma: no cover
-    from tools.jetson import box2_authority, box2_capture, box2_control, box2_sessions  # type: ignore
+    from tools.jetson import box2_authority, box2_capture, box2_control, box2_reading, box2_sessions  # type: ignore
 
 EXPORT_FORMAT = "box2-session-export"
 EXPORT_VERSION = 1
@@ -284,8 +285,27 @@ def import_saved_clips(control: "box2_control.Control", ffprobe: Optional[str] =
 
 
 # --------------------------------------------------------------------------- portable export
+def program_for_export(provenance: Dict[str, Any], include_private: bool = False) -> Dict[str, Any]:
+    """The session's program record for an export: private fields (notes, rights references) are withheld unless
+    the owner asks for them; every value stays labelled as entered by the operator."""
+    prog = provenance.get("program") if isinstance(provenance.get("program"), dict) else None
+    if not prog:
+        return provenance
+    meta = {}
+    for k, v in (prog.get("metadata") or {}).items():
+        public = bool((v or {}).get("public")) if isinstance(v, dict) else False
+        if public or include_private:
+            meta[k] = v
+        else:
+            meta[k] = {"value": None, "public": False, "withheld": "private field (export with private details)"}
+    return dict(provenance, program=dict(prog, metadata=meta))
+
+
 def export_session(store: "box2_sessions.SessionStore", session_id: str, dest_dir: os.PathLike,
-                   include_media: bool = True, make_zip: bool = False, exported_by: str = "owner") -> Path:
+                   include_media: bool = True, make_zip: bool = False, exported_by: str = "owner",
+                   include_reference: bool = False, include_private_program: bool = False) -> Path:
+    """``include_reference``: also the reading source text and its alignment (it may be protected text: off by
+    default). ``include_private_program``: the program's private fields (notes, rights references)."""
     s = store.require(session_id)
     if s["state"] in box2_sessions.ACTIVE_STATES:
         raise box2_control.CommandError("Finish the session before exporting it.")
@@ -326,6 +346,28 @@ def export_session(store: "box2_sessions.SessionStore", session_id: str, dest_di
             entry["file"] = f"media/{dst.name}"
         media.append(entry)
     caption_sources = sorted({c["source"] for c in caps})
+    provenance = json.loads(s["provenance_json"] or "{}")
+    reading_layer: Dict[str, Any] = {}
+    reading = box2_reading.Reading(store, session_id)
+    try:
+        ref = reading.reference()
+    except box2_reading.ReadingError:
+        ref = None
+    if ref is not None or provenance.get("program"):
+        fb = reading.feedback()
+        write("reading.feedback.json", json.dumps(fb, indent=1))
+        reading_layer = {"feedback": "reading.feedback.json", "source_text_attached": ref is not None,
+                         "source_text_included": False, "note": box2_reading.SOURCE_NOTE}
+        if ref is not None and include_reference:
+            a = reading.ensure_alignment()
+            lines = box2_reading.aligned_lines(ref[0], a)
+            write("reading.source.txt", ref[0])
+            write("reading.alignment.json", json.dumps(a, indent=1))
+            write("reading.aligned.srt", to_srt(box2_reading.timed_only(lines)))
+            reading_layer.update(source_text_included=True, source="reading.source.txt",
+                                 source_record={k: ref[1].get(k) for k in ("sha256", "words", "note", "entered_utc")},
+                                 alignment="reading.alignment.json", aligned_captions="reading.aligned.srt",
+                                 aligned_note=box2_reading.ALIGNED_NOTE)
     manifest = {
         "format": EXPORT_FORMAT, "version": EXPORT_VERSION,
         "exported_at_utc": box2_sessions.utc_iso(time.time()), "exported_by": exported_by,
@@ -338,7 +380,8 @@ def export_session(store: "box2_sessions.SessionStore", session_id: str, dest_di
             "started_local": box2_sessions.local_time(s["started_epoch"]), "timezone": box2_sessions.LOCAL_TZ,
             "end_reason": s["end_reason"], "interrupted": bool(s["interrupted"]),
             "transcript_state": s["transcript_state"],
-            "authority": json.loads(s["authority_json"] or "{}"), "provenance": json.loads(s["provenance_json"] or "{}"),
+            "authority": json.loads(s["authority_json"] or "{}"),
+            "provenance": program_for_export(provenance, include_private_program),
         },
         "time_base": "seconds from session start (started_utc); media offsets and transcript times share it",
         "media": media,
@@ -349,6 +392,7 @@ def export_session(store: "box2_sessions.SessionStore", session_id: str, dest_di
                                       for r in store.asr_runs(session_id)]},
             "filtered_captions": {"file": "captions.filtered.srt", "lines": len(caps), "sources": caption_sources},
             "highlights": {"file": "highlights.json"},
+            **({"reading": reading_layer} if reading_layer else {}),
         },
         "evidence_note": EVIDENCE_NOTE,
     }

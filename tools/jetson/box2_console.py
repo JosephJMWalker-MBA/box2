@@ -62,16 +62,18 @@ try:
     import box2_presentation
     import box2_profiles
     import box2_promo
+    import box2_reading
     import box2_sessions
 except ImportError:  # pragma: no cover
     from tools.jetson import (box2_archive, box2_authority, box2_capture, box2_control, box2_gateway,  # type: ignore
-                              box2_presentation, box2_promo, box2_sessions)
+                              box2_presentation, box2_profiles, box2_promo, box2_reading, box2_sessions)
 
 STATIC_DIR = CODE_DIR / "console"
 STATIC_FILES = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8"}
 COOKIE = "box2_console"
 LOGIN_COOKIE = "box2_login"
 MAX_BODY = 32 * 1024
+READING_FORM_CHARS = 20_000  # a pasted source text; longer ones through the CLI (box2-stream reading attach)
 MIN_PASSWORD = 10
 SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1, "dklen": 32}
 SECURITY_HEADERS = {
@@ -473,7 +475,7 @@ class ConsoleApp:
             return self.session_page(m.group(1), ws)
         m = re.fullmatch(r"/sessions/([^/]+)/transcript", path)
         if m and SID_RE.match(m.group(1)):
-            return self.transcript_download(m.group(1), req)
+            return self.transcript_download(m.group(1), req, ws)
         m = re.fullmatch(r"/sessions/([^/]+)/export\.zip", path)
         if m and SID_RE.match(m.group(1)):
             return self.export_download(m.group(1), req, ws)
@@ -950,8 +952,14 @@ class ConsoleApp:
             manage.append(f"<form method=\"post\" action=\"/sessions/{esc(sid)}/restore\">{hidden}"
                           "<button type=\"submit\" class=\"primary\">Restore</button></form>")
         if sm["state"] not in box2_sessions.ACTIVE_STATES:
-            manage.append(f"<p><a class=\"button\" href=\"/sessions/{esc(sid)}/export.zip\">Download export (zip)</a> "
-                          f"<a href=\"/sessions/{esc(sid)}/export.zip?media=0\">without media</a></p>"
+            manage.append(f"<form method=\"get\" action=\"/sessions/{esc(sid)}/export.zip\" class=\"export\">"
+                          "<fieldset><legend>Download export (zip)</legend>"
+                          "<label><input type=\"checkbox\" name=\"media\" value=\"1\" checked> media</label>"
+                          "<label><input type=\"checkbox\" name=\"reference\" value=\"1\"> reading source text "
+                          "(may be protected text)</label>"
+                          "<label><input type=\"checkbox\" name=\"private\" value=\"1\"> the program's private "
+                          "details</label><input type=\"hidden\" name=\"form\" value=\"1\">"
+                          "<button type=\"submit\" class=\"button\">Download</button></fieldset></form>"
                           f"<form method=\"post\" action=\"/sessions/{esc(sid)}/delete\" "
                           f"data-confirm=\"Delete this session, its media and every transcript layer for good?\">"
                           f"{hidden}<label for=\"dc\">Type the last four characters ({esc(sid[-4:])}) to delete for good"
@@ -959,6 +967,7 @@ class ConsoleApp:
                           "<button type=\"submit\" class=\"danger\">Delete</button></form>")
         manage.append("</section>")
         prov = json.loads(s["provenance_json"] or "{}")
+        reading = self._reading_card(sid, s, sm, hidden, prov)
         about = (f"<section class=\"card muted\"><p>{esc(sm['kind_label'])} · {esc(sm['privacy'])} · {esc(sm['state'])}"
                  f"{' · interrupted' if sm['interrupted'] else ''} · started {esc(sm['started_local'])} · "
                  f"{esc(box2_sessions.hms(sm['recorded_s']))} recorded in {sm['segments']} segment(s)"
@@ -966,8 +975,85 @@ class ConsoleApp:
                  + (f"<p>Source: {esc(prov.get('source'))}</p>" if prov.get("source") else "")
                  + f"<p>{esc(box2_archive.EVIDENCE_NOTE)}</p></section>")
         head = f"<h1>{esc(s['title'] or sm['kind_label'])}</h1><p class=\"muted\">{esc(sid)}</p>"
-        body = head + player + transcript + highlights + "".join(manage) + about
+        body = head + player + transcript + reading + highlights + "".join(manage) + about
         return Response(200, self.page(s["title"] or sid, body, ws, self._take_flash(ws)).encode())
+
+    def _reading_card(self, sid: str, s: Dict[str, Any], sm: Dict[str, Any], hidden: str,
+                      prov: Dict[str, Any]) -> str:
+        """Reading practice (private): the session's program details, the spoken / source / aligned layers, and
+        practice feedback. Never shown anywhere but this authenticated page."""
+        if sm["state"] in box2_sessions.ACTIVE_STATES:
+            return ""
+        r = box2_reading.Reading(self.store, sid)
+        problem = ""
+        try:
+            ref = r.reference()
+        except box2_reading.ReadingError as exc:
+            ref, problem = None, str(exc)
+        prog = prov.get("program") if isinstance(prov.get("program"), dict) else None
+        has_speech = bool(self.store.observations(sid))
+        out = [f"<section class=\"card\" id=\"reading\"><details{' open' if (prog or ref) else ''}>"
+               "<summary><h2>Reading practice <span class=\"muted\">(private)</span></h2></summary>"]
+        if prog:
+            rows = []
+            for k, v in sorted((prog.get("metadata") or {}).items()):
+                if not isinstance(v, dict) or v.get("value") in (None, ""):
+                    continue
+                private = "" if v.get("public") else " <span class=\"muted\">(private)</span>"
+                rows.append(f"<li>{esc(k)}: {esc(str(v['value']))}{private}</li>")
+            for n in prog.get("news") or []:
+                rows.append(f"<li>{esc(str(n.get('kind', '')).upper())}: {esc(str(n.get('headline', '')))}</li>")
+            out.append(f"<p><b>Program</b>: {esc(str(prog.get('label') or prog.get('profile')))} "
+                       "<span class=\"muted\">(details entered by the operator; BOX2 verified none of them)</span>"
+                       f"</p><ul>{''.join(rows)}</ul>")
+        out.append(f"<p class=\"muted\"><b>Spoken</b>: {esc(box2_reading.SPOKEN_NOTE)}</p>")
+        if problem:
+            out.append(f"<p class=\"warn\">{esc(problem)}</p>")
+        if ref is not None:
+            m = ref[1]
+            out.append(f"<p><b>Source text</b>: {m['words']} words, attached {esc(str(m.get('entered_utc')))}"
+                       + (f" ({esc(m['note'])})" if m.get("note") else "")
+                       + f". <span class=\"muted\">{esc(box2_reading.SOURCE_NOTE)}</span></p>")
+        else:
+            out.append("<p><b>Source text</b>: none attached. Paste one below to see what was read, skipped or "
+                       "changed.</p>")
+        if has_speech or ref is not None:
+            try:
+                fb = r.feedback()
+                lines = r.aligned_lines() if ref is not None else []
+            except box2_reading.ReadingError as exc:
+                fb, lines = None, []
+                out.append(f"<p class=\"warn\">{esc(str(exc))}</p>")
+            if fb is not None:
+                out.append("<h3>Feedback</h3><ul class=\"feedback\">"
+                           + "".join(f"<li>{esc(x)}</li>" for x in box2_reading.feedback_text(fb).splitlines())
+                           + "</ul>")
+            if lines:
+                items = []
+                for ln in lines:
+                    when = (f"<a href=\"#t={ln['start_s']:.1f}\" data-seek=\"{ln['start_s']:.2f}\">"
+                            f"{esc(box2_sessions.hms(ln['start_s']))}</a>") if ln["start_s"] is not None \
+                        else "<span class=\"muted\">not heard</span>"
+                    gap = "" if ln["matched"] == ln["words"] else \
+                        f" <span class=\"muted\">({ln['words'] - ln['matched']} word(s) not heard)</span>"
+                    items.append(f"<li>{when} {esc(ln['text'])}{gap}</li>")
+                out.append(f"<h3>Aligned reading</h3><p class=\"muted\">{esc(box2_reading.ALIGNED_NOTE)}</p>"
+                           f"<ol class=\"transcript\">{''.join(items)}</ol>"
+                           f"<p>Download: <a href=\"/sessions/{esc(sid)}/transcript?layer=aligned&amp;format=srt\">"
+                           f"aligned SRT</a> · <a href=\"/sessions/{esc(sid)}/transcript?layer=aligned&amp;format=txt\">"
+                           "aligned text</a></p>")
+        out.append(f"<form method=\"post\" action=\"/sessions/{esc(sid)}/reading-attach\" class=\"grid\">{hidden}"
+                   "<label for=\"rsrc\">Source text (the passage or draft you read; it stays on this device)</label>"
+                   f"<textarea id=\"rsrc\" name=\"source\" rows=\"5\" maxlength=\"{READING_FORM_CHARS}\" required>"
+                   "</textarea><label for=\"rnote\">Note (edition, draft)</label>"
+                   "<input id=\"rnote\" name=\"note\" maxlength=\"200\">"
+                   f"<button type=\"submit\">{'Replace' if ref is not None else 'Attach'} source text</button></form>"
+                   "<p class=\"muted\">Longer texts: box2-stream reading SESSION attach FILE.</p>")
+        if ref is not None:
+            out.append(f"<form method=\"post\" action=\"/sessions/{esc(sid)}/reading-remove\" class=\"inline\">"
+                       f"{hidden}<button type=\"submit\" class=\"secondary\">Remove source text</button></form>")
+        out.append("</details></section>")
+        return "".join(out)
 
     # ----- downloads -----------------------------------------------------------------------------
     def media(self, sid: str, seq: int, req: Request) -> Response:
@@ -998,11 +1084,27 @@ class ConsoleApp:
             return Response(206, content_type=ctype, headers=headers, file=path, file_range=(start, end))
         return Response(200, content_type=ctype, headers=headers, file=path, file_range=(0, size - 1))
 
-    def transcript_download(self, sid: str, req: Request) -> Response:
+    def transcript_download(self, sid: str, req: Request, ws: WebSession) -> Response:
         if self.store.get(sid) is None:
             return Response.text(404, "Not found")
         layer = req.q("layer", "original")
         fmt = req.q("format", "txt")
+        if layer == "aligned" and fmt in ("txt", "srt"):
+            try:
+                lines = box2_reading.Reading(self.store, sid).aligned_lines()
+            except box2_reading.ReadingError as exc:
+                return Response.text(409, str(exc))
+            if not lines:
+                return Response.text(404, "No source text is attached to this session.")
+            text = box2_archive.to_srt(box2_reading.timed_only(lines)) if fmt == "srt" else (
+                f"# {box2_reading.ALIGNED_NOTE}\n" + "".join(
+                    f"{box2_sessions.hms(ln['start_s']) if ln['start_s'] is not None else '--'}\t{ln['text']}\n"
+                    for ln in lines))
+            self.audit.record("operator_command", command="reading_download", origin="console",
+                              operator=ws.operator, session_id=sid, format=fmt)
+            ctype = "application/x-subrip" if fmt == "srt" else "text/plain"
+            return Response(200, text.encode("utf-8"), f"{ctype}; charset=utf-8", headers=[
+                ("Content-Disposition", f"attachment; filename=\"{sid}.aligned.{fmt}\"")])
         if layer not in ("original", "filtered") or fmt not in ("txt", "srt", "vtt", "jsonl") or \
                 (layer == "filtered" and fmt == "jsonl"):
             return Response.text(400, "Unknown layer or format")
@@ -1015,7 +1117,10 @@ class ConsoleApp:
         s = self.store.get(sid)
         if s is None:
             return Response.text(404, "Not found")
-        include_media = req.q("media", "1") != "0"
+        submitted = req.q("form", "") == "1"  # the export form: an unticked box is simply absent
+        include_media = (req.q("media", "") == "1") if submitted else (req.q("media", "1") != "0")
+        include_reference = req.q("reference", "") == "1"
+        include_private = req.q("private", "") == "1"
         need_gb = (self.store.recorded_bytes(sid) / 1e9 if include_media else 0) + 0.5
         tmp_root = self.paths.sessions_dir(self.paths.cfg()) / ".export-tmp"
         tmp_root.mkdir(parents=True, exist_ok=True)
@@ -1030,12 +1135,14 @@ class ConsoleApp:
         work = Path(tempfile.mkdtemp(dir=str(tmp_root)))
         try:
             z = box2_archive.export_session(self.store, sid, work, include_media=include_media, make_zip=True,
-                                            exported_by=f"console:{ws.operator}")
+                                            exported_by=f"console:{ws.operator}", include_reference=include_reference,
+                                            include_private_program=include_private)
         except box2_control.CommandError as exc:
             shutil.rmtree(work, ignore_errors=True)
             return Response.text(409, str(exc))
         self.audit.record("operator_command", command="export", origin="console", operator=ws.operator,
-                          session_id=sid, media=include_media)
+                          session_id=sid, media=include_media, **({"reference": True} if include_reference else {}),
+                          **({"private_program": True} if include_private else {}))
         size = z.stat().st_size
         return Response(200, content_type="application/zip", file=z, file_range=(0, size - 1), cleanup=work,
                         headers=[("Content-Disposition", f"attachment; filename=\"{sid}.zip\"")])
@@ -1154,6 +1261,17 @@ class ConsoleApp:
                 raise box2_control.CommandError("No such highlight.")
             c.audit("highlight-remove", session_id=sid, highlight=hid)
             return "Highlight removed.", back
+        if name == "reading-attach":
+            r = box2_reading.Reading(store, sid)
+            meta = r.attach(form.get("source", ""), form.get("note", "")[:200], by=f"console:{ws.operator}")
+            c.audit("reading_attach", session_id=sid, words=meta["words"])
+            a = r.align()
+            return (f"Attached a source text of {meta['words']} words (private; never on air): "
+                    f"{round(100 * a['coverage'])}% recognized as read.", back + "#reading")
+        if name == "reading-remove":
+            removed = box2_reading.Reading(store, sid).remove()
+            c.audit("reading_remove", session_id=sid)
+            return ("Source text removed." if removed else "No source text was attached."), back + "#reading"
         if name == "transcribe":
             s = store.require(sid)
             if s["state"] in box2_sessions.ACTIVE_STATES:

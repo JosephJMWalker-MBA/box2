@@ -15,7 +15,10 @@ command layer in ``box2_control.py``, the same one the Director Console uses.
     transcribe SESSION [--retry-failed]
     search WORDS...
     highlight SESSION START END [LABEL] [--note N] | highlight SESSION --remove ID
-    export SESSION [--dest DIR] [--no-media] [--zip]      verify-export FOLDER
+    export SESSION [--dest DIR] [--no-media] [--zip] [--include-reference] [--include-private]
+    verify-export FOLDER
+    reading SESSION attach FILE [--note N] | show | align | feedback [--json] | aligned [--format txt|srt] | remove
+                                              reading practice against a source text (private; Issue #11)
     preserve MINUTES [--ending-minutes-ago N] [--title T] [--accept-unaudited]
     import-clips
     capture-selftest [--seconds N] [--keep] [--asr]   offline check of the recorder on this machine
@@ -41,14 +44,16 @@ try:
     import box2_acceptance
     import box2_archive
     import box2_control
+    import box2_reading
     import box2_sessions
     import box2_transcribe
 except ImportError:  # pragma: no cover
-    from tools.jetson import box2_acceptance, box2_archive, box2_control, box2_sessions, box2_transcribe  # type: ignore
+    from tools.jetson import (box2_acceptance, box2_archive, box2_control, box2_reading,  # type: ignore
+                              box2_sessions, box2_transcribe)
 
 COMMANDS = ("rehearse", "finish", "cancel", "save", "record", "restore-standby", "session", "sessions",
             "transcript", "transcribe", "search", "highlight", "highlights", "export", "verify-export",
-            "preserve", "import-clips", "capture-selftest", "acceptance-report")
+            "preserve", "import-clips", "capture-selftest", "acceptance-report", "reading")
 CommandError = box2_control.CommandError
 
 
@@ -217,18 +222,26 @@ def _dispatch(argv: List[str], c: "box2_control.Control") -> int:
         return 0
     if cmd in ("highlight", "highlights"):
         return _highlight(cmd, rest, c)
+    if cmd == "reading":
+        return _reading(rest, c)
     if cmd == "export":
         p = _Parser(prog="box2-stream export", add_help=False)
         p.add_argument("session")
         p.add_argument("--dest")
         p.add_argument("--no-media", action="store_true")
         p.add_argument("--zip", action="store_true")
+        p.add_argument("--include-reference", action="store_true",
+                       help="also the reading source text and alignment (it may be protected text)")
+        p.add_argument("--include-private", action="store_true", help="also the program's private fields")
         a = p.parse_args(rest)
         sid = resolve_id(c.store, a.session)
         dest = Path(a.dest).expanduser() if a.dest else c.paths.sessions_dir(c.cfg).parent / "box2-exports"
         out = box2_archive.export_session(c.store, sid, dest, include_media=not a.no_media, make_zip=a.zip,
-                                          exported_by=c.operator)
-        c.audit("export", session_id=sid, media=not a.no_media, zip=a.zip)
+                                          exported_by=c.operator, include_reference=a.include_reference,
+                                          include_private_program=a.include_private)
+        c.audit("export", session_id=sid, media=not a.no_media, zip=a.zip,
+                **({"reference": True} if a.include_reference else {}),
+                **({"private_program": True} if a.include_private else {}))
         print(f"Exported {sid} to {out} (format {box2_archive.EXPORT_FORMAT} v{box2_archive.EXPORT_VERSION}).")
         return 0
     if cmd == "acceptance-report":
@@ -385,6 +398,89 @@ def capture_selftest(seconds: float = 8.0, keep: bool = False, check_asr: bool =
     failed = [r for r in results if not r[0]]
     out(f"capture self-test: {'PASS' if not failed else 'FAIL'} ({len(results) - len(failed)}/{len(results)} checks)")
     return 0 if not failed else 1
+
+
+def _reading(rest: List[str], c: "box2_control.Control") -> int:
+    """Reading practice against a source text the owner supplies (private: kept with the session)."""
+    usage = ("usage: box2-stream reading SESSION attach FILE [--note N] | show | align | feedback [--json] | "
+             "aligned [--format txt|srt] | remove")
+    if len(rest) < 2:
+        raise CommandError(usage)
+    sid = resolve_id(c.store, rest[0])
+    op, args = rest[1], rest[2:]
+    try:
+        r = box2_reading.Reading(c.store, sid)
+        if op == "attach":
+            p = _Parser(prog="box2-stream reading attach", add_help=False)
+            p.add_argument("file")
+            p.add_argument("--note", default="")
+            a = p.parse_args(args)
+            src = Path(a.file).expanduser()
+            if a.file == "-":
+                text = sys.stdin.read(box2_reading.MAX_REFERENCE_CHARS * 4 + 1)
+            else:
+                try:
+                    if src.stat().st_size > box2_reading.MAX_REFERENCE_CHARS * 4:
+                        raise CommandError(f"{src} is too large for a source text")
+                    text = src.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise CommandError(f"cannot read {src} as UTF-8 text ({type(exc).__name__})")
+            meta = r.attach(text, a.note, by=f"{c.origin}:{c.operator}")
+            c.audit("reading_attach", session_id=sid, words=meta["words"])
+            a2 = r.align()
+            print(f"Attached a source text of {meta['words']} words to {sid} (private; never on air). "
+                  f"{round(100 * a2['coverage'])}% of it was recognized as read. {box2_reading.SOURCE_NOTE}")
+            return 0
+        if op == "remove":
+            print("Source text removed." if r.remove() else "No source text was attached.")
+            c.audit("reading_remove", session_id=sid)
+            return 0
+        if op == "align":
+            a2 = r.align()
+            print(f"Aligned: {round(100 * a2['coverage'])}% of {a2['ref_words']} source words recognized as read "
+                  f"({a2['spoken_words']} words spoken). The original transcript is unchanged.")
+            return 0
+        if op == "feedback":
+            p = _Parser(prog="box2-stream reading feedback", add_help=False)
+            p.add_argument("--json", action="store_true")
+            a = p.parse_args(args)
+            fb = r.feedback()
+            print(json.dumps(fb, indent=1) if a.json else box2_reading.feedback_text(fb))
+            return 0
+        if op == "aligned":
+            p = _Parser(prog="box2-stream reading aligned", add_help=False)
+            p.add_argument("--format", choices=("txt", "srt"), default="txt")
+            a = p.parse_args(args)
+            lines = r.aligned_lines()
+            if not lines:
+                raise CommandError("no source text is attached to this session")
+            if a.format == "srt":
+                print(box2_archive.to_srt(box2_reading.timed_only(lines)), end="")
+            else:
+                print(f"# {box2_reading.ALIGNED_NOTE}")
+                for ln in lines:
+                    when = box2_sessions.hms(ln["start_s"]) if ln["start_s"] is not None else "  --  "
+                    flag = "" if ln["matched"] == ln["words"] else f"   [{ln['words'] - ln['matched']} word(s) not heard]"
+                    print(f"{when}  {ln['text']}{flag}")
+            return 0
+        if op == "show":
+            ref = r.reference()
+            s = c.store.require(sid)
+            prog = (json.loads(s["provenance_json"] or "{}").get("program") or {})
+            print(f"Session {sid}: {s['title'] or box2_sessions.KIND_LABELS.get(s['kind'], s['kind'])}")
+            if prog:
+                print(f"Program: {prog.get('label')} (details entered by the operator; BOX2 verified none of them)")
+            print(f"Spoken: {len(c.store.observations(sid))} recognized passage(s). {box2_reading.SPOKEN_NOTE}")
+            if ref is None:
+                print("Source text: none attached (box2-stream reading SESSION attach FILE).")
+            else:
+                m = ref[1]
+                print(f"Source text: {m['words']} words, attached {m['entered_utc']}"
+                      + (f" ({m['note']})" if m.get("note") else "") + f". {box2_reading.SOURCE_NOTE}")
+            return 0
+    except box2_reading.ReadingError as exc:
+        raise CommandError(str(exc))
+    raise CommandError(usage)
 
 
 def _sessions(rest: List[str], c: "box2_control.Control") -> int:
