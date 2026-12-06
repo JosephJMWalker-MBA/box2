@@ -64,6 +64,7 @@ echo "alias box2-stream='python3 ~/box2-stream/box2_stream.py'" >> ~/.bashrc && 
 | keep the last half hour of the broadcast | `box2-stream preserve 30` |
 | prepare a reading, talk or news program | `box2-stream profile select scripture` (`PROGRAMMING_PROFILES.md`) |
 | compare a recording with the text you read | `box2-stream reading ID feedback` (`PROGRAMMING_PROFILES.md`) |
+| see or steer what runs between shows (layouts, ChessHeat) | `box2-stream layout status` (`ADAPTIVE_LAYOUTS.md`) |
 
 `ID` is a session id such as `20261205-214501-pr-3f9a`. Instead of the full id you can type any part of
 it that matches only one session (`3f9a`), or `last` for the newest session with something recorded in it.
@@ -649,6 +650,14 @@ speech practice, a public address or news, choose a profile, type its details, p
 privately or put it on air. The program has its own badge, colours, ticker, quiet sound and still camera, and
 it never changes whether the room is on air. Everything is on its own page, `PROGRAMMING_PROFILES.md`, which
 is checked the same way as this one.
+
+### Between shows: adaptive layouts and ChessHeat
+
+What runs on Twitch between shows can rotate through the house sign, ChessHeat Live (real ChessHeat records
+only), Chess & Chill and validated position studies. It runs only in house programming, never during a set or
+reading, and it is off until you enable it. Hold, skip, rotate, preview and edit the program guide from the
+console's **House programming** card or with `box2-stream layout ...` and `box2-stream guide ...`. Everything
+is on its own page, `ADAPTIVE_LAYOUTS.md`, which is checked the same way as this one.
 
 ### The stage manager: line-up, set timer and performer cues
 

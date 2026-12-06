@@ -925,8 +925,9 @@ class ConsoleApp:
         fs = f"ChessHeat feed: {feed.status}" + (f", {int(feed.age_s)} s old" if feed.age_s is not None else "")
         parts.append(f"<p id=\"layout-feed\" class=\"muted\">{esc(fs)}; library {len(feed.library)}; validated "
                      f"studies {len(feed.studies)}.</p>")
+        held = (hold or {}).get("segment")
         opts = "".join(
-            f"<option value=\"{esc(sid)}\">{esc(label(sid))}"
+            f"<option value=\"{esc(sid)}\"{' selected' if sid == held else ''}>{esc(label(sid))}"
             + ("" if c.available else f" (unavailable: {esc(c.reason)})") + "</option>" for sid, c in avail.items())
         parts.append(
             f"<form method=\"post\" action=\"/action/layout-hold\" class=\"inline\">{hidden}"
