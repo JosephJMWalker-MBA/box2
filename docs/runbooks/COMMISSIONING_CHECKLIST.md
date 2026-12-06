@@ -190,7 +190,7 @@ box2-stream console-password
 cp ~/box2-stream/box2-console.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now box2-console.service
 ```
 
-**Known issue K1, in R0 and both candidates.**
+**Known issue K1, in the M5 console (`ab97b31`) and both candidates.**
 
 - **What you see.** In standby (and on a "privacy" view, which is standby), the console's top line reads
   "ON AIR: stage camera and microphone (PUBLIC)".
