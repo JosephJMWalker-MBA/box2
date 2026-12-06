@@ -46,6 +46,16 @@ const DIRECTOR_COMMANDS = [
     'rehearse.public' => ['cap' => 'view.public', 'label' => 'Public rehearsal ON AIR', 'group' => 'public', 'confirm' => true, 'args' => ['minutes' => [1, 240]]],
     'view.auto' => ['cap' => 'view.auto', 'label' => 'Resume the nightly schedule', 'group' => 'public', 'confirm' => true],
     'view.on' => ['cap' => 'stream.on', 'label' => 'Stream on', 'group' => 'public', 'confirm' => true],
+    // Issue #11 Oration and Programming Profiles. Choosing and describing a program changes nothing on air;
+    // beginning it also needs the grant for what it starts ('also'). Private notes are entered only at the venue.
+    'profile.select' => ['cap' => 'profile.manage', 'label' => 'Choose the program (a draft; nothing goes on air)', 'group' => 'program', 'args' => ['profile' => 'profile']],
+    'profile.set' => ['cap' => 'profile.manage', 'label' => 'Save a detail (empty clears it)', 'group' => 'program', 'args' => ['field' => 'field', 'value' => 'line']],
+    'profile.news.add' => ['cap' => 'profile.manage', 'label' => 'Add a news item', 'group' => 'program', 'args' => ['headline' => 'text', 'kind' => ['reported', 'commentary', 'unverified'], 'source' => 'line', 'date' => 'date']],
+    'profile.news.remove' => ['cap' => 'profile.manage', 'label' => 'Remove a news item', 'group' => 'program', 'args' => ['number' => [1, 8]]],
+    'profile.clear' => ['cap' => 'profile.manage', 'label' => 'Clear the draft', 'group' => 'program'],
+    'profile.begin.private' => ['cmd' => 'profile.begin', 'fixed' => ['audience' => 'private'], 'cap' => 'profile.manage', 'also' => ['capture.private'], 'label' => 'Begin private practice (recorded at the venue only)', 'group' => 'program', 'args' => ['minutes' => [1, 240]]],
+    'profile.end' => ['cap' => 'profile.manage', 'label' => 'End the program', 'group' => 'program', 'args' => ['then' => ['stay', 'standby', 'private']]],
+    'profile.begin.public' => ['cmd' => 'profile.begin', 'fixed' => ['audience' => 'public'], 'cap' => 'profile.manage', 'also' => ['view.public'], 'label' => 'Begin the program ON AIR', 'group' => 'public', 'confirm' => true, 'args' => ['rehearsal_minutes' => [1, 240]]],
 ];
 
 final class DirectorRejected extends RuntimeException
@@ -133,6 +143,7 @@ function director_queue(array $input): string
     foreach (($spec['args'] ?? []) as $name => $rule) {
         $value = $input[$name] ?? '';
         if ($rule === 'text' && (!is_string($value) || trim($value) === '')) throw new InvalidArgumentException('Write the message.');
+        if (($rule === 'profile' || $rule === 'field') && (!is_string($value) || $value === '')) throw new InvalidArgumentException('Choose the ' . $name . '.');
         if (!is_string($value) || $value === '') continue;
         if ($rule === 'text') {
             // One line of at most 140 characters; the Jetson checks it again (characters, links) before it airs.
@@ -141,6 +152,18 @@ function director_queue(array $input): string
             $args[$name] = $value;
         } elseif ($rule === 'id') {
             if (!preg_match('/^[A-Za-z0-9_-]{1,40}$/D', $value)) throw new InvalidArgumentException('Invalid ' . $name . '.');
+            $args[$name] = $value;
+        } elseif ($rule === 'profile' || $rule === 'field') {
+            if (!preg_match('/^[a-z][a-z0-9_]{0,31}$/D', $value)) throw new InvalidArgumentException('Invalid ' . $name . '.');
+            $args[$name] = $value;
+        } elseif ($rule === 'line') {
+            // One line of at most 200 characters; the Jetson checks it again against the profile's field rules.
+            $value = trim((string)preg_replace('/[\x00-\x1F\x7F]+/u', ' ', $value));
+            if (mb_strlen($value) > 200) throw new InvalidArgumentException('Keep ' . $name . ' to 200 characters.');
+            if ($value !== '') $args[$name] = $value;
+        } elseif ($rule === 'date') {
+            $d = DateTimeImmutable::createFromFormat('!Y-m-d', $value);
+            if ($d === false || $d->format('Y-m-d') !== $value) throw new InvalidArgumentException('Give the date as YYYY-MM-DD.');
             $args[$name] = $value;
         } elseif (is_array($rule) && is_int($rule[0] ?? null)) {
             $n = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => $rule[0], 'max_range' => $rule[1]]]);
@@ -155,12 +178,14 @@ function director_queue(array $input): string
         if (($input['confirm_public'] ?? '') !== 'yes') throw new InvalidArgumentException('Tick the confirmation: this puts the stage on air.');
         $args['confirm_public'] = true;
     }
+    $args = ($spec['fixed'] ?? []) + $args;
+    $sent = $spec['cmd'] ?? $command; // several website buttons may run one Jetson command with fixed arguments
     $keys = director_keys();
     $kid = array_key_last($keys);
     $now = time();
     $id = bin2hex(random_bytes(16));
     $body = ['v' => 1, 'typ' => 'command', 'aud' => 'box2-jetson', 'id' => $id, 'iat' => $now, 'exp' => $now + DIRECTOR_TTL,
-        'src' => 'website', 'sub' => 'host', 'cmd' => $command, 'args' => (object)$args];
+        'src' => 'website', 'sub' => 'host', 'cmd' => $sent, 'args' => (object)$args];
     $env = director_seal((string)$kid, 'command', $body);
     query('INSERT INTO director_commands(id,command,kid,body,sig,created_by,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)',
         [$id, $command, $env['kid'], $env['body'], $env['sig'], 'host', utc(), $now + DIRECTOR_TTL]);

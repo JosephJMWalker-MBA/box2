@@ -38,6 +38,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -59,6 +60,7 @@ try:
     import box2_control
     import box2_gateway
     import box2_presentation
+    import box2_profiles
     import box2_promo
     import box2_sessions
 except ImportError:  # pragma: no cover
@@ -368,6 +370,8 @@ class ConsoleApp:
                                     self.settings.lockout_minutes * 60, clock)
         self.control_wait_s = control_wait_s
         self.transcribe_launcher = transcribe_launcher
+        self.preview_renderer: Callable[[], bytes] = self._render_program_preview
+        self._preview_cache: Tuple[Any, bytes] = (None, b"")
         self._store = None
         self.audit = box2_authority.AuditLog(paths.audit)
         # Issue #11 V2: the console's commands go through the shared gateway as a local owner principal; the
@@ -462,6 +466,8 @@ class ConsoleApp:
             return Response.json(self.status_payload())
         if path == "/sessions":
             return self.sessions_page(req, ws)
+        if path == "/program/preview.png":
+            return self.program_preview()
         m = re.fullmatch(r"/sessions/([^/]+)", path)
         if m and SID_RE.match(m.group(1)):
             return self.session_page(m.group(1), ws)
@@ -653,11 +659,12 @@ class ConsoleApp:
                       confirm="Start streaming? The nightly schedule puts the stage on air from 9 PM."))
             + "</div></section>")
         stage_html = self._stage_card(button, hidden)
+        program_html = self._program_card(button, hidden, st)
         info_html = (f"<section class=\"card muted\"><p>Schedule: {esc(st['schedule'])}. Next live window: "
                      f"{esc(window_text(st.get('next_live_window_local')))}.</p>"
                      f"<p>{esc(st.get('nvr_independent_recording') or '')}</p>"
                      f"<p>Now: <span id=\"now\">{esc(st['now_local'])}</span></p></section>")
-        body = status_html + session_html + stage_html + modes_html + info_html
+        body = status_html + program_html + session_html + stage_html + modes_html + info_html
         return Response(200, self.page("Status", body, ws, self._take_flash(ws)).encode())
 
     def _stage_card(self, button, hidden: str) -> str:
@@ -700,6 +707,152 @@ class ConsoleApp:
             "<input id=\"walk-name\" name=\"name\" maxlength=\"40\"><label for=\"walk-min\">Minutes</label>"
             "<input id=\"walk-min\" name=\"minutes\" type=\"number\" min=\"1\" max=\"60\" value=\"10\" "
             "inputmode=\"numeric\"><button type=\"submit\">Add</button></form></details></section>")
+
+    # ----- programming profiles (Issue #11 Oration) ------------------------------------------------
+    def _program_card(self, button, hidden: str, st: Dict[str, Any]) -> str:
+        """Choose a program, describe it, see what it would show, then begin it privately or on air."""
+        c = box2_control.Control(self.paths, origin="console")
+        try:
+            catalog = c.catalog()
+            data = c.program_store.load()
+        except Exception as exc:  # a broken program file never breaks the dashboard
+            return (f"<section id=\"program\" class=\"card\"><h2>Program</h2><p class=\"warn\">The program file "
+                    f"could not be read ({esc(type(exc).__name__)}).</p></section>")
+        live, draft = data.get("live"), data.get("draft")
+        parts = ["<section id=\"program\" class=\"card\"><h2>Program</h2>"]
+        if live:
+            where = "ON AIR" if live.get("audience") == "public" else "private practice (not broadcast)"
+            then = ("<label for=\"prog-then\">Afterwards</label><select id=\"prog-then\" name=\"then\">"
+                    "<option value=\"stay\">Stay as we are</option><option value=\"standby\">Standby (wall sign)"
+                    "</option><option value=\"private\">Private room</option></select>")
+            parts.append(f"<p class=\"live\"><b>Live: {esc(live.get('label'))}</b>, {esc(where)}.</p>"
+                         + button("profile-end", "End the program", "primary", then))
+        options = "".join(
+            f"<option value=\"{esc(pid)}\"{' selected' if draft and draft.get('profile') == pid else ''}>"
+            f"{esc(catalog.profiles[pid].label)}</option>"
+            for pid in catalog.ids() if catalog.profiles[pid].available)
+        parts.append(f"<form method=\"post\" action=\"/action/profile-select\" class=\"inline\">{hidden}"
+                     "<label for=\"prog-profile\">Programming profile</label>"
+                     f"<select id=\"prog-profile\" name=\"profile\">{options}</select>"
+                     "<button type=\"submit\">Choose</button></form>")
+        p = catalog.get(draft.get("profile")) if draft else None
+        if not draft or p is None:
+            parts.append("<p class=\"muted\">Choosing a profile prepares a draft; nothing changes on air until you "
+                         "begin it.</p></section>")
+            return "".join(parts)
+        meta = draft.get("metadata") or {}
+        rows = []
+        for f in p.fields:
+            fid = f"pf-{esc(f.name)}"
+            label = esc(f.label) + ("" if f.public else " <span class=\"muted\">(private: never on air)</span>")
+            if f.name in p.required_public:
+                label += " <span class=\"muted\">(needed to go public)</span>"
+            value = str(meta.get(f.name, "") or "")
+            if f.choices:
+                opts = "<option value=\"\"></option>" + "".join(
+                    f"<option value=\"{esc(ch)}\"{' selected' if value == ch else ''}>{esc(ch.replace('_', ' '))}</option>"
+                    for ch in f.choices)
+                ctl = f"<select id=\"{fid}\" name=\"f_{esc(f.name)}\">{opts}</select>"
+            elif f.kind == "minutes":
+                ctl = (f"<input id=\"{fid}\" name=\"f_{esc(f.name)}\" type=\"number\" min=\"1\" max=\"240\" "
+                       f"inputmode=\"numeric\" value=\"{esc(value)}\">")
+            elif f.max_len > 200:
+                ctl = f"<textarea id=\"{fid}\" name=\"f_{esc(f.name)}\" maxlength=\"{f.max_len}\">{esc(value)}</textarea>"
+            else:
+                ctl = (f"<input id=\"{fid}\" name=\"f_{esc(f.name)}\" maxlength=\"{f.max_len}\" "
+                       f"value=\"{esc(value)}\">")
+            hint = f"<small class=\"muted\">{esc(f.help)}</small>" if f.help else ""
+            rows.append(f"<label for=\"{fid}\">{label}</label>{ctl}{hint}")
+        parts.append(f"<p class=\"muted\">{esc(p.description)}</p>"
+                     f"<form method=\"post\" action=\"/action/profile-set\">{hidden}{''.join(rows)}"
+                     "<button type=\"submit\">Save details</button></form>"
+                     f"<p class=\"muted\">{esc(box2_profiles.METADATA_NOTE)}</p>")
+        if p.news:
+            items = "".join(
+                f"<li>{esc(box2_profiles.news_line(n))} "
+                + button("profile-news-remove", "Remove", "secondary",
+                         f"<input type=\"hidden\" name=\"number\" value=\"{i}\">") + "</li>"
+                for i, n in enumerate(draft.get("news") or [], 1))
+            kinds = "".join(f"<option value=\"{k}\">{k}</option>" for k in box2_profiles.NEWS_KINDS)
+            parts.append("<h3>News items</h3>" + (f"<ol>{items}</ol>" if items else "<p class=\"muted\">None yet.</p>")
+                         + f"<form method=\"post\" action=\"/action/profile-news-add\">{hidden}"
+                         "<label for=\"nw-h\">Headline</label><input id=\"nw-h\" name=\"headline\" maxlength=\"200\" "
+                         "required><label for=\"nw-k\">Kind</label>"
+                         f"<select id=\"nw-k\" name=\"kind\">{kinds}</select>"
+                         "<label for=\"nw-s\">Source (reported items)</label><input id=\"nw-s\" name=\"source\" "
+                         "maxlength=\"60\"><label for=\"nw-d\">Date reported</label><input id=\"nw-d\" "
+                         "name=\"date\" type=\"date\"><label for=\"nw-u\">Link (optional)</label><input id=\"nw-u\" "
+                         "name=\"url\" type=\"url\" maxlength=\"400\"><button type=\"submit\">Add item</button></form>")
+        problems = box2_profiles.readiness(p, draft, "public")
+        if p.legacy:
+            parts.append("<p class=\"muted\">Stand-up uses the comedy presentation and the Stage card.</p>")
+        else:
+            rev = esc(draft.get("rev") or 0)
+            parts.append("<figure class=\"preview\"><img src=\"/program/preview.png?rev=" + rev + "\" "
+                         "alt=\"Preview of the on-air titles and ticker for this program\" width=\"640\" "
+                         "height=\"360\" loading=\"lazy\"><figcaption class=\"muted\">Preview only: nothing goes on "
+                         "air.</figcaption></figure>")
+        parts.append("<p>" + ("Ready to go public." if not problems else
+                              "Not ready to go public: " + esc("; ".join(problems)) + ".") + "</p>")
+        if not live:
+            minutes = esc(int(box2_control.session_settings(self.paths.cfg())["default_minutes"]))
+            parts.append(
+                f"<form method=\"post\" action=\"/action/profile-begin-private\">{hidden}"
+                "<label for=\"pp-min\">Private practice minutes</label><input id=\"pp-min\" name=\"minutes\" "
+                f"type=\"number\" min=\"1\" max=\"240\" value=\"{minutes}\" inputmode=\"numeric\">"
+                "<button type=\"submit\" class=\"primary\">Begin private practice</button>"
+                "<small class=\"muted\">Recorded on this device only; Twitch keeps showing house programming."
+                "</small></form>")
+            if not problems:
+                on_air = bool(st.get("public"))
+                parts.append(
+                    "<details class=\"public\"><summary>Begin on air</summary>"
+                    + ("" if on_air else "<p class=\"warn\">This puts the stage camera and microphone ON AIR to "
+                       "Twitch.</p>")
+                    + f"<form method=\"post\" action=\"/action/profile-begin-public\">{hidden}"
+                    + ("" if on_air else
+                       "<label for=\"pb-min\">As a timed public rehearsal (minutes, optional)</label><input "
+                       "id=\"pb-min\" name=\"rehearsal_minutes\" type=\"number\" min=\"1\" max=\"240\" "
+                       "inputmode=\"numeric\">")
+                    + "<label class=\"check\"><input type=\"checkbox\" name=\"record\" value=\"yes\"> Also record it"
+                    "</label><label class=\"check\"><input type=\"checkbox\" name=\"confirm_public\" value=\"yes\" "
+                    "required> I want this program on air now</label><button type=\"submit\" class=\"danger\">"
+                    "Begin on air</button></form></details>")
+        parts.append(button("profile-clear", "Clear the draft", "secondary", confirm="Forget the draft details?")
+                     + "</section>")
+        return "".join(parts)
+
+    def _render_program_preview(self) -> bytes:
+        """A still of the draft, rendered by the stream code in a child process (the console never loads the
+        video stack). Nothing goes on air."""
+        work = Path(tempfile.mkdtemp(prefix="box2-preview-"))
+        try:
+            out = work / "preview.png"
+            env = dict(os.environ, BOX2_HOME=str(self.paths.home))
+            r = subprocess.run([sys.executable, str(CODE_DIR / "box2_stream.py"), "profile", "preview", "--png",
+                                str(out)], capture_output=True, text=True, timeout=60, env=env)
+            if r.returncode != 0 or not out.exists():
+                raise box2_control.CommandError((r.stderr or r.stdout).strip()[-300:] or "the preview failed")
+            return out.read_bytes()
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def program_preview(self) -> Response:
+        try:
+            draft = box2_control.Control(self.paths, origin="console").program_store.load().get("draft") or {}
+        except Exception:
+            draft = {}
+        if not draft:
+            return Response.text(404, "No program is selected.")
+        key = (draft.get("profile"), draft.get("rev"), draft.get("updated_epoch"))
+        if self._preview_cache[0] != key:
+            try:
+                self._preview_cache = (key, self.preview_renderer())
+            except (box2_control.CommandError, OSError, ValueError) as exc:
+                return Response.text(503, f"Preview unavailable: {exc}")
+            except Exception as exc:  # subprocess timeout and the like
+                return Response.text(503, f"Preview unavailable ({type(exc).__name__}).")
+        return Response(200, self._preview_cache[1], "image/png")
 
     def sessions_page(self, req: Request, ws: WebSession) -> Response:
         q = req.q("q").strip()[:200]
@@ -927,18 +1080,44 @@ class ConsoleApp:
         "stage-start": ("stage.start", ()), "stage-advance": ("stage.advance", ()),
         "stage-noshow": ("stage.noshow", ()), "timer-start": ("timer.start", ()), "timer-stop": ("timer.stop", ()),
         "timer-extend": ("timer.extend", ("minutes",)), "cue-clear": ("cue.clear", ()),
+        # Issue #11 Oration and Programming Profiles
+        "profile-select": ("profile.select", ("profile",)), "profile-clear": ("profile.clear", ()),
+        "profile-news-add": ("profile.news.add", ("headline", "kind", "source", "date", "url")),
+        "profile-news-remove": ("profile.news.remove", ("number",)),
+        "profile-begin-private": ("profile.begin", ("minutes",)),
+        "profile-begin-public": ("profile.begin", ("rehearsal_minutes", "record")),
+        "profile-end": ("profile.end", ("then",)),
     }
+    FIXED_ARGS = {"profile-begin-private": {"audience": "private"}, "profile-begin-public": {"audience": "public"}}
 
     def action(self, name: str, form: Dict[str, str], ws: WebSession) -> str:
-        if name not in self.CONSOLE_COMMANDS:
+        if name == "profile-set":  # the draft's fields, each posted as f_NAME (empty clears it)
+            values = {k[2:]: v[:2000] for k, v in form.items() if k.startswith("f_") and len(k) <= 40}
+            if not values:
+                raise box2_control.CommandError("Nothing to save.")
+            cid, args = "profile.set", {"values": json.dumps(values)}
+        elif name not in self.CONSOLE_COMMANDS:
             raise box2_control.CommandError(f"Unknown action {name!r}.")
-        cid, fields = self.CONSOLE_COMMANDS[name]
-        args: Dict[str, Any] = {k: form[k][:200] for k in fields if form.get(k, "").strip()}
-        if "minutes" in args:
-            try:
-                args["minutes"] = float(args["minutes"])
-            except ValueError:
-                raise box2_control.CommandError("Minutes must be a number.")
+        else:
+            cid, fields = self.CONSOLE_COMMANDS[name]
+            args = {k: form[k][:400] for k in fields if form.get(k, "").strip()}
+            args.update(self.FIXED_ARGS.get(name, {}))
+            if "record" in args:
+                args["record"] = args["record"] == "yes"
+        args = self._numbers(args)
+        return self._gateway_run(cid, args, form, ws)
+
+    @staticmethod
+    def _numbers(args: Dict[str, Any]) -> Dict[str, Any]:
+        for k in ("minutes", "rehearsal_minutes"):
+            if k in args:
+                try:
+                    args[k] = float(args[k])
+                except ValueError:
+                    raise box2_control.CommandError("Minutes must be a number.")
+        return args
+
+    def _gateway_run(self, cid: str, args: Dict[str, Any], form: Dict[str, str], ws: WebSession) -> str:
         if form.get("confirm_public") == "yes":
             args["confirm_public"] = True
         res = self.gateway.execute(box2_gateway.Principal("console", ws.operator), cid, args)

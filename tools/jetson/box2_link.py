@@ -181,8 +181,20 @@ class Link:
             "stage": {k: stage.get(k) for k in ("state", "elapsed_s", "allotted_s", "cue") if k in stage} or None,
             "gateway": {"remote_paused": not ks["remote"], "website_paused": "website" in ks["sources_off"],
                         "website_capabilities": caps},
+            # Issue #11 Oration: only a program live on the public stage (its profile and label), never a draft,
+            # private practice or any detail entered; and the profiles the website may offer
+            "program": c.program_summary("public") or None,
+            "profiles": self._profiles(c),
             "now_local": st.get("now_local"),
         }
+
+    @staticmethod
+    def _profiles(c: "box2_control.Control") -> List[Dict[str, str]]:
+        try:
+            cat = c.catalog()
+            return [{"id": pid, "label": cat.profiles[pid].label} for pid in cat.ids() if cat.profiles[pid].available]
+        except Exception:
+            return []
 
     def poll_once(self) -> Dict[str, Any]:
         """One round trip. Returns a summary; never raises for network or website faults."""

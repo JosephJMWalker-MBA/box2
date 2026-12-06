@@ -14,11 +14,14 @@ import unittest
 
 try:
     from tools.jetson.tests import m5_support as sup
+    from tools.jetson.tests.test_m5_console import ConsoleTestBase
 except ImportError:  # run from tools/jetson
     from tests import m5_support as sup  # type: ignore
+    from tests.test_m5_console import ConsoleTestBase  # type: ignore
 
 import box2_control  # noqa: E402
 import box2_gateway as gw  # noqa: E402
+import box2_link  # noqa: E402
 import box2_profiles  # noqa: E402
 import box2_sessions  # noqa: E402
 
@@ -63,7 +66,9 @@ class Base(unittest.TestCase):
     def scripture(self, p=CLI, rights="public_domain"):
         self.run_ok(p, "profile.select", {"profile": "scripture"})
         values = {"speaker": "Ruth Example", "book": "John", "chapter": "3", "verses": "16-21",
-                  "translation": "KJV", "notes": SECRET_NOTE}
+                  "translation": "KJV"}
+        if p.local:  # private notes are typed only at the venue
+            values["notes"] = SECRET_NOTE
         if rights:
             values["rights"] = rights
         self.run_ok(p, "profile.set", {"values": json.dumps(values)})
@@ -325,6 +330,36 @@ class PrivacyTests(Base):
                 self.assertNotIn("value", e.get("args", {}))
                 self.assertNotIn("values", e.get("args", {}))
 
+    def test_private_notes_are_never_typed_through_the_website(self):
+        self.configure(sources={"website": {"enabled": True, "capabilities": ["profile.manage"]}})
+        self.run_ok(WEB, "profile.select", {"profile": "scripture"})
+        for field in ("notes", "rights_note"):
+            r = self.g.execute(WEB, "profile.set", {"field": field, "value": SECRET_NOTE})
+            self.assertFalse(r.ok)
+            self.assertIn("enter it on the Jetson", r.message)
+        r = self.g.execute(WEB, "profile.set", {"values": json.dumps({"book": "John", "notes": "x"})})
+        self.assertFalse(r.ok, "all or nothing")
+        self.assertEqual(self.program()["draft"]["metadata"], {})
+        self.run_ok(WEB, "profile.set", {"field": "rights", "value": "public_domain"})  # a choice, not free text
+        self.run_ok(CONSOLE, "profile.set", {"field": "notes", "value": SECRET_NOTE})
+
+    def test_the_website_status_carries_only_a_public_program_label(self):
+        link = box2_link.Link(self.home.paths, transport=lambda *a: b"{}")
+        self.scripture()
+        body = link.status_body(self.clock())
+        self.assertIsNone(body["program"], "a draft is not reported")
+        self.assertIn({"id": "scripture", "label": "Scripture reading"}, body["profiles"])
+        self.assertNotIn("piano", [p["id"] for p in body["profiles"]])
+        self.run_ok(CLI, "profile.begin", {"audience": "private"})
+        self.assertIsNone(link.status_body(self.clock())["program"], "private practice is not reported")
+        self.run_ok(CLI, "profile.end", {})
+        self.run_ok(CLI, "profile.begin", {"audience": "public"})
+        body = link.status_body(self.clock())
+        self.assertEqual(body["program"], {"profile": "scripture", "label": "Scripture reading"})
+        text = json.dumps(body)
+        for leak in (SECRET_NOTE, "Ruth Example", "John", "16-21"):
+            self.assertNotIn(leak, text)
+
     def test_ended_programs_keep_no_metadata(self):
         self.scripture()
         self.run_ok(CLI, "profile.begin", {"audience": "public"})
@@ -389,6 +424,103 @@ class CliTests(Base):
         self.assertEqual(self.mode(), "private_rehearsal")
         self.cli("end")
         self.assertEqual(self.mode(), "standby")
+
+
+class ConsoleProgramTests(ConsoleTestBase):
+    def setUp(self):
+        super().setUp()
+        self.home.set_state(desired="on", view="privacy")  # standby, whatever the hour
+        self.rendered = []
+        self.app.preview_renderer = lambda: self.rendered.append(1) or b"\x89PNG fake"
+        self.login()
+
+    def program(self):
+        return box2_profiles.ProgramStore(self.home.paths.home).load()
+
+    def dashboard(self):
+        _, page = self.request("GET", "/")
+        return page.decode()
+
+    def test_choose_describe_preview_and_begin_from_the_console(self):
+        page = self.dashboard()
+        self.assertIn('id="program"', page)
+        self.assertIn('<option value="scripture">Scripture reading</option>', page)
+        self.assertNotIn('value="piano"', page, "unavailable profiles are not offered")
+        resp, _ = self.post("/action/profile-select", {"profile": "scripture"})
+        self.assertEqual(resp.status, 303)
+        page = self.dashboard()
+        self.assertIn('name="f_book"', page)
+        self.assertIn("(private: never on air)", page)
+        self.assertIn("Not ready to go public", page)
+        self.assertNotIn("profile-begin-public", page, "the on-air form appears only once the draft is ready")
+        self.post("/action/profile-set", {"f_speaker": "Ruth <Example>", "f_book": "John", "f_chapter": "3",
+                                          "f_verses": "16-21", "f_rights": "public_domain", "f_notes": SECRET_NOTE})
+        meta = self.program()["draft"]["metadata"]
+        self.assertEqual((meta["book"], meta["rights"], meta["notes"]), ("John", "public_domain", SECRET_NOTE))
+        page = self.dashboard()
+        self.assertIn("Ruth &lt;Example&gt;", page, "values are escaped")
+        self.assertIn("Ready to go public.", page)
+        self.assertIn('/program/preview.png?rev=', page)
+        resp, img = self.request("GET", "/program/preview.png?rev=2")
+        self.assertEqual((resp.status, resp.getheader("Content-Type")), (200, "image/png"))
+        self.request("GET", "/program/preview.png?rev=2")
+        self.assertEqual(len(self.rendered), 1, "rendered once per draft revision")
+        resp, body = self.post("/action/profile-begin-public", {}, accept_json=True)
+        self.assertEqual(resp.status, 409)
+        self.assertIn("confirmation", json.loads(body)["message"])
+        self.assertEqual(self.home.decision().mode.value, "standby")
+        resp, body = self.post("/action/profile-begin-public", {"confirm_public": "yes"}, accept_json=True)
+        self.assertEqual(resp.status, 200, body)
+        self.assertEqual(self.home.decision().mode.value, "public_stage")
+        self.assertIn("Live: Scripture reading", self.dashboard())
+        resp, body = self.post("/action/profile-end", {"then": "standby"}, accept_json=True)
+        self.assertEqual(resp.status, 200, body)
+        self.assertEqual(self.home.decision().mode.value, "standby")
+        self.assertIsNone(self.program()["live"])
+
+    def test_private_practice_from_the_console_and_csrf(self):
+        resp, _ = self.post("/action/profile-select", {"profile": "speech_practice"}, csrf=False)
+        self.assertEqual(resp.status, 403)
+        self.assertIsNone(self.program()["draft"])
+        self.post("/action/profile-select", {"profile": "speech_practice"})
+        resp, body = self.post("/action/profile-begin-private", {"minutes": "15"}, accept_json=True)
+        self.assertEqual(resp.status, 200, body)
+        self.assertEqual(self.home.decision().mode.value, "private_rehearsal")
+        self.assertEqual(self.program()["live"]["audience"], "private")
+        self.post("/action/profile-end", {"then": "stay"})
+        self.assertIsNone(self.program()["live"])
+        self.assertEqual(self.home.decision().mode.value, "standby")
+
+    def test_news_items_and_clearing_from_the_console(self):
+        self.post("/action/profile-select", {"profile": "news"})
+        resp, body = self.post("/action/profile-news-add", {"headline": "Council votes", "kind": "reported"},
+                               accept_json=True)
+        self.assertEqual(resp.status, 409, "a reported item needs its source and date")
+        self.post("/action/profile-news-add", {"headline": "Council votes", "kind": "reported", "source": "AP",
+                                               "date": "2026-12-05"})
+        self.assertIn("REPORTED BY AP", self.dashboard())
+        self.post("/action/profile-news-remove", {"number": "1"})
+        self.assertEqual(self.program()["draft"]["news"], [])
+        self.post("/action/profile-clear")
+        self.assertIsNone(self.program()["draft"])
+        resp, _ = self.request("GET", "/program/preview.png")
+        self.assertEqual(resp.status, 404)
+
+    def test_the_real_preview_is_a_png_rendered_off_air(self):
+        self.app.preview_renderer = self.app._render_program_preview
+        self.post("/action/profile-select", {"profile": "public_address"})
+        self.post("/action/profile-set", {"f_speaker": "Ruth Example", "f_title": "Budget night"})
+        resp, img = self.request("GET", "/program/preview.png?rev=1")
+        self.assertEqual(resp.status, 200, img[:300])
+        self.assertTrue(img.startswith(b"\x89PNG"), img[:40])
+        self.assertEqual(self.home.decision().mode.value, "standby")
+        self.assertFalse(list(self.home.paths.home.glob("*.png")), "no preview file is left behind")
+
+    def test_a_broken_program_file_never_breaks_the_dashboard(self):
+        (self.home.paths.home / "program.json").write_text("{not json")
+        resp, page = self.request("GET", "/")
+        self.assertEqual(resp.status, 200)
+        self.assertIn('id="status"', page.decode())
 
 
 if __name__ == "__main__":

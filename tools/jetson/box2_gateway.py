@@ -502,6 +502,14 @@ def _profile_set(ctx: Ctx, args: Dict[str, Any]) -> str:
         if "field" not in args:
             raise ValueError("give field and value, or values")
         values = {args["field"]: args.get("value", "")}
+    if not ctx.principal.local:  # private notes are typed only at the venue: they never pass through a website
+        draft = c.program_store.load().get("draft") or {}
+        prof = c.catalog().get(draft.get("profile"))
+        for name in values:
+            f = prof.field(name) if prof else None
+            if f is not None and not f.public and not f.choices:
+                raise ValueError(f"{name} is private: enter it on the Jetson (CLI or Director Console), so it never "
+                                 "passes through the website or chat")
     d = _profile_call(lambda: box2_profiles.set_fields(c.program_store, c.catalog(), values, _who(ctx),
                                                         link_domains=c.link_domains(), now=ctx.now))
     return _pdone(ctx, f"Saved {', '.join(sorted(values))} (draft, not on air; {len(d['metadata'])} field(s) set).")

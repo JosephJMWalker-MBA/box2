@@ -113,4 +113,38 @@ check(str_contains($html,'box2-stream gateway grant website:host view.public'),'
 query("UPDATE director_status SET received_at=? WHERE id=1",[utc(new DateTimeImmutable('-10 minutes'))]);
 ob_start();require dirname(__DIR__).'/app/views/director.php';$html=ob_get_clean();
 check(str_contains($html,'No contact for 10 min') && !preg_match('#<button class="secondary" >#',$html),'stale contact disables every command');
+
+// ---- Issue #11 Oration: programming profiles through the same queue
+query("UPDATE director_status SET received_at=? WHERE id=1",[utc()]);
+query("UPDATE director_commands SET state='expired' WHERE state IN ('queued','delivered')");
+$args=fn(string $id): array => json_decode(query('SELECT body FROM director_commands WHERE id=?',[$id])->fetchColumn(),true);
+foreach ([['profile'=>'Scripture'],['profile'=>'../x'],['profile'=>'']] as $bad) {
+    try {director_queue(['command'=>'profile.select']+$bad);check(false,'bad profile id refused');} catch (InvalidArgumentException) {check(true,'profile id pattern enforced');}
+}
+$pid=director_queue(['command'=>'profile.select','profile'=>'scripture']);
+check($args($pid)['cmd']==='profile.select' && $args($pid)['args']==['profile'=>'scripture'],'profile selection queued (a draft only)');
+$sid=director_queue(['command'=>'profile.set','field'=>'speaker','value'=>"Ruth\r\nExample"]);
+check($args($sid)['args']==['field'=>'speaker','value'=>'Ruth Example'],'a detail is one line; the Jetson checks it against the profile');
+try {director_queue(['command'=>'profile.set','field'=>'speaker','value'=>str_repeat('x',201)]);check(false,'long value refused');} catch (InvalidArgumentException) {check(true,'detail length enforced');}
+try {director_queue(['command'=>'profile.news.add','headline'=>'Council votes','kind'=>'reported','date'=>'2026-13-40']);check(false,'bad date refused');} catch (InvalidArgumentException) {check(true,'news date must be a real YYYY-MM-DD date');}
+try {director_queue(['command'=>'profile.news.add','headline'=>'Council votes','kind'=>'rumour']);check(false,'unknown kind refused');} catch (InvalidArgumentException) {check(true,'news kind allow-listed');}
+$nid=director_queue(['command'=>'profile.news.add','headline'=>'Council votes','kind'=>'reported','source'=>'AP','date'=>'2026-12-05']);
+check($args($nid)['args']==['headline'=>'Council votes','kind'=>'reported','source'=>'AP','date'=>'2026-12-05'],'news item queued with its label');
+$bid=director_queue(['command'=>'profile.begin.private','minutes'=>'20','audience'=>'public']);
+check($args($bid)['cmd']==='profile.begin' && $args($bid)['args']==['audience'=>'private','minutes'=>20],'begin private: fixed audience cannot be overridden');
+try {director_queue(['command'=>'profile.begin.public']);check(false,'on-air program without confirmation refused');} catch (InvalidArgumentException) {check(true,'beginning a program on air needs the confirmation');}
+$gid=director_queue(['command'=>'profile.begin.public','confirm_public'=>'yes']);
+check($args($gid)['args']==['audience'=>'public','confirm_public'=>true],'begin public carries the confirmation');
+check(query('SELECT command FROM director_commands WHERE id=?',[$gid])->fetchColumn()==='profile.begin.public','the queue keeps the website button for its label');
+query("UPDATE director_commands SET state='expired' WHERE state='queued'");
+director_poll(status_env(['status'=>['mode'=>'public_stage','mode_label'=>'Public stage','service_running'=>true,
+    'program'=>['profile'=>'scripture','label'=>'Scripture <reading>'],
+    'profiles'=>[['id'=>'standup','label'=>'Stand-up comedy'],['id'=>'scripture','label'=>'Scripture reading']],
+    'gateway'=>['website_capabilities'=>['view.safe','profile.manage']]]]));
+ob_start();require dirname(__DIR__).'/app/views/director.php';$html=ob_get_clean();
+check(str_contains($html,'Scripture &lt;reading&gt;'),'the program on air is shown, escaped');
+check(str_contains($html,'<option value="scripture">Scripture reading</option>'),'profiles offered from the Jetson\'s catalog');
+check(preg_match('#value="profile.select">.*?<button class="secondary" >#s',$html)===1,'profile.manage enables choosing a program');
+check(str_contains($html,'box2-stream gateway grant website:host capture.private'),'beginning private practice also needs capture.private');
+check(str_contains($html,'box2-stream gateway grant website:host view.public'),'beginning on air also needs view.public');
 echo "director checks: {$checks}\n";

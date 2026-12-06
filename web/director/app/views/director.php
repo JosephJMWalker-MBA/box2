@@ -41,32 +41,42 @@ $paused = $fresh && (!empty($s['gateway']['remote_paused']) || !empty($s['gatewa
 <dt>Stream service</dt><dd><?= ($s['service_running'] ?? false) ? 'running' : 'NOT running' ?></dd>
 <?php if (is_array($s['standby_sign'] ?? null)): ?><dt>Standby picture</dt><dd><?= e(($s['standby_sign']['show_sign'] ?? false) ? 'wall sign' : 'BOX 2 card') ?> (<?= e((string)($s['standby_sign']['state'] ?? '?')) ?>)</dd><?php endif; ?>
 <?php if (is_array($s['stage'] ?? null)): ?><dt>Stage</dt><dd><?= e((string)($s['stage']['state'] ?? '')) ?><?= isset($s['stage']['elapsed_s']) ? e(' · ' . gmdate('i:s', (int)$s['stage']['elapsed_s'])) : '' ?><?= isset($s['stage']['allotted_s']) ? e(' of ' . gmdate('i:s', (int)$s['stage']['allotted_s'])) : '' ?></dd><?php endif; ?>
+<?php if (is_array($s['program'] ?? null) && is_string($s['program']['label'] ?? null)): ?><dt>Program on air</dt><dd id="director-program"><?= e($s['program']['label']) ?></dd><?php endif; ?>
 <dt>Next live window</dt><dd><?= e(is_array($s['next_live_window_local'] ?? null) ? implode(' – ', array_map('strval', $s['next_live_window_local'])) : (string)($s['next_live_window_local'] ?? 'none')) ?></dd>
 <dt>Commands from this site</dt><dd><?= $paused ? 'PAUSED on the Jetson' : ($fresh ? 'accepted (subject to the Jetson\'s grants)' : 'not until the Jetson is in contact') ?></dd>
 </dl>
 <?php endif; ?>
 </section>
 <?php
-$groups = ['safe' => 'Room', 'session' => 'Rehearsal or recording', 'stage' => 'Stage', 'messages' => 'Ticker messages (they always expire; "house" runs in standby and private alike)', 'stream' => 'Stream', 'public' => 'On air (needs an owner grant on the Jetson)'];
-$labels = ['then' => 'Afterwards', 'minutes' => 'Minutes', 'hours' => 'Hours', 'phase' => 'Shown during', 'text' => 'Message', 'booking' => 'Booking reference', 'id' => 'Message number'];
+$groups = ['safe' => 'Room', 'session' => 'Rehearsal or recording', 'stage' => 'Stage', 'messages' => 'Ticker messages (they always expire; "house" runs in standby and private alike)', 'program' => 'Program (choose and describe it, then begin it; nothing goes on air until it begins on the public stage; private notes are entered only at the venue)', 'stream' => 'Stream', 'public' => 'On air (needs an owner grant on the Jetson)'];
+$labels = ['then' => 'Afterwards', 'minutes' => 'Minutes', 'hours' => 'Hours', 'phase' => 'Shown during', 'text' => 'Message', 'booking' => 'Booking reference', 'id' => 'Message number',
+    'profile' => 'Programming profile', 'field' => 'Detail (e.g. speaker, title, book, chapter, verses, translation, rights)', 'value' => 'Value', 'headline' => 'Headline', 'kind' => 'Kind',
+    'source' => 'Source (needed for reported items)', 'date' => 'Date reported', 'number' => 'Item number', 'rehearsal_minutes' => 'As a timed public rehearsal (minutes, optional)'];
+$profiles = $fresh && is_array($s['profiles'] ?? null) ? array_values(array_filter($s['profiles'], fn($p): bool => is_array($p) && is_string($p['id'] ?? null) && is_string($p['label'] ?? null))) : [];
 foreach ($groups as $group => $heading):
     $items = array_filter(DIRECTOR_COMMANDS, fn(array $c): bool => $c['group'] === $group);
 ?>
 <section class="panel director-group"><h2><?= e($heading) ?></h2>
 <?php foreach ($items as $command => $spec):
-    $allowed = $fresh && !$paused && in_array($spec['cap'], $caps, true);
+    $needs = array_merge([$spec['cap']], $spec['also'] ?? []);
+    $missing = array_values(array_diff($needs, $caps));
+    $allowed = $fresh && !$paused && $missing === [];
 ?>
 <form method="post" action="<?= e(url('/admin/director/command')) ?>" class="director-command">
 <input type="hidden" name="csrf" value="<?= e(csrf()) ?>"><input type="hidden" name="command" value="<?= e($command) ?>">
 <?php foreach (($spec['args'] ?? []) as $name => $rule): $id = 'd-' . str_replace('.', '-', $command) . '-' . $name; ?>
 <?php $label = $labels[$name] ?? ucfirst($name); if ($rule === 'text'): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" maxlength="140" required>
+<?php elseif ($rule === 'profile' && $profiles !== []): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><select id="<?= e($id) ?>" name="<?= e($name) ?>"><?php foreach ($profiles as $p): ?><option value="<?= e($p['id']) ?>"><?= e($p['label']) ?></option><?php endforeach; ?></select>
+<?php elseif ($rule === 'profile' || $rule === 'field'): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" maxlength="32" pattern="[a-z][a-z0-9_]*" required>
+<?php elseif ($rule === 'line'): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" maxlength="200">
+<?php elseif ($rule === 'date'): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" type="date">
 <?php elseif ($rule === 'id'): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" maxlength="40" pattern="[A-Za-z0-9_-]+">
 <?php elseif (is_int($rule[0] ?? null)): ?><label for="<?= e($id) ?>"><?= e($label) ?></label><input id="<?= e($id) ?>" name="<?= e($name) ?>" type="number" min="<?= (int)$rule[0] ?>" max="<?= (int)$rule[1] ?>" inputmode="numeric"<?= $name === 'hours' ? ' required' : '' ?>>
 <?php else: ?><label for="<?= e($id) ?>"><?= e($label) ?></label><select id="<?= e($id) ?>" name="<?= e($name) ?>"><?php foreach ($rule as $option): ?><option value="<?= e($option) ?>"><?= e($option) ?></option><?php endforeach; ?></select>
 <?php endif; endforeach; ?>
 <?php if (!empty($spec['confirm'])): ?><label class="check"><input type="checkbox" name="confirm_public" value="yes" required> This puts the stage on air</label><?php endif; ?>
 <button class="<?= $group === 'public' ? 'danger' : 'secondary' ?>" <?= $allowed ? '' : 'disabled' ?>><?= e($spec['label']) ?></button>
-<?php if (!$allowed && $fresh && !$paused): ?><small>Not granted to this site. On the Jetson: <code>box2-stream gateway grant website:host <?= e($spec['cap']) ?></code></small><?php endif; ?>
+<?php if (!$allowed && $fresh && !$paused): ?><small>Not granted to this site. On the Jetson: <?php foreach ($missing as $cap): ?><code>box2-stream gateway grant website:host <?= e($cap) ?></code> <?php endforeach; ?></small><?php endif; ?>
 </form>
 <?php endforeach; ?>
 </section>
