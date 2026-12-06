@@ -72,6 +72,16 @@
   "stage_mic_enabled": true,
   "radio_control_enabled": true,
   "chessheat_enabled": true,
+  "layouts": {
+    "_comment": "Issue #11 adaptive layouts for house programming (standby, private and private rehearsal look the same; a live set or reading always stays stage-first). Off until the owner enables it; when on, the ChessHeat feed in ~/box2-stream/chessheat replaces the self-play card. See docs/runbooks/ADAPTIVE_LAYOUTS.md.",
+    "enabled": false,
+    "rotation": [["house_sign", 300], ["chessheat_live", 240], ["chess_chill", 600], ["position_study", 180]],
+    "transition": "crossfade",
+    "transition_s": 1.0,
+    "between_sets": false,
+    "segments": {},
+    "chessheat": {"dir": "chessheat", "stale_after_s": 120, "drop_after_s": 1800, "metric": "mean_cp_regret", "role": "all"}
+  },
   "programming": {
     "_comment": "Programming profiles (docs/runbooks/PROGRAMMING_PROFILES.md, section 9). Built-in: standup (the nightly default), scripture, literary, book_club, speech_practice, public_address, news. Add one with {\"my_id\": {\"extends\": \"literary\", \"label\": ..., \"badge\": ...}} or change a built-in by naming it. A profile never decides whether the room is on air.",
     "profiles": {}

@@ -46,6 +46,7 @@ import time
 import urllib.parse
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -60,6 +61,7 @@ try:
     import box2_capture
     import box2_control
     import box2_gateway
+    import box2_layout_model
     import box2_presentation
     import box2_profiles
     import box2_promo
@@ -69,6 +71,7 @@ except ImportError:  # pragma: no cover
     from tools.jetson import (box2_archive, box2_audio_diag, box2_authority, box2_capture,  # type: ignore
                               box2_control, box2_gateway, box2_presentation, box2_profiles, box2_promo, box2_reading,
                               box2_sessions)
+    from tools.jetson import box2_layout_model  # type: ignore
 
 STATIC_DIR = CODE_DIR / "console"
 STATIC_FILES = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8"}
@@ -400,6 +403,10 @@ class ConsoleApp:
         self.transcribe_launcher = transcribe_launcher
         self.preview_renderer: Callable[[], bytes] = self._render_program_preview
         self._preview_cache: Tuple[Any, bytes] = (None, b"")
+        # Issue #11 layouts: house-segment stills, rendered one at a time in a child process (bounded on the Orin)
+        self.layout_preview_renderer: Callable[[str, str], bytes] = self._render_layout_preview
+        self._layout_previews: Dict[Tuple[str, str], Tuple[Any, bytes]] = {}
+        self._layout_preview_lock = threading.Lock()
         self._store = None
         self.audit = box2_authority.AuditLog(paths.audit)
         # Issue #11 V2: the console's commands go through the shared gateway as a local owner principal; the
@@ -496,6 +503,9 @@ class ConsoleApp:
             return self.sessions_page(req, ws)
         if path == "/program/preview.png":
             return self.program_preview()
+        m = re.fullmatch(r"/layout/preview/([a-z_]{1,32})\.png", path)
+        if m:
+            return self.layout_preview(m.group(1), req.q("room", "standby"))
         m = re.fullmatch(r"/sessions/([^/]+)", path)
         if m and SID_RE.match(m.group(1)):
             return self.session_page(m.group(1), ws)
@@ -681,11 +691,12 @@ class ConsoleApp:
             + "</div></section>")
         stage_html = self._stage_card(button, hidden)
         program_html = self._program_card(button, hidden, st)
+        house_html = self._house_card(button, hidden)
         info_html = (f"<section class=\"card muted\"><p>Schedule: {esc(st['schedule'])}. Next live window: "
                      f"{esc(window_text(st.get('next_live_window_local')))}.</p>"
                      f"<p>{esc(st.get('nvr_independent_recording') or '')}</p>"
                      f"<p>Now: <span id=\"now\">{esc(st['now_local'])}</span></p></section>")
-        body = status_html + program_html + session_html + stage_html + modes_html + info_html
+        body = status_html + program_html + session_html + stage_html + modes_html + house_html + info_html
         return Response(200, self.page("Status", body, ws, self._take_flash(ws)).encode())
 
     def _stage_card(self, button, hidden: str) -> str:
@@ -874,6 +885,180 @@ class ConsoleApp:
             except Exception as exc:  # subprocess timeout and the like
                 return Response.text(503, f"Preview unavailable ({type(exc).__name__}).")
         return Response(200, self._preview_cache[1], "image/png")
+
+    # ----- house programming: layouts, the program guide and ticker lines (Issue #11) --------------------------
+    def _house_card(self, button, hidden: str) -> str:
+        """What house programming shows between shows: the segment on air, hold / next / release, the rotation,
+        previews, the program guide and the owner's ticker lines. Nothing here changes what the room shows."""
+        L = box2_layout_model
+        try:
+            s = L.settings(self.paths.cfg())
+            now = self.clock()
+            eff = L.LayoutStore(self.paths.home / L.STATE_FILE).effective(s, now)
+            guide = L.LayoutStore(self.paths.home / L.STATE_FILE).guide()
+            feed = L.cf.ChessFeed(self.paths.home, s).poll(now, force=True)
+            avail = {sid: L.segment_content(sid, s, feed, now, now) for sid in L.SEGMENTS}
+            rows = box2_gateway.message_store(self.paths).load()
+        except Exception as exc:  # a broken layout, feed or message file never breaks the dashboard
+            return (f"<section id=\"house\" class=\"card\"><h2>House programming</h2><p class=\"warn\">The "
+                    f"layout settings could not be read ({esc(type(exc).__name__)}).</p></section>")
+        label = lambda sid: L.SEGMENTS.get(sid, {}).get("label", sid)
+        live = (box2_control.read_json(self.paths.status) or {}).get("layout") if self._service_alive() else None
+        parts = ["<section id=\"house\" class=\"card\"><h2>House programming</h2>"]
+        if not s["enabled"]:
+            parts.append("<p id=\"layout-line\">Layouts are <b>off</b> (config.json <code>layouts.enabled</code>): "
+                         "the wall sign and the countdown as before. Changes here take effect once they are on.</p>")
+        elif isinstance(live, dict) and live.get("segment"):
+            nxt = live.get("next")
+            parts.append(f"<p id=\"layout-line\">On air between shows: <b>{esc(label(live['segment']))}</b> "
+                         f"({esc(live.get('why', ''))})" + (f"; next {esc(label(nxt))}" if nxt else "") + ".</p>")
+        else:
+            parts.append("<p id=\"layout-line\">Layouts are on; the stream service is not reporting a segment "
+                         "(not running, or a set or reading is on air).</p>")
+        parts.append("<p class=\"muted\">Only standby, private and private rehearsal (they look the same). A live "
+                     "set or reading always keeps the stage picture.</p>")
+        hold = eff.get("hold")
+        if hold:
+            until = "until released" if hold.get("until") is None else (
+                "until " + self._clock(hold["until"]))
+            parts.append(f"<p id=\"layout-hold\">Holding <b>{esc(label(hold['segment']))}</b> {esc(until)}.</p>")
+        fs = f"ChessHeat feed: {feed.status}" + (f", {int(feed.age_s)} s old" if feed.age_s is not None else "")
+        parts.append(f"<p id=\"layout-feed\" class=\"muted\">{esc(fs)}; library {len(feed.library)}; validated "
+                     f"studies {len(feed.studies)}.</p>")
+        opts = "".join(
+            f"<option value=\"{esc(sid)}\">{esc(label(sid))}"
+            + ("" if c.available else f" (unavailable: {esc(c.reason)})") + "</option>" for sid, c in avail.items())
+        parts.append(
+            f"<form method=\"post\" action=\"/action/layout-hold\" class=\"inline\">{hidden}"
+            f"<label for=\"lay-seg\">Hold a segment</label><select id=\"lay-seg\" name=\"segment\">{opts}</select>"
+            "<label for=\"lay-min\">Minutes (empty: until released)</label><input id=\"lay-min\" name=\"minutes\" "
+            f"type=\"number\" min=\"1\" max=\"{int(L.MAX_HOLD_MIN)}\" inputmode=\"numeric\">"
+            "<button type=\"submit\">Hold</button></form><div class=\"buttons\">"
+            + button("layout-next", "Next segment", "secondary")
+            + (button("layout-release", "Release hold", "secondary") if hold else "") + "</div>")
+        rot = ", ".join(f"{sid}={int(d)}" for sid, d in eff["rotation"])
+        parts.append(
+            "<details><summary>Rotation" + (" (your override)" if eff.get("overridden") else "") + "</summary>"
+            f"<p class=\"muted\">Segment=seconds, {L.MIN_DWELL:g}-{L.MAX_DWELL:g} s each, in order. Unavailable "
+            "segments are skipped; the wall sign fills in.</p>"
+            f"<form method=\"post\" action=\"/action/layout-rotation\">{hidden}<label for=\"lay-rot\">Rotation"
+            f"</label><input id=\"lay-rot\" name=\"spec\" maxlength=\"200\" value=\"{esc(rot)}\">"
+            "<button type=\"submit\">Set rotation</button></form>"
+            + (button("layout-rotation-default", "Back to config.json", "secondary") if eff.get("overridden") else "")
+            + "</details>")
+        figs = []
+        for sid, c in avail.items():
+            if not c.available:
+                figs.append(f"<p class=\"muted\">{esc(label(sid))}: unavailable ({esc(c.reason)}).</p>")
+                continue
+            figs.append(f"<figure class=\"preview\"><img src=\"/layout/preview/{esc(sid)}.png?room=standby\" "
+                        f"alt=\"Preview of {esc(label(sid))} in house programming\" width=\"640\" height=\"360\" "
+                        f"loading=\"lazy\"><figcaption class=\"muted\">{esc(label(sid))} ({esc(c.composition)})"
+                        + (", SYNTHETIC test data" if c.synthetic else "")
+                        + f". <a href=\"/layout/preview/{esc(sid)}.png?room=private\">Private-room version</a>"
+                        "</figcaption></figure>")
+        parts.append("<details id=\"layout-previews\"><summary>Previews (nothing goes on air)</summary>"
+                     + "".join(figs) + "<p class=\"muted\">The room is a labelled synthetic stand-in in every "
+                     "still.</p></details>")
+        items = "".join(
+            f"<li>{esc(g['text'])} "
+            + button("guide-remove", "Remove", "secondary", f"<input type=\"hidden\" name=\"id\" value=\"{esc(g['id'])}\">")
+            + "</li>" for g in guide)
+        parts.append(
+            "<h3>Program guide</h3>" + (f"<ul id=\"guide\">{items}</ul>" if items else "<p class=\"muted\">Empty. "
+            "The guide always shows the next live show from the schedule.</p>")
+            + f"<form method=\"post\" action=\"/action/guide-add\" class=\"inline\">{hidden}"
+            f"<label for=\"guide-text\">Guide line</label><input id=\"guide-text\" name=\"text\" "
+            f"maxlength=\"{L.MAX_GUIDE_TEXT}\" required><button type=\"submit\">Add</button></form>")
+        lines = []
+        for r in sorted(rows, key=lambda r: (int(r.get("order", 0) or 0), str(r.get("id")))):
+            end = r.get("end_epoch")
+            if end is not None and now >= float(end):
+                continue
+            scope = ", ".join(r.get("phases") or [])
+            if r.get("segments"):
+                scope = "house: " + ", ".join(label(x) for x in r["segments"])
+            if r.get("profiles"):
+                scope += "; program " + ", ".join(r["profiles"])
+            lines.append(f"<li>{esc(r.get('text', ''))} <small class=\"muted\">({esc(scope)}"
+                         + (f"; until {esc(self._clock(end))}" if end else "") + ")</small> "
+                         + button("message-remove", "Remove", "secondary",
+                                  f"<input type=\"hidden\" name=\"id\" value=\"{esc(r.get('id'))}\">") + "</li>")
+        phases = "".join(f"<option value=\"{p}\">{t}</option>" for p, t in (
+            ("all", "Always"), ("house", "Between shows (house programming)"), ("live", "During sets"),
+            ("between", "Between sets")))
+        segs = "<option value=\"\">Any</option>" + "".join(
+            f"<option value=\"{esc(sid)}\">{esc(label(sid))}</option>" for sid in L.SEGMENTS)
+        parts.append(
+            "<h3>Ticker lines</h3>" + (f"<ul id=\"ticker-lines\">{''.join(lines)}</ul>" if lines else
+                                      "<p class=\"muted\">No owner lines.</p>")
+            + f"<form method=\"post\" action=\"/action/message-add\">{hidden}"
+            "<label for=\"msg-text\">Ticker line</label><input id=\"msg-text\" name=\"text\" maxlength=\"200\" "
+            f"required><label for=\"msg-phase\">When</label><select id=\"msg-phase\" name=\"phase\">{phases}"
+            "</select><label for=\"msg-seg\">Only during house segment</label><select id=\"msg-seg\" "
+            f"name=\"segment\">{segs}</select><label for=\"msg-hours\">Hours (every line expires)</label>"
+            "<input id=\"msg-hours\" name=\"hours\" type=\"number\" min=\"0.05\" max=\"2160\" step=\"any\" "
+            "value=\"24\" inputmode=\"decimal\" required><button type=\"submit\">Add line</button></form>"
+            "<p class=\"muted\">Lines never claim someone is on stage; the stream checks every line.</p></section>")
+        return "".join(parts)
+
+    def _service_alive(self) -> bool:
+        try:
+            return bool(box2_control.service_alive(self.paths, self.clock()))
+        except Exception:
+            return False
+
+    def _clock(self, epoch: float) -> str:
+        tz = box2_authority.ShowSchedule.from_config(self.paths.cfg()).tz
+        return box2_gateway._fmt_local(datetime.fromtimestamp(float(epoch), timezone.utc).astimezone(tz))
+
+    def _layout_signature(self) -> Tuple[Any, ...]:
+        """What a house preview depends on: the owner's files, the ChessHeat folder and the minute."""
+        L = box2_layout_model
+        sig: List[Any] = [int(self.clock() // 60)]
+        feed_dir = L.cf.ChessFeed(self.paths.home, L.settings(self.paths.cfg())).root
+        for f in (self.paths.config, self.paths.home / L.STATE_FILE, self.paths.home / "messages.json",
+                  feed_dir / "current.json", feed_dir / "studies.json", feed_dir / "library"):
+            try:
+                st = f.stat()
+                sig.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append(None)
+        return tuple(sig)
+
+    def _render_layout_preview(self, segment: str, room: str) -> bytes:
+        """A still of one house segment, rendered by the stream code in a child process. Nothing goes on air."""
+        work = Path(tempfile.mkdtemp(prefix="box2-layout-"))
+        try:
+            out = work / "preview.png"
+            env = dict(os.environ, BOX2_HOME=str(self.paths.home))
+            r = subprocess.run([sys.executable, str(CODE_DIR / "box2_stream.py"), "layout", "preview", segment,
+                                "--png", str(out), "--room", room], capture_output=True, text=True, timeout=60,
+                               env=env)
+            if r.returncode != 0 or not out.exists():
+                raise box2_control.CommandError((r.stderr or r.stdout).strip()[-300:] or "the preview failed")
+            return out.read_bytes()
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def layout_preview(self, segment: str, room: str) -> Response:
+        if segment not in box2_layout_model.SEGMENTS or room not in ("standby", "private"):
+            return Response.text(404, "Not found")
+        with self._layout_preview_lock:  # one render at a time
+            try:
+                key = self._layout_signature()
+            except Exception:
+                key = None
+            cached = self._layout_previews.get((segment, room))
+            if cached is None or cached[0] != key or key is None:
+                try:
+                    cached = (key, self.layout_preview_renderer(segment, room))
+                except (box2_control.CommandError, OSError, ValueError) as exc:
+                    return Response.text(503, f"Preview unavailable: {exc}")
+                except Exception as exc:
+                    return Response.text(503, f"Preview unavailable ({type(exc).__name__}).")
+                self._layout_previews[(segment, room)] = cached
+        return Response(200, cached[1], "image/png")
 
     def sessions_page(self, req: Request, ws: WebSession) -> Response:
         q = req.q("q").strip()[:200]
@@ -1253,8 +1438,16 @@ class ConsoleApp:
         "profile-begin-private": ("profile.begin", ("minutes",)),
         "profile-begin-public": ("profile.begin", ("rehearsal_minutes", "record")),
         "profile-end": ("profile.end", ("then",)),
+        # Issue #11 layouts: house programming, the program guide and the owner's ticker lines
+        "layout-hold": ("layout.hold", ("segment", "minutes")), "layout-release": ("layout.release", ()),
+        "layout-next": ("layout.next", ()), "layout-rotation": ("layout.rotation", ("spec",)),
+        "layout-rotation-default": ("layout.rotation", ()),
+        "guide-add": ("guide.add", ("text",)), "guide-remove": ("guide.remove", ("id",)),
+        "message-add": ("message.add", ("text", "phase", "segment", "hours")),
+        "message-remove": ("message.remove", ("id",)),
     }
-    FIXED_ARGS = {"profile-begin-private": {"audience": "private"}, "profile-begin-public": {"audience": "public"}}
+    FIXED_ARGS = {"profile-begin-private": {"audience": "private"}, "profile-begin-public": {"audience": "public"},
+                  "layout-rotation-default": {"spec": "default"}}
 
     def action(self, name: str, form: Dict[str, str], ws: WebSession) -> str:
         if name == "profile-set":  # the draft's fields, each posted as f_NAME (empty clears it)
@@ -1275,12 +1468,12 @@ class ConsoleApp:
 
     @staticmethod
     def _numbers(args: Dict[str, Any]) -> Dict[str, Any]:
-        for k in ("minutes", "rehearsal_minutes"):
+        for k in ("minutes", "rehearsal_minutes", "hours"):
             if k in args:
                 try:
                     args[k] = float(args[k])
                 except ValueError:
-                    raise box2_control.CommandError("Minutes must be a number.")
+                    raise box2_control.CommandError(f"{k.replace('_', ' ').capitalize()} must be a number.")
         return args
 
     def _gateway_run(self, cid: str, args: Dict[str, Any], form: Dict[str, str], ws: WebSession) -> str:

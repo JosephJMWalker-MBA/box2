@@ -75,6 +75,8 @@ RUNTIME_FILES=(
     box2_audio_diag.py
     box2_chessfeed.py
     box2_layouts.py
+    box2_layout_model.py
+    box2_layout_cli.py
     box2_message_cli.py
     box2_stage.py
     box2_stage_cli.py

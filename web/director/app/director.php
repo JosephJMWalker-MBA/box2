@@ -56,6 +56,13 @@ const DIRECTOR_COMMANDS = [
     'profile.begin.private' => ['cmd' => 'profile.begin', 'fixed' => ['audience' => 'private'], 'cap' => 'profile.manage', 'also' => ['capture.private'], 'label' => 'Begin private practice (recorded at the venue only)', 'group' => 'program', 'args' => ['minutes' => [1, 240]]],
     'profile.end' => ['cap' => 'profile.manage', 'label' => 'End the program', 'group' => 'program', 'args' => ['then' => ['stay', 'standby', 'private']]],
     'profile.begin.public' => ['cmd' => 'profile.begin', 'fixed' => ['audience' => 'public'], 'cap' => 'profile.manage', 'also' => ['view.public'], 'label' => 'Begin the program ON AIR', 'group' => 'public', 'confirm' => true, 'args' => ['rehearsal_minutes' => [1, 240]]],
+    // Issue #11 adaptive layouts: house programming only. They never change what the room shows and never interrupt
+    // a set or reading. Not granted to the website by default: box2-stream gateway grant website:host layout.manage
+    'layout.hold' => ['cap' => 'layout.manage', 'label' => 'Hold a house segment', 'group' => 'house', 'args' => ['segment' => ['house_sign', 'chessheat_live', 'chess_chill', 'position_study'], 'minutes' => [1, 720]]],
+    'layout.release' => ['cap' => 'layout.manage', 'label' => 'Release the hold (the rotation continues)', 'group' => 'house'],
+    'layout.next' => ['cap' => 'layout.manage', 'label' => 'Next house segment', 'group' => 'house'],
+    'guide.add' => ['cap' => 'layout.manage', 'label' => 'Add a program-guide line (up to 80 characters)', 'group' => 'house', 'args' => ['text' => 'text']],
+    'guide.remove' => ['cap' => 'layout.manage', 'label' => 'Remove a program-guide line', 'group' => 'house', 'args' => ['id' => 'id']],
 ];
 
 final class DirectorRejected extends RuntimeException

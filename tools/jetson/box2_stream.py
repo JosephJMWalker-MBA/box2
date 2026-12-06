@@ -144,9 +144,10 @@ try:
     import box2_profiles
     import box2_stage
     import box2_promo
+    import box2_layouts
 except ImportError:  # pragma: no cover - package-style import in tests
     from tools.jetson import box2_control, box2_session_cli, box2_sessions, box2_standby, box2_standby_cli
-    from tools.jetson import box2_presentation, box2_profiles, box2_stage, box2_promo
+    from tools.jetson import box2_presentation, box2_profiles, box2_stage, box2_promo, box2_layouts
 
 try:
     import box2_authority
@@ -849,12 +850,21 @@ def program_allows_ads(policy):
     return not (isinstance(policy, dict) and policy.get("ads") is False)
 
 
+def _layout_runtime(stream):
+    """The stream's layout runtime when Issue #11 layouts are on, else None (also for a stream without one)."""
+    rt = getattr(stream, 'layouts', None)
+    return rt if rt is not None and getattr(rt, 'enabled', False) else None
+
+
 def program_music_policy(policy, restrained_gain=0.05):
     """(music gain cap, instrumental beds only) for a live program's sound policy. None or standard: (1.0, False),
-    the stand-up show's normal mixing. restrained: a quiet instrumental stage bed at most. silence: no music."""
+    the stand-up show's normal mixing. restrained: a quiet instrumental stage bed at most. silence: no music.
+    beds: BOX 2's own generated instrumental stage beds at the normal level (house layouts: Chess & Chill)."""
     music = policy.get("music") if isinstance(policy, dict) else None
     if music == "silence":
         return 0.0, True
+    if music == "beds":
+        return 1.0, True
     if music == "restrained":
         return float(restrained_gain), True
     return 1.0, False
@@ -3621,8 +3631,16 @@ class DirectorStream:
             end_hour=self.show_end_hour,
         )
         self.countdown_overlay.schedule = self.schedule
+        # Issue #11 adaptive layouts (config.json "layouts", off by default): house programming only. When on,
+        # the ChessHeat feed replaces the legacy self-play card, whose engine worker is then not started.
+        self.layouts = box2_layouts.LayoutRuntime(HOME, cfg, self.out_w, self.out_h, self.top_matte_h)
+        self._between_composer = box2_layouts.Composer(self.out_w, self.out_h, self.top_matte_h, "cut", 0.0)
+        self._between_content = None
+        self._layout_error_logged = False
+        if self.layouts.enabled:
+            log("Layouts: house-programming rotation on (config.json layouts); live sets stay stage-first")
         self.chessheat_overlay = box2_chessheat.ChessHeatLiveOverlay(
-            start_worker=bool(cfg.get("chessheat_enabled", True)),
+            start_worker=bool(cfg.get("chessheat_enabled", True)) and not self.layouts.enabled,
             config_path=str(TICKER_FILE),
             card_w=self.countdown_overlay.card_w,
             card_h=int(round(362 * out_scale)),
@@ -4165,14 +4183,18 @@ class DirectorStream:
             program = self.program_runtime.tick(self.current_mode, now_e)
             stage = self._stage_view()
             phase = box2_presentation.phase_for(self.current_mode, stage, program)
+            rt = _layout_runtime(self)
+            segment = rt.content.segment if (rt is not None and rt.content is not None) else None
             messages = (box2_profiles.program_messages(self.presenter_messages, now_e, program) if program is not None
-                        else self.presenter_messages.active(now_e, phase))
+                        else self.presenter_messages.active(now_e, phase, segment=segment))
             plan = box2_presentation.plan(
                 now_e, self.current_mode, stage, self.ticker.data, self.ticker.jokes_data,
                 messages, self.schedule,
                 next_show_epoch=getattr(self, '_next_show_epoch', None), settings=self.presentation_settings,
                 program=program)
             self._apply_program(program, cur_mono)
+            if rt is not None:
+                plan = self._apply_layouts(plan, stage, program, now_e)
         except Exception as exc:
             # Fail neutral, never back to texts that could claim someone is on stage.
             if not self._plan_error_logged:
@@ -4198,6 +4220,63 @@ class DirectorStream:
             if plan.theme_note and (prev is None or prev.theme_note != plan.theme_note):
                 log(f"Presentation: {plan.theme_note}")
         return plan
+
+    def _apply_layouts(self, plan, stage, program, now_e):
+        """Issue #11 layouts: advance the house rotation (whatever the mode: the timing never reveals a
+        rehearsal), lead the house ticker with the segment, choose the between-sets composition, and the
+        Chess & Chill music policy (house programming only; a live program's own policy always wins)."""
+        if _layout_runtime(self) is None:
+            return plan
+        try:
+            content = self.layouts.update(now_e, plan.countdown_epoch, self.schedule.tz)
+            house = plan.phase == box2_presentation.HOUSE
+            if house:
+                plan = box2_layouts.decorate_plan(plan, content, self.layouts.guide)
+            self._between_content = box2_layouts.between_content(
+                self.layouts.settings, stage, self._is_performer_framed,
+                self.current_mode == box2_authority.OperatingMode.PUBLIC_STAGE, program is not None
+            ) if plan.phase == box2_presentation.BETWEEN else None
+            if (self._program_audio is None and house and content is not None and content.available
+                    and content.music == "chill"):
+                self._program_audio = {"music": "beds"}
+            self.stats['layout'] = self.layouts.status()
+        except Exception as exc:  # the plan without layouts; the composition falls back to the safe canvas
+            if not self._layout_error_logged:
+                log(f"Layouts failed ({type(exc).__name__}: {exc}); house programming without layouts")
+                self._layout_error_logged = True
+            self._between_content = None
+        return plan
+
+    def _layout_exterior(self):
+        """The exterior frame for an inset, only while the authority allows the exterior camera."""
+        c2 = self.cam2_overlay
+        if c2 is None or not self.authorities.exterior_camera or not getattr(c2, 'active', False):
+            return None
+        with c2._lock:
+            f = c2.latest_frame
+            return None if f is None else f.copy()
+
+    def _layout_base_pip(self):
+        """Whether the exterior PIP goes on the base canvas: always without layouts; with them, only for a
+        composition that asks for it (the composer draws an inset itself, or none)."""
+        if _layout_runtime(self) is None or self._plan is None or self._plan.phase != box2_presentation.HOUSE:
+            return True
+        c = self.layouts.content
+        return c is None or not c.available or c.exterior == "base"
+
+    def _compose_house(self, rendered, cur_mono, private_canvas):
+        """The house composition over the already-safe canvas; ``rendered`` itself when layouts are off, in a
+        live or between phase, or on any failure. ``private_canvas``: the base holds no room pixels (private,
+        private rehearsal), so a fade never carries room pixels into it."""
+        if _layout_runtime(self) is None or self._plan is None or self._plan.phase != box2_presentation.HOUSE:
+            return rendered
+        c = self.layouts.content
+        ext = self._layout_exterior() if (c is not None and c.exterior == "inset") else None
+        out = self.layouts.compose(rendered, cur_mono, "none" if private_canvas else "room", ext)
+        if self.layouts.last_error and not self._layout_error_logged:
+            log(f"Layouts: composition failed ({self.layouts.last_error}); showing the house canvas")
+            self._layout_error_logged = True
+        return out
 
     def _apply_program(self, program, cur_mono):
         """The live program's sound, cues, captions, framing and camera role (stand-up: the show's own)."""
@@ -4480,20 +4559,27 @@ class DirectorStream:
                     # PRIVATE / PRIVATE_REHEARSAL (or the room camera still connecting): synthetic house canvas,
                     # no room pixels.
                     self._is_performer_framed = False
+                    private_canvas = True
                     if cur_mono < self._ptz_slew_until and self._held_canvas is not None and room_frame:
                         rendered = self._held_canvas.copy()
+                        private_canvas = False
                     else:
                         rendered = self._render_private_canvas()
-                    self._draw_exterior_pip(rendered)
+                    if self._layout_base_pip():
+                        self._draw_exterior_pip(rendered)
                 elif cur_mono < self._ptz_slew_until and self._held_canvas is not None:
+                    private_canvas = False
                     rendered = self._held_canvas.copy()
-                    if self.current_view_mode == "privacy":
+                    if self.current_view_mode == "privacy" and self._layout_base_pip():
                         self._draw_exterior_pip(rendered)
                 elif self.current_view_mode == "privacy":
+                    private_canvas = False
                     self._is_performer_framed = False
                     rendered = self._render_standby(frame if is_fresh else None, cur_mono)
-                    self._draw_exterior_pip(rendered)
+                    if self._layout_base_pip():
+                        self._draw_exterior_pip(rendered)
                 else:
+                    private_canvas = False
                     candidate_boxes = []
                     onstage_count = 0
                     if is_fresh and self.authorities.face_tracking:
@@ -4718,10 +4804,26 @@ class DirectorStream:
                     # Big punchy live stand-up captions at bottom-center (only when performer is onstage)
                     self.caption_overlay.draw(rendered, is_performer_framed=is_performer_framed, now_mono=cur_mono)
 
+                    # Issue #11 layouts: between sets only (public stage, nobody framed, no set timer running,
+                    # no live program, approved promotion content); otherwise the stage picture is untouched.
+                    if (self._between_content is not None and not is_performer_framed
+                            and plan is not None and plan.phase == box2_presentation.BETWEEN):
+                        try:
+                            rendered = self._between_composer.compose(rendered, self._between_content, cur_mono,
+                                                                      "room")
+                        except Exception:
+                            self._between_content = None
+
                 if self.current_view_mode == "privacy":
-                    self.countdown_overlay.draw(rendered, standby_mode=True, top_matte_h=self.top_matte_h)
-                    self.chessheat_overlay.x = self.countdown_overlay.x
-                    self.chessheat_overlay.draw(rendered, standby_mode=True, top_matte_h=self.top_matte_h)
+                    composed = self._compose_house(rendered, cur_mono, private_canvas)
+                    composition = (self.layouts.content.composition
+                                   if composed is not rendered and self.layouts.content is not None else None)
+                    rendered = composed
+                    if composition in (None, box2_layouts.HOUSE_SIGN):
+                        self.countdown_overlay.draw(rendered, standby_mode=True, top_matte_h=self.top_matte_h)
+                    if _layout_runtime(self) is None:
+                        self.chessheat_overlay.x = self.countdown_overlay.x
+                        self.chessheat_overlay.draw(rendered, standby_mode=True, top_matte_h=self.top_matte_h)
 
                 self._tick_stage(cur_mono)
                 self._update_plan(cur_mono)
@@ -5847,6 +5949,176 @@ def render_presentation_preview(p, out_w=1280, out_h=720, caption_font=None, cap
     return frame
 
 
+
+def render_layout_preview(plan, content=None, base_kind="sign", out_w=1280, out_h=720, extra_rows=(),
+                          exterior=None):
+    """A still of a composition with its ticker (owner preview; nothing goes on air). The room is a labelled
+    synthetic stand-in ("sign", "private" or "stage"): no camera pixel is read."""
+    scale = out_h / 720.0
+    top_h = int(round(110 * scale))
+    base = box2_layouts.synthetic_canvas(base_kind, out_w, out_h, top_h)
+    frame = base.copy()
+    if content is not None and content.available and content.exterior == "base" and exterior is not None:
+        pw, ph = int(300 * scale), int(169 * scale)  # where the parking-lot PIP sits on the house canvas
+        frame[int(495 * scale):int(495 * scale) + ph, int(26 * scale):int(26 * scale) + pw] = cv2.resize(
+            exterior, (pw, ph), interpolation=cv2.INTER_AREA)
+    if content is not None and content.available:
+        frame = box2_layouts.Composer(out_w, out_h, top_h).render(
+            frame, content, extra_rows, exterior if content.exterior == "inset" else None)
+        frame = frame.copy()
+    ticker = TickerOverlay(top_h=top_h)
+    ticker.set_plan(plan)
+    house = plan.phase == box2_presentation.HOUSE
+    if house and (content is None or not content.available or content.composition == box2_layouts.HOUSE_SIGN):
+        cd = ShowtimeCountdownOverlay(base_w=out_w, base_h=out_h)
+        cd.theme_override, cd.target_epoch = plan.theme, plan.countdown_epoch
+        cd.draw(frame, standby_mode=True, top_matte_h=top_h)
+    if plan.phase == box2_presentation.LIVE:
+        band = box2_presentation.caption_band(out_w, out_h, int(round(38 * scale)), int(round(28 * scale)))
+        cv2.rectangle(frame, band[:2], band[2:], (90, 90, 90), 1)
+        cv2.putText(frame, "captions", (band[0] + 8, band[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * scale,
+                    (120, 120, 120), 1, cv2.LINE_AA)
+        rect = box2_presentation.lower_third_rect(out_w, out_h, top_h, band)
+        box2_presentation.LowerThird().draw(frame, plan.lower_third, rect)
+    ticker.draw(frame, standby_mode=house)
+    return frame
+
+
+def render_layout_previews(home, cfg, out_dir, plan_for, now=None, out_w=1280, out_h=720, kinds=("sign", "private")):
+    """Stills of every composition from the owner's real ChessHeat folder and guide (``home``), with the room
+    replaced by labelled synthetic stand-ins, plus a contact sheet. ``plan_for(phase, stage, segment)`` gives the
+    presentation plan. Returns [(name, path or None, note)]. Nothing goes on air."""
+    now = time.time() if now is None else now
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lcfg = dict(cfg.get("layouts") or {}) if isinstance(cfg.get("layouts"), dict) else {}
+    s = box2_layouts.settings({"layouts": dict(lcfg, enabled=True, between_sets=True)})
+    feed = box2_layouts.cf.ChessFeed(home, s).poll(now, force=True)
+    store = box2_layouts.LayoutStore(Path(home) / box2_layouts.STATE_FILE)
+    rotation = store.effective(s, now)["rotation"]
+    tz = box2_authority.ShowSchedule.from_config(cfg).tz
+    exterior = box2_layouts.synthetic_canvas("exterior", 640, 360, 0)
+    avail = {sid: box2_layouts.segment_content(sid, s, feed, now, now).available for sid in box2_layouts.SEGMENTS}
+    results, thumbs = [], []
+
+    def save(name, img, note):
+        path = out_dir / f"{name}.png"
+        if not cv2.imwrite(str(path), img):
+            raise box2_control.CommandError(f"could not write {path}")
+        results.append((name, path, note))
+        thumbs.append((name, img))
+
+    order = [sid for sid, _ in rotation] + [sid for sid in box2_layouts.SEGMENTS if sid not in dict(rotation)]
+    for sid in dict.fromkeys(order):
+        since = now - 45.0
+        c = box2_layouts.segment_content(sid, s, feed, now, since)
+        if not c.available:
+            results.append((sid, None, f"unavailable: {c.reason}"))
+            continue
+        ids = [x for x, _ in rotation]
+        nxt = None
+        if sid in ids:
+            i = ids.index(sid)
+            nxt = next((ids[(i + k) % len(ids)] for k in range(1, len(ids) + 1)
+                        if avail.get(ids[(i + k) % len(ids)]) and ids[(i + k) % len(ids)] != sid), None)
+        base_plan = plan_for(box2_presentation.HOUSE, None, sid)
+        guide = box2_layouts.guide_lines(store.guide(), box2_layouts.Tick(sid, since, nxt, None, "rotation"),
+                                         base_plan.countdown_epoch, now, tz)
+        plan = box2_layouts.decorate_plan(base_plan, c, guide)
+        for kind in kinds:
+            img = render_layout_preview(plan, c, kind, out_w, out_h, [("extra", g) for g in guide[:4]], exterior)
+            save(f"{sid}-{'standby' if kind == 'sign' else 'private'}", img,
+                 f"{c.composition}; {'standby (wall sign)' if kind == 'sign' else 'private and private rehearsal'}"
+                 + ("; SYNTHETIC ChessHeat data" if c.synthetic else ""))
+    live = plan_for(box2_presentation.LIVE, box2_presentation.StageView(
+        "performing", "Synthetic Performer", elapsed_s=192, allotted_s=600))
+    save("stage_first-live", render_layout_preview(live, None, "stage", out_w, out_h),
+         "stage_first: every live set and reading (unchanged by layouts)")
+    stage = box2_presentation.StageView("between", next_performer="Synthetic Performer",
+                                        promos=["New album out Friday (synthetic promo)"])
+    btw = box2_layouts.between_content(s, stage, False, True, False)
+    save("between_sets-public", render_layout_preview(plan_for(box2_presentation.BETWEEN, stage), btw, "stage",
+                                                      out_w, out_h),
+         "between_sets: public stage, nobody framed, approved promotions (off unless layouts.between_sets)")
+    if thumbs:
+        tw, th = 640, 360
+        cols = 3
+        rows = (len(thumbs) + cols - 1) // cols
+        sheet = np.full((rows * (th + 34) + 10, cols * (tw + 10) + 10, 3), 24, np.uint8)
+        for i, (name, img) in enumerate(thumbs):
+            r, c_ = divmod(i, cols)
+            x, y = 10 + c_ * (tw + 10), 10 + r * (th + 34)
+            sheet[y:y + th, x:x + tw] = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
+            cv2.putText(sheet, name, (x, y + th + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (230, 230, 230), 1, cv2.LINE_AA)
+        path = out_dir / "contact-sheet.jpg"
+        cv2.imwrite(str(path), sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        results.append(("contact-sheet", path, f"{len(thumbs)} stills"))
+    return results
+
+
+def _handle_layout_cli(command, args):
+    """box2-stream layout ... / guide ... (box2_layout_cli); ``layout preview SEGMENT --png FILE`` and
+    ``layout previews --dir DIR`` render stills here (synthetic stand-ins for the room; nothing goes on air)."""
+    try:
+        import box2_layout_cli
+        import box2_message_cli
+    except ImportError:  # pragma: no cover
+        from tools.jetson import box2_layout_cli, box2_message_cli
+    control = box2_control.Control(PATHS, origin='cli')
+
+    def plan_for(phase, stage=None, segment=None):
+        plan = box2_message_cli.preview_plan(control, phase, segment=segment)
+        if stage is not None and phase != box2_presentation.HOUSE:
+            plan = box2_presentation.plan(time.time(), box2_authority.OperatingMode.PUBLIC_STAGE, stage,
+                                          {}, {}, [], box2_authority.ShowSchedule.from_config(control.cfg))
+        return plan
+    try:
+        if command == 'layout' and args[:1] == ['previews']:
+            p = box2_layout_cli._Parser(prog='box2-stream layout previews', add_help=False)
+            p.add_argument('--dir', required=True)
+            a = p.parse_args(args[1:])
+            out = Path(a.dir).expanduser()
+            if out.exists() and any(out.iterdir()):
+                raise box2_control.CommandError(f"{out} is not empty; choose a new folder")
+            for name, path, note in render_layout_previews(control.paths.home, control.cfg, out, plan_for):
+                print(f"{name}: {path if path else '-'} ({note})")
+            print("Nothing was put on air. The room is a labelled synthetic stand-in in every still.")
+            return 0
+        if command == 'layout' and args[:1] == ['preview'] and '--png' in args:
+            p = box2_layout_cli._Parser(prog='box2-stream layout preview', add_help=False)
+            p.add_argument('segment')
+            p.add_argument('--png', required=True)
+            p.add_argument('--room', choices=('standby', 'private'), default='standby')
+            a = p.parse_args(args[1:])
+            if a.segment not in box2_layouts.SEGMENTS:
+                raise box2_control.CommandError(f"segments: {', '.join(box2_layouts.SEGMENTS)}")
+            out = Path(a.png).expanduser()
+            if out.exists():
+                raise box2_control.CommandError(f"{out} exists; choose a new file name")
+            s = box2_layouts.settings({"layouts": dict(control.cfg.get('layouts') or {}, enabled=True)})
+            now = time.time()
+            c = box2_layouts.segment_content(a.segment, s, box2_layouts.cf.ChessFeed(control.paths.home, s).poll(
+                now, force=True), now, now - 45)
+            store = box2_layouts.LayoutStore(control.paths.home / box2_layouts.STATE_FILE)
+            base_plan = plan_for(box2_presentation.HOUSE, None, a.segment)
+            guide = box2_layouts.guide_lines(store.guide(), None, base_plan.countdown_epoch, now,
+                                             box2_authority.ShowSchedule.from_config(control.cfg).tz)
+            img = render_layout_preview(box2_layouts.decorate_plan(base_plan, c, guide), c,
+                                        'sign' if a.room == 'standby' else 'private',
+                                        extra_rows=[("extra", g) for g in guide[:4]],
+                                        exterior=box2_layouts.synthetic_canvas("exterior", 640, 360, 0))
+            if not cv2.imwrite(str(out), img):
+                raise box2_control.CommandError(f"could not write {out}")
+            print(f"{box2_layouts.SEGMENTS[a.segment]['label']}: {c.composition}"
+                  + ("" if c.available else f" (unavailable: {c.reason}; the still shows the house sign)")
+                  + (" [SYNTHETIC DATA]" if c.synthetic else ""))
+            print(f"Preview written to {out} (nothing was put on air; the room is a synthetic stand-in).")
+            return 0
+        return box2_layout_cli.main(command, args, control)
+    except box2_control.CommandError as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return exc.code
+
 def _handle_message_cli(args):
     try:
         import box2_message_cli
@@ -6087,6 +6359,8 @@ def main():
         sys.exit(_handle_message_cli(sys.argv[2:]))
     elif command in ('profile', 'profiles', 'program'):
         sys.exit(_handle_profile_cli(sys.argv[2:]))
+    elif command in ('layout', 'layouts', 'guide'):
+        sys.exit(_handle_layout_cli('guide' if command == 'guide' else 'layout', sys.argv[2:]))
     elif command in ('lineup', 'timer', 'cue'):
         try:
             import box2_stage_cli

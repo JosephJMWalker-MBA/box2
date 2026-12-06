@@ -147,4 +147,26 @@ check(str_contains($html,'<option value="scripture">Scripture reading</option>')
 check(preg_match('#value="profile.select">.*?<button class="secondary" >#s',$html)===1,'profile.manage enables choosing a program');
 check(str_contains($html,'box2-stream gateway grant website:host capture.private'),'beginning private practice also needs capture.private');
 check(str_contains($html,'box2-stream gateway grant website:host view.public'),'beginning on air also needs view.public');
+// ---- Issue #11 adaptive layouts: house programming through the same queue (layout.manage, never by default)
+query("UPDATE director_commands SET state='expired' WHERE state='queued'");
+query('DELETE FROM rate_limits'); // a new 10-minute window: this script queues more than one admin would
+$hid=director_queue(['command'=>'layout.hold','segment'=>'chess_chill','minutes'=>'30']);
+check($args($hid)['cmd']==='layout.hold' && $args($hid)['args']==['segment'=>'chess_chill','minutes'=>30],'hold queued with an allow-listed segment');
+foreach ([['segment'=>'stage_first'],['segment'=>'../x'],['segment'=>'chess_chill','minutes'=>'721']] as $bad) {
+    try {director_queue(['command'=>'layout.hold']+$bad);check(false,'bad hold refused');} catch (InvalidArgumentException) {check(true,'hold segment and minutes enforced');}
+}
+$gid2=director_queue(['command'=>'guide.add','text'=>"Chess & Chill at 4\r\nPM"]);
+check($args($gid2)['args']==['text'=>'Chess & Chill at 4 PM'],'guide line queued as one line; the Jetson enforces 80 characters');
+check($args(director_queue(['command'=>'layout.next']))['args']===[],'next segment takes no arguments');
+query("UPDATE director_commands SET state='expired' WHERE state='queued'");
+director_poll(status_env(['status'=>['mode'=>'standby','mode_label'=>'Standby','service_running'=>true,
+    'gateway'=>['website_capabilities'=>['view.safe']]]]));
+ob_start();require dirname(__DIR__).'/app/views/director.php';$html=ob_get_clean();
+check(str_contains($html,'House programming'),'house programming group shown');
+check(preg_match('#value="layout.hold">.*?<button class="secondary" disabled>#s',$html)===1,'layout controls disabled without layout.manage');
+check(str_contains($html,'box2-stream gateway grant website:host layout.manage'),'the owner grant is named');
+director_poll(status_env(['status'=>['mode'=>'standby','mode_label'=>'Standby','service_running'=>true,
+    'gateway'=>['website_capabilities'=>['view.safe','layout.manage']]]]));
+ob_start();require dirname(__DIR__).'/app/views/director.php';$html=ob_get_clean();
+check(preg_match('#value="layout.hold">.*?<option value="position_study">.*?<button class="secondary" >#s',$html)===1,'layout.manage enables holding a segment');
 echo "director checks: {$checks}\n";

@@ -48,10 +48,10 @@ $paused = $fresh && (!empty($s['gateway']['remote_paused']) || !empty($s['gatewa
 <?php endif; ?>
 </section>
 <?php
-$groups = ['safe' => 'Room', 'session' => 'Rehearsal or recording', 'stage' => 'Stage', 'messages' => 'Ticker messages (they always expire; "house" runs in standby and private alike)', 'program' => 'Program (choose and describe it, then begin it; nothing goes on air until it begins on the public stage; private notes are entered only at the venue)', 'stream' => 'Stream', 'public' => 'On air (needs an owner grant on the Jetson)'];
-$labels = ['then' => 'Afterwards', 'minutes' => 'Minutes', 'hours' => 'Hours', 'phase' => 'Shown during', 'text' => 'Message', 'booking' => 'Booking reference', 'id' => 'Message number',
+$groups = ['safe' => 'Room', 'session' => 'Rehearsal or recording', 'stage' => 'Stage', 'messages' => 'Ticker messages (they always expire; "house" runs in standby and private alike)', 'program' => 'Program (choose and describe it, then begin it; nothing goes on air until it begins on the public stage; private notes are entered only at the venue)', 'house' => 'House programming (layouts and program guide; never during a set or reading, never what the room shows)', 'stream' => 'Stream', 'public' => 'On air (needs an owner grant on the Jetson)'];
+$labels = ['then' => 'Afterwards', 'minutes' => 'Minutes', 'hours' => 'Hours', 'phase' => 'Shown during', 'text' => 'Message', 'booking' => 'Booking reference', 'id' => 'Number (as listed)',
     'profile' => 'Programming profile', 'field' => 'Detail (e.g. speaker, title, book, chapter, verses, translation, rights)', 'value' => 'Value', 'headline' => 'Headline', 'kind' => 'Kind',
-    'source' => 'Source (needed for reported items)', 'date' => 'Date reported', 'number' => 'Item number', 'rehearsal_minutes' => 'As a timed public rehearsal (minutes, optional)'];
+    'source' => 'Source (needed for reported items)', 'date' => 'Date reported', 'number' => 'Item number', 'rehearsal_minutes' => 'As a timed public rehearsal (minutes, optional)', 'segment' => 'House segment'];
 $profiles = $fresh && is_array($s['profiles'] ?? null) ? array_values(array_filter($s['profiles'], fn($p): bool => is_array($p) && is_string($p['id'] ?? null) && is_string($p['label'] ?? null))) : [];
 foreach ($groups as $group => $heading):
     $items = array_filter(DIRECTOR_COMMANDS, fn(array $c): bool => $c['group'] === $group);

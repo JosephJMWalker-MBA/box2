@@ -54,8 +54,10 @@ try:
     import box2_presentation
     import box2_profiles
     import box2_stage
+    import box2_layout_model as box2_layouts
 except ImportError:  # pragma: no cover
     from tools.jetson import box2_authority, box2_control, box2_presentation, box2_profiles, box2_stage  # type: ignore
+    from tools.jetson import box2_layout_model as box2_layouts  # type: ignore
 
 M = box2_authority.OperatingMode
 
@@ -73,6 +75,8 @@ CAPABILITIES: Dict[str, str] = {
     "public.read": "public read-only chat commands (!time !schedule !next !comic !socials !tickets)",
     "profile.manage": ("programming profiles: choose and describe a program, preview it, begin or end it (beginning "
                        "also needs the grant for what it starts; a profile never puts the room on air by itself)"),
+    "layout.manage": ("house-programming layouts: hold, skip or rotate segments, edit the program guide, preview "
+                      "(house programming only; it never changes what the room shows and never interrupts a set)"),
     # sensitive: only through an explicit owner grant, never a role or a source default
     "view.public": "put the stage on air (stage, public rehearsal)",
     "view.auto": "resume the nightly schedule (puts the stage on air during show hours)",
@@ -200,6 +204,125 @@ def validate_args(spec: Dict[str, Arg], args: Dict[str, Any]) -> Dict[str, Any]:
             out[name] = clean_text(v, a.max_len)
     out["confirm_public"] = args.get("confirm_public") is True or args.get("confirm_public") == "yes"
     return out
+
+
+# --------------------------------------------------------------------------- house-programming layouts (Issue #11)
+def _layout_store(ctx: Ctx) -> "box2_layouts.LayoutStore":
+    return box2_layouts.LayoutStore(ctx.gateway.paths.home / box2_layouts.STATE_FILE)
+
+
+def _layout_settings(ctx: Ctx) -> Dict[str, Any]:
+    return box2_layouts.settings(ctx.control.cfg)
+
+
+def _layout_off_note(s: Dict[str, Any]) -> str:
+    return "" if s["enabled"] else " (layouts are off in config.json: this takes effect once they are enabled)"
+
+
+def _layout_live(ctx: Ctx) -> Optional[Dict[str, Any]]:
+    """What the running stream reports (status.json "layout"), or None when it is not running."""
+    if not box2_control.service_alive(ctx.gateway.paths, ctx.now):
+        return None
+    live = box2_control.read_json(ctx.gateway.paths.status).get("layout")
+    return live if isinstance(live, dict) else None
+
+
+def _layout_status(ctx: Ctx, args: Dict[str, Any]) -> str:
+    s = _layout_settings(ctx)
+    store = _layout_store(ctx)
+    eff = store.effective(s, ctx.now)
+    feed = box2_layouts.cf.ChessFeed(ctx.gateway.paths.home, s).poll(ctx.now, force=True)
+    lines = [f"Layouts: {'ON' if s['enabled'] else 'OFF (config.json layouts.enabled)'}; house programming only, "
+             "never during a set or reading."]
+    live = _layout_live(ctx)
+    if live and live.get("enabled") and live.get("segment"):
+        seg = box2_layouts.SEGMENTS.get(live["segment"], {}).get("label", live["segment"])
+        nxt = live.get("next")
+        lines.append(f"On air in house programming: {seg} ({live.get('why', '')})"
+                     + (f"; next {box2_layouts.SEGMENTS.get(nxt, {}).get('label', nxt)}" if nxt else ""))
+    elif s["enabled"]:
+        lines.append("The stream service is not reporting a segment (not running, or in a live segment).")
+    rot = ", ".join(f"{box2_layouts.SEGMENTS[sid]['label']} {int(d)} s" for sid, d in eff["rotation"])
+    lines.append(f"Rotation{' (owner override)' if eff['overridden'] else ''}: {rot}")
+    hold = eff["hold"]
+    if hold:
+        until = ("until released" if hold.get("until") is None else
+                 f"until {_fmt_local(datetime.fromtimestamp(hold['until'], timezone.utc).astimezone(box2_authority.ShowSchedule.from_config(ctx.control.cfg).tz))}")
+        lines.append(f"Hold: {box2_layouts.SEGMENTS[hold['segment']]['label']} {until}")
+    lines.append(f"ChessHeat feed: {feed.status}" + (f", {int(feed.age_s)} s old" if feed.age_s is not None else "")
+                 + f"; library {len(feed.library)}; validated studies {len(feed.studies)}")
+    for sid in box2_layouts.SEGMENTS:
+        c = box2_layouts.segment_content(sid, s, feed, ctx.now, ctx.now)
+        lines.append(f"  {sid}: {box2_layouts.SEGMENTS[sid]['label']} -> {c.composition}"
+                     + ("" if c.available else f" (unavailable: {c.reason})"))
+    for p in feed.problems[:4]:
+        lines.append(f"  feed problem: {p}")
+    return "\n".join(lines)
+
+
+def _layout_hold(ctx: Ctx, args: Dict[str, Any]) -> str:
+    s = _layout_settings(ctx)
+    by = f"{ctx.principal.source}:{ctx.principal.subject}"
+    h = _layout_store(ctx).hold(args["segment"], args.get("minutes"), by, ctx.now)
+    label = box2_layouts.SEGMENTS[h["segment"]]["label"]
+    c = box2_layouts.segment_content(h["segment"], s, box2_layouts.cf.ChessFeed(ctx.gateway.paths.home, s).poll(
+        ctx.now, force=True), ctx.now, ctx.now)
+    avail = "" if c.available else f" It is unavailable now ({c.reason}); the rotation continues until it is."
+    dur = "until released" if h["until"] is None else f"for {args['minutes']:g} min"
+    return f"Holding {label} in house programming {dur}.{avail}{_layout_off_note(s)}"
+
+
+def _layout_release(ctx: Ctx, args: Dict[str, Any]) -> str:
+    had = _layout_store(ctx).release()
+    return "Hold released; the rotation continues." if had else "There was no hold."
+
+
+def _layout_next(ctx: Ctx, args: Dict[str, Any]) -> str:
+    _layout_store(ctx).skip()
+    return "House programming moves to the next available segment." + _layout_off_note(_layout_settings(ctx))
+
+
+def _layout_rotation(ctx: Ctx, args: Dict[str, Any]) -> str:
+    spec = (args.get("spec") or "").strip()
+    store = _layout_store(ctx)
+    if spec in ("", "default"):
+        store.set_rotation(None)
+        return "Rotation back to config.json."
+    entries = box2_layouts.parse_rotation(spec)
+    store.set_rotation(entries)
+    return "Rotation set: " + ", ".join(f"{box2_layouts.SEGMENTS[a]['label']} {int(b)} s" for a, b in entries)
+
+
+def _layout_preview(ctx: Ctx, args: Dict[str, Any]) -> str:
+    s = _layout_settings(ctx)
+    feed = box2_layouts.cf.ChessFeed(ctx.gateway.paths.home, s).poll(ctx.now, force=True)
+    c = box2_layouts.segment_content(args["segment"], s, feed, ctx.now, ctx.now)
+    head = (f"{box2_layouts.SEGMENTS[c.segment]['label']}: {c.composition}"
+            + (f", badge {c.badge}" if c.badge else "") + (" [SYNTHETIC DATA]" if c.synthetic else ""))
+    if not c.available:
+        return f"{head}\nUnavailable: {c.reason} (the rotation skips it)."
+    out = [head, "Panel:"] + [f"  {t}" for st, t in c.panel if st != "legend"]
+    if c.ticker:
+        out += ["Ticker leads with:"] + [f"  * {t}" for t in c.ticker]
+    out.append("Nothing was put on air. The same in standby, private and private rehearsal.")
+    return "\n".join(out)
+
+
+def _guide_list(ctx: Ctx, args: Dict[str, Any]) -> str:
+    rows = _layout_store(ctx).guide()
+    return "\n".join(f"#{r['id']} [order {r['order']}] {r['text']}" for r in rows) if rows else "The program guide is empty."
+
+
+def _guide_add(ctx: Ctx, args: Dict[str, Any]) -> str:
+    row = _layout_store(ctx).guide_add(args["text"], f"{ctx.principal.source}:{ctx.principal.subject}", ctx.now,
+                                       args.get("order"))
+    return f"Guide line {row['id']} added: {row['text']}"
+
+
+def _guide_remove(ctx: Ctx, args: Dict[str, Any]) -> str:
+    if not _layout_store(ctx).guide_remove(args["id"]):
+        raise ValueError(f"there is no guide line {args['id']}")
+    return f"Guide line {args['id']} removed."
 
 
 # --------------------------------------------------------------------------- registry
@@ -349,6 +472,14 @@ def _message_add(ctx: Ctx, args: Dict[str, Any]) -> str:
     if end - begin > MESSAGE_MAX_DAYS * 86400:
         raise ValueError("a message may run for at most 90 days")
     by = f"{ctx.principal.source}:{ctx.principal.subject}"
+    segments: Tuple[str, ...] = ()
+    if args.get("segment"):  # house segments (layouts): house programming only
+        if phase not in ("all", box2_presentation.HOUSE):
+            raise ValueError("a segment line runs only in house programming (phase house)")
+        if args.get("profile"):
+            raise ValueError("a line is for a house segment or for a program, not both")
+        phases = (box2_presentation.HOUSE,)
+        segments = (args["segment"],)
     scope: Tuple[str, ...] = ()
     if args.get("profile"):  # shown only while that program is live (programming profiles)
         try:
@@ -356,10 +487,14 @@ def _message_add(ctx: Ctx, args: Dict[str, Any]) -> str:
         except box2_profiles.ProfileError as exc:
             raise ValueError(str(exc))
     row = message_store(ctx.gateway.paths).add(args["text"], phases, start=start, end=end, order=args.get("order"),
-                                               created_by=by[:80], now=ctx.now, profiles=scope)
+                                               created_by=by[:80], now=ctx.now, profiles=scope,
+                                               segments=segments)
     tz = box2_authority.ShowSchedule.from_config(ctx.control.cfg).tz
     until = _fmt_local(datetime.fromtimestamp(end, timezone.utc).astimezone(tz))
     only = f"; only during {scope[0]}" if scope else ""
+    if segments:
+        only = f"; only during {box2_layouts.SEGMENTS[segments[0]]['label']} in house programming"
+        phase = box2_presentation.HOUSE
     return f"Message {row['id']} added ({phase}{only}, order {row['order']}, until {until}): {row['text']}"
 
 
@@ -380,6 +515,8 @@ def _message_list(ctx: Ctx, args: Dict[str, Any]) -> str:
         state = ("expired" if end is not None and ctx.now >= float(end) else
                  "scheduled" if start is not None and ctx.now < float(start) else "active")
         scope = f"; only during {','.join(r['profiles'])}" if r.get("profiles") else ""
+        if r.get("segments"):
+            scope += f"; only during house segment {','.join(r['segments'])}"
         out.append(f"#{r['id']} [{state}; {','.join(r.get('phases') or [])}{scope}; order {r.get('order')}] "
                    f"{r.get('text', '')}")
     return "\n".join(out)
@@ -647,9 +784,10 @@ def default_registry() -> Registry:
                           "hours": Arg("float", lo=0.05, hi=MESSAGE_MAX_DAYS * 24),
                           "start_epoch": Arg("float", lo=1.6e9, hi=4.1e9),
                           "end_epoch": Arg("float", lo=1.6e9, hi=4.1e9),
-                          "order": Arg("int", lo=0, hi=100000), "profile": Arg("str", max_len=32)},
+                          "order": Arg("int", lo=0, hi=100000), "profile": Arg("str", max_len=32),
+                          "segment": Arg("choice", choices=tuple(box2_layouts.SEGMENTS))},
                     summary="add an owner message to the broadcast ticker (it always expires; with profile, "
-                            "only while that program is live)"))
+                            "only while that program is live; with segment, only during that house segment)"))
     add(CommandSpec("message.remove", "message.post", _message_remove,
                     args={"id": Arg("str", required=True, max_len=12)}, summary="remove an owner message"))
     add(CommandSpec("message.list", "message.post", _message_list, summary="list owner messages"))
@@ -684,6 +822,28 @@ def default_registry() -> Registry:
     add(CommandSpec("profile.end", "profile.manage", _profile_end,
                     args={"then": Arg("choice", choices=("stay", "standby", "private"))},
                     summary="end the program (its details leave the broadcast)"))
+    # Issue #11 adaptive layouts: house programming only (never a set or reading, never what the room shows)
+    seg_choice = tuple(box2_layouts.SEGMENTS)
+    add(CommandSpec("layout.status", "status.read", _layout_status, summary="house-programming layouts and the ChessHeat feed"))
+    add(CommandSpec("layout.preview", "layout.manage", _layout_preview,
+                    args={"segment": Arg("choice", required=True, choices=seg_choice)},
+                    summary="what a house segment would show now (nothing goes on air)"))
+    add(CommandSpec("layout.hold", "layout.manage", _layout_hold,
+                    args={"segment": Arg("choice", required=True, choices=seg_choice),
+                          "minutes": Arg("float", lo=1, hi=box2_layouts.MAX_HOLD_MIN)},
+                    summary="hold one house segment (until released, or for minutes)"))
+    add(CommandSpec("layout.release", "layout.manage", _layout_release, summary="release the hold"))
+    add(CommandSpec("layout.next", "layout.manage", _layout_next, summary="move house programming to the next segment"))
+    add(CommandSpec("layout.rotation", "layout.manage", _layout_rotation,
+                    args={"spec": Arg("str", max_len=200)},
+                    summary="set the rotation (segment=seconds,...) or 'default'"))
+    add(CommandSpec("guide.list", "layout.manage", _guide_list, summary="the program guide"))
+    add(CommandSpec("guide.add", "layout.manage", _guide_add,
+                    args={"text": Arg("str", required=True, max_len=box2_layouts.MAX_GUIDE_TEXT, audit=False),
+                          "order": Arg("int", lo=0, hi=100000)},
+                    summary="add a program-guide line (house programming)"))
+    add(CommandSpec("guide.remove", "layout.manage", _guide_remove,
+                    args={"id": Arg("str", required=True, max_len=12)}, summary="remove a program-guide line"))
     for cid, h in (("public.time", _public_time), ("public.schedule", _public_schedule), ("public.next", _public_next),
                    ("public.comic", _public_info("comic")), ("public.socials", _public_info("socials")),
                    ("public.tickets", _public_info("tickets"))):

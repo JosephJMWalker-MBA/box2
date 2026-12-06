@@ -3,6 +3,7 @@
     box2-stream message list
     box2-stream message add TEXT --hours N [--phase all|house|live|between] [--from "YYYY-MM-DD HH:MM"]
                                            [--until "YYYY-MM-DD HH:MM"] [--order N] [--profile ID]
+                                           [--segment house_sign|chessheat_live|chess_chill|position_study]
     box2-stream message remove ID
     box2-stream message preview [--phase house|live|between] [--performer NAME] [--next NAME] [--png FILE]
 
@@ -12,6 +13,8 @@ never reveals whether the room is in use. Text is checked before it is saved: pr
 at most 140 characters, links only to the allowed domains. Adding and removing go through the shared command
 gateway, the same path the website and the console use, and are audited without the text. ``--profile ID``
 writes a message for one programming profile: it runs only while that program is live on the public stage.
+``--segment ID`` writes a house line for one house-programming segment (layouts): it runs only in house
+programming while that segment is on air.
 """
 from __future__ import annotations
 
@@ -71,10 +74,13 @@ def main(argv: List[str], c: "box2_control.Control") -> int:
         p.add_argument("--until", default="")
         p.add_argument("--order", type=int)
         p.add_argument("--profile", default="")
+        p.add_argument("--segment", default="")
         a = p.parse_args(rest)
         args = {"text": a.text, "phase": a.phase}
         if a.profile:
             args["profile"] = a.profile
+        if a.segment:
+            args["segment"] = a.segment
         if a.start:
             args["start_epoch"] = parse_local(a.start, tz)
         if a.until:
@@ -88,8 +94,9 @@ def main(argv: List[str], c: "box2_control.Control") -> int:
 
 
 def preview_plan(c: "box2_control.Control", phase: str, performer: str = "", next_performer: str = "",
-                 now: float = None):
-    """The plan the stream would show in ``phase`` now, with the owner's current messages and ticker files."""
+                 now: float = None, segment: str = None):
+    """The plan the stream would show in ``phase`` now, with the owner's current messages and ticker files.
+    ``segment``: the house-programming segment on air (layouts), whose own lines then run too."""
     import json
     import time as _time
     now = _time.time() if now is None else now
@@ -113,4 +120,5 @@ def preview_plan(c: "box2_control.Control", phase: str, performer: str = "", nex
     pres = c.cfg.get("presentation") if isinstance(c.cfg.get("presentation"), dict) else {}
     store = gw.message_store(c.paths)
     sched = box2_authority.ShowSchedule.from_config(c.cfg)
-    return box2_presentation.plan(now, mode, stage, ticker, jokes, store.active(now, phase), sched, settings=pres)
+    return box2_presentation.plan(now, mode, stage, ticker, jokes, store.active(now, phase, segment=segment), sched,
+                                  settings=pres)
