@@ -21,16 +21,25 @@ beside what the recognizer produced, so the owner can tell these apart:
 It only reads. Media, original observations and the ledger are never changed. ``save_check`` writes a derived
 summary (levels and counts, no transcript text) to ``<session>/diagnostics/audio-check.json`` (mode 600).
 
+Run as a script from any checkout, it writes nothing at all: it opens the ledger read-only (as the acceptance
+report does), keeps no result and adds no audit line. This is how the owner checks the production sessions
+before any newer revision is installed::
+
+    python3 tools/jetson/box2_audio_diag.py --home ~/box2-stream last
+    python3 tools/jetson/box2_audio_diag.py --home ~/box2-stream --path
+
 ``capture_audio_path`` describes, from the configuration and this code, where the capture's audio comes from
 and where the broadcast microphone comes from. It does not open the camera, the NVR or the network.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -457,3 +466,112 @@ def format_path(p: Dict[str, Any]) -> str:
                                               (f"connected ({usb['device']})" if usb["present"] else "none connected"))]
     lines += [f"  Note: {n}" for n in p["notes"]]
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- read-only command
+class ReadOnlyLedger:
+    """The parts of the session ledger the check reads, opened read-only: no file is created or changed."""
+
+    def __init__(self, sessions_dir: os.PathLike):
+        try:
+            import box2_acceptance
+        except ImportError:  # pragma: no cover
+            from tools.jetson import box2_acceptance  # type: ignore
+        self.sessions_dir = Path(sessions_dir)
+        self._scratch = tempfile.TemporaryDirectory(prefix="box2-audio-check-")
+        db = self.sessions_dir / "sessions.db"
+        if not db.is_file():
+            raise FileNotFoundError(f"no session ledger at {db}")
+        self.conn = box2_acceptance._ro(db, Path(self._scratch.name))
+
+    def close(self) -> None:
+        self.conn.close()
+        self._scratch.cleanup()
+
+    def _rows(self, sql: str, args: Sequence[Any] = ()) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self.conn.execute(sql, tuple(args)).fetchall()]
+
+    def get(self, session_id: str) -> Optional[Dict[str, Any]]:
+        rows = self._rows("SELECT * FROM sessions WHERE id = ?", (session_id,))
+        return rows[0] if rows else None
+
+    def require(self, session_id: str) -> Dict[str, Any]:
+        s = self.get(session_id)
+        if s is None:
+            raise KeyError(f"no session {session_id}")
+        return s
+
+    def resolve(self, text: str) -> str:
+        text = str(text or "").strip()
+        done = [r["id"] for r in self._rows("SELECT id FROM sessions WHERE state NOT IN (?, ?) "
+                                            "ORDER BY created_epoch DESC", box2_sessions.ACTIVE_STATES)]
+        if text in ("", "last"):
+            if not done:
+                raise KeyError("no finished session")
+            return done[0]
+        exact = [i for i in done if i == text]
+        hits = exact or [i for i in done if i.endswith(text) or text in i]
+        if len(hits) != 1:
+            raise KeyError(f"{len(hits)} finished sessions match {text!r}")
+        return hits[0]
+
+    def segments(self, session_id: str) -> List[Dict[str, Any]]:
+        return self._rows("SELECT * FROM segments WHERE session_id = ? ORDER BY seq", (session_id,))
+
+    def observations(self, session_id: str) -> List[Dict[str, Any]]:
+        return self._rows("SELECT id, seq FROM asr_observations WHERE session_id = ? ORDER BY start_s, id",
+                          (session_id,))
+
+    def caption_lines(self, session_id: str) -> List[Dict[str, Any]]:
+        return self._rows("SELECT observation_id FROM caption_lines WHERE session_id = ?", (session_id,))
+
+    def asr_runs(self, session_id: str) -> List[Dict[str, Any]]:
+        return self._rows("SELECT * FROM asr_runs WHERE session_id = ? ORDER BY id", (session_id,))
+
+    def segment_path(self, session: Dict[str, Any], segment: Dict[str, Any]) -> Path:
+        return Path(segment["path"]) if segment["external"] else Path(session["media_dir"]) / segment["path"]
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Read-only audio check of a BOX2 session (writes nothing).")
+    ap.add_argument("session", nargs="?", default="last", help="a session id, a unique part of one, or last")
+    ap.add_argument("--home", default=os.environ.get("BOX2_HOME", str(Path.home() / "box2-stream")),
+                    help="the BOX2 home whose config.json names the sessions folder (default ~/box2-stream)")
+    ap.add_argument("--all", action="store_true", help=f"every segment (default up to {DEFAULT_MAX_SEGMENTS})")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--path", action="store_true", help="only describe the audio path")
+    a = ap.parse_args(argv)
+    try:
+        import box2_control
+    except ImportError:  # pragma: no cover
+        from tools.jetson import box2_control  # type: ignore
+    paths = box2_control.Paths.from_home(Path(a.home).expanduser())
+    cfg = paths.cfg()
+    if a.path:
+        trace = capture_audio_path(cfg)
+        print(json.dumps(trace, indent=1) if a.json else format_path(trace))
+        return 0
+    try:
+        ledger = ReadOnlyLedger(paths.sessions_dir(cfg))
+    except (OSError, ValueError) as exc:
+        print(f"Cannot open the session ledger read-only: {exc}", file=sys.stderr)
+        return 2
+    try:
+        try:
+            sid = ledger.resolve(a.session)
+        except KeyError as exc:
+            print(str(exc).strip("'\""), file=sys.stderr)
+            return 2
+        result = check_session(ledger, sid, cfg=cfg, max_segments=None if a.all else DEFAULT_MAX_SEGMENTS)
+    finally:
+        ledger.close()
+    if a.json:
+        print(json.dumps(result, indent=1))
+    else:
+        print(format_check(result))
+        print("Read-only run: nothing was written (no saved result, no audit line).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

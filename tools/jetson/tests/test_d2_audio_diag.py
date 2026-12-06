@@ -105,7 +105,7 @@ class LevelTests(unittest.TestCase):
         self.assertEqual(set(diag.PRIORITY), set(diag.VERDICTS))
 
 
-class SessionCheckTests(unittest.TestCase):
+class SessionBase(unittest.TestCase):
     def setUp(self):
         self.home = sup.Home(sup.tmpdir(self))
         self.store = self.home.store()
@@ -131,6 +131,8 @@ class SessionCheckTests(unittest.TestCase):
         self.store.finish(s["id"], "operator ended the session")
         return s["id"]
 
+
+class SessionCheckTests(SessionBase):
     def test_each_case_is_told_apart(self):
         sid = self.session([("tone", "done", 2, 2), ("tone", "done", 1, 0), ("tone", "done", 0, 0),
                             ("quiet", "done", 0, 0), ("silence", "done", 0, 0), ("none", "no_audio", 0, 0),
@@ -187,6 +189,40 @@ class SessionCheckTests(unittest.TestCase):
         self.assertFalse(path.exists(), "deleting the session removes its derived check")
 
 
+def tree(root):
+    return {str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in Path(root).rglob("*") if p.is_file()}
+
+
+class StandaloneTests(SessionBase):
+    """Run from a checkout against another home (as on the Jetson before any install): nothing is written."""
+
+    def run_main(self, *argv):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = diag.main(["--home", str(self.home.paths.home), *argv])
+        return rc, out.getvalue()
+
+    def test_writes_nothing_and_reports_the_verdict(self):
+        sid = self.session([("silence", "done", 0, 0), ("tone", "done", 0, 0)])
+        before = tree(self.home.root)
+        rc, text = self.run_main("last")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Verdict: Signal, no speech recognized.", text)
+        self.assertIn("nothing was written", text)
+        self.assertEqual(tree(self.home.root), before, "no saved result, no audit line, no ledger side files")
+        rc, data = self.run_main(sid[-4:], "--json", "--all")
+        self.assertEqual(json.loads(data)["counts"], {"silent_source": 1, "signal_no_speech": 1})
+        rc, path = self.run_main("--path")
+        self.assertIn("Session recorder source", path)
+        self.assertEqual(tree(self.home.root), before)
+
+    def test_an_unknown_session_is_refused(self):
+        self.session([("silence", "done", 0, 0)])
+        rc, _ = self.run_main("nope")
+        self.assertEqual(rc, 2)
+
+
 class PathTraceTests(unittest.TestCase):
     CARDS_USB = " 0 [tegrahda       ]: tegra-hda - tegra-hda\n 2 [StageMic       ]: USB-Audio - StageMic Receiver\n"
     CARDS_NONE = " 0 [tegrahda       ]: tegra-hda - tegra-hda\n"
@@ -213,7 +249,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("nothing was opened", text)
 
 
-class CliTests(SessionCheckTests):
+class CliTests(SessionBase):
     def run_cli(self, *argv, rc=0):
         out = io.StringIO()
         with redirect_stdout(out):
