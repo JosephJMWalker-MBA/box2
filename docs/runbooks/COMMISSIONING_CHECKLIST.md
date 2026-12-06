@@ -5,15 +5,26 @@ introduced it, and gets its own evidence row. There are two install gates, each 
 authorization and its own rollback checkpoint. The detailed procedure behind each step is in the runbook it
 names; this page says what to do, in which order, and what can be skipped.
 
-**Status (2026-12-06).**
+**Status (2026-12-06, updated with your terminal evidence).**
 
-- **Feature freeze.** New feature development is frozen at `8705263`. Until the owner lifts the freeze, the
-  only code changes are fixes for defects found during commissioning. Each fix is a separate small candidate
-  that needs its own approval, and only the checks it touches are run again.
-- **Nothing here has been run** on the Jetson, the camera, Twitch or the live website. Every check starts as
-  `NOT RUN`.
+- **The candidates are frozen.** `a87ac5c` and `8705263` stay exactly as staged. Later commits on the branch
+  are separate offline work that you approved in Issue #11. None of it is in either candidate. It reaches
+  the Jetson only as a later candidate, with its own gate.
+  - `92cebbe`: the K1 fix.
+  - `4acddce` and `ac141cf`: the audio diagnostics.
+  - The layout and ChessHeat work that follows.
+- **Phase 1 progress (your evidence).**
+  - 1.1–1.4 staging: `PASS`, from your terminal evidence. The complete archives are not yet independently
+    reviewed, and two staged preflight `WARN` rows need a full-text review.
+  - 1.5 M5 acceptance: **open**. A4 `FAIL`: the latest private rehearsals have complete transcripts with
+    no recognized speech.
+  - 1.6 camera probe: reports, private name copy and baseline generated (mode 600). You summarized their
+    contents; confirm the result.
+  - 1.7 previews, 1.8 website schema and the Stage B review: outstanding.
+- **Gate 1 is BLOCKED** until M5 acceptance passes. The next step is `OWNER_STAGE_TEST.md`. Its Part 1 is
+  read-only and can run now; Part 2 is your next owner-operated session.
 - **Steps marked AUTHORIZATION** need your separate go-ahead at the time. One approval never covers another
-  step.
+  step. A file being created is not a `PASS`: each result needs its contents reviewed.
 
 ## The candidates and the rollback checkpoints
 
@@ -133,6 +144,19 @@ Repeat for `literary`, `book_club`, `speech_practice`, `public_address` and `new
 `PROGRAMMING_PROFILES.md`. Each picture must be readable and look different from the others. Remove
 `~/box2-o0` afterwards.
 
+**Remaining read-only checks** (no authorization; outside show hours):
+
+1. **The two preflight `WARN` rows**, in full:
+
+   ```bash
+   python3 -c "import glob, json; [print(f, r['check'], '|', r['detail']) for f in sorted(glob.glob('$HOME/box2-evidence-issue11-*/shareable/preflight.json')) for r in json.load(open(f)) if r['status'] == 'WARN']"
+   ```
+
+   Each `privacy-setting` WARN is a setting that weakens privacy. Keep it only on purpose.
+2. **The audio diagnosis**: `OWNER_STAGE_TEST.md` Part 1, steps 1.1–1.4.
+3. **1.7 previews** and **1.8 website schema**, as above.
+4. **The Stage B review** (Phase 2).
+
 ## Phase 2. Review (no change)
 
 - **Stage B** of `ISSUE11_PHYSICAL_VALIDATION.md`. Decide on the monitor point, a patrol and auto-tracking
@@ -190,7 +214,8 @@ box2-stream console-password
 cp ~/box2-stream/box2-console.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now box2-console.service
 ```
 
-**Known issue K1, in the M5 console (`ab97b31`) and both candidates.**
+**Known issue K1, in the M5 console (`ab97b31`) and both candidates.** It is fixed in `92cebbe`, which is in
+neither candidate.
 
 - **What you see.** In standby (and on a "privacy" view, which is standby), the console's top line reads
   "ON AIR: stage camera and microphone (PUBLIC)".
@@ -198,8 +223,8 @@ cp ~/box2-stream/box2-console.service ~/.config/systemd/user/ && systemctl --use
   programming and **no room sound**. The line overstates what is on air; it never understates it.
 - **What to trust.** Twitch, the **Room and schedule** card's mode, and the `on_air` line of
   `box2-stream mode`.
-- **The fix** is a one-line change to the label. Because of the freeze it was not made. It will be offered
-  as a separate defect candidate, re-checked by CN4 only.
+- **The fix** (`92cebbe`) shows "room camera framed on the wall sign … No room sound" in standby. It
+  reaches the Jetson only with a later candidate, re-checked by CN4.
 
 ## Gate 2. Install candidate 2 (AUTHORIZATION)
 
@@ -315,12 +340,14 @@ One line per approval. An approval covers only its own line.
 
 | Check | Introduced by | Run on (R0 / C1 / C2) | Date, time, by | Result | Evidence |
 |---|---|---|---|---|---|
-| 1.1–1.4 staging, both candidates | C1, C2 | — (read-only) | | NOT RUN | |
-| 1.5 M5 acceptance | M5 | R0 | | NOT RUN | |
-| 1.6 camera probe | C1 | R0 (read-only) | | NOT RUN | |
+| 1.1–1.4 staging, both candidates | C1, C2 | — (read-only) | C1 Dec 5 20:08 ET; C2 Dec 6 02:31 ET (20261206T073135Z); owner | PASS (owner terminal evidence) | each 16 PASS, no FAIL; production files unchanged apart from allowed runtime status; same process, restart count and start time; credential scan clean. C2 ran with a fresh backup and M0. Archives not yet independently reviewed; two WARN rows to review |
+| 1.5 M5 acceptance | M5 | R0 | Dec 6; owner | FAIL (A4) | A1, A2, A5, A6, A8 PASS; A3, A7 NOT RUN; A4 FAIL: `20261205-145530-pr-cc19` (12.6 s, 1 segment, hashes verified, no gaps) complete with 0 observations; `20261205-144806-pr-d0f5` (178.4 s, 3 segments) no text. Next: `OWNER_STAGE_TEST.md` |
+| 1.6 camera probe | C1 | R0 (read-only) | Dec 6; owner | owner to confirm | Channel 0: firmware v3.0.0.173_22041117; presets 1–19 present (16 stage, 17 legacy standby, 18 candidate); zoom 24 of 0–34; focus 211 of 0–1150; spotlight and alarm settings readable, no actuator tested. C5 autofocus unavailable (-26); C11 guard and C13 current pan/tilt unavailable (-9); C15 attribution unavailable. No patrol enabled; auto-tracking off; C16 channel matches. Monitor point unknown. Private name report and baseline generated (mode 600). |
+| Audio diagnosis (`OWNER_STAGE_TEST.md` Part 1) | D2 | R0 (read-only, from a checkout) | | NOT RUN | |
+| Owner stage test (Part 2) | M5 | R0 | | NOT RUN | |
 | 1.7 previews | C2 | — (scratch) | | NOT RUN | |
 | 1.8 website schema | C1 | live site (read-only) | | NOT RUN | |
-| G1.1–G1.6 | C1 | C1 | | NOT RUN | |
+| G1.1–G1.6 | C1 | C1 | | BLOCKED (M5 acceptance) | |
 | CN1–CN5 console | M5/C1 | C1 | | NOT RUN | |
 | G2.1–G2.7 | C2 | C2 | | NOT RUN | |
 | T1–T10 | C1 | C2 | | NOT RUN | |

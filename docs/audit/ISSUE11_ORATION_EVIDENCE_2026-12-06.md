@@ -123,7 +123,7 @@ service, and invented metadata (`tools/jetson/tests/fixtures/program_previews.js
 - **Camera roles are inert.** `camera_preset_roles` is empty by default, so every program uses the stage
   preset until the owner maps a preset verified with the read-only probe.
 
-## Known issue found during commissioning planning (not fixed: feature freeze)
+## Known issue found during commissioning planning (fixed later in `92cebbe`, outside both candidates)
 
 - **K1. The console's on-air banner overstates standby.** `ConsoleApp.status_payload` in
   `tools/jetson/box2_console.py` shows "ON AIR: stage camera and microphone (PUBLIC)" whenever room video *or*
@@ -131,9 +131,9 @@ service, and invented metadata (`tools/jetson/tests/fixtures/program_previews.js
   banner claims the microphone is live when it is not. The authority's own `on_air` text ("room camera (wall
   sign), house programming") and the stream itself are correct. The defect is already in the M5 console
   (`ab97b31`, the last commit before Issue #11, which is what production is expected to run; step 1.2 of the
-  checklist confirms it), and in `a87ac5c` and `8705263`; it overstates rather than hides what is public. A
-  defect-only fix is offered as a separate candidate, if the owner approves an exception to the freeze. Until
-  then, in standby, trust Twitch, the console's **Room and schedule** card's mode, or the `on_air` line of
+  checklist confirms it), and in `a87ac5c` and `8705263`; it overstates rather than hides what is public. The
+  owner approved the fix as separate offline work: `92cebbe` (Issue #11 D1), in neither staged candidate. Until a
+  revision with it is installed, in standby trust Twitch, the console's **Room and schedule** card's mode, or the `on_air` line of
   `box2-stream mode`.
 
 ## Rollback
