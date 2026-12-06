@@ -2434,10 +2434,16 @@ class TickerOverlay:
         theme = self.theme()
         is_tg = (theme == "thanksgiving")
         is_bf = (theme == "black_friday")
+        # A live public program's palette (programming profiles); None keeps the theme colours exactly.
+        pal = self.plan.palette if (self.plan is not None and getattr(self.plan, "palette", None)) else None
 
         # 1. Solid matte banner background (y=0 to top_h)
-        frame_bgr[:self.top_h, :] = (10, 10, 14) if is_bf else ((12, 14, 20) if is_tg else (15, 15, 18))
-        sep_color = (48, 188, 250) if is_bf else ((40, 115, 205) if is_tg else (70, 70, 80))
+        if pal:
+            frame_bgr[:self.top_h, :] = pal["matte"]
+            sep_color = pal["rule"]
+        else:
+            frame_bgr[:self.top_h, :] = (10, 10, 14) if is_bf else ((12, 14, 20) if is_tg else (15, 15, 18))
+            sep_color = (48, 188, 250) if is_bf else ((40, 115, 205) if is_tg else (70, 70, 80))
         cv2.line(frame_bgr, (0, self.top_h - 1), (w, self.top_h - 1), sep_color, 2)
 
         # 2. [● LIVE] badge
@@ -2454,7 +2460,8 @@ class TickerOverlay:
         elif is_tg:
             self._draw_autumn_leaf_cv2(frame_bgr, 142, 27, scale=0.95, color_bgr=(30, 135, 245))
             title_x = 160
-        cv2.putText(frame_bgr, title, (title_x, 33), cv2.FONT_HERSHEY_DUPLEX, 0.6, (225, 232, 242), 1, cv2.LINE_AA)
+        cv2.putText(frame_bgr, title, (title_x, 33), cv2.FONT_HERSHEY_DUPLEX, 0.6, pal["text"] if pal else (225, 232, 242),
+                    1, cv2.LINE_AA)
 
         # 4. Imminent reset warning badge (<= 180s) OR centered STAGE STANDBY badge
         rem_sec = self.current_rem_sec
@@ -2497,6 +2504,8 @@ class TickerOverlay:
             bg_c = (18, 16, 36) if is_bf else ((18, 28, 48) if is_tg else (32, 34, 42))
             bd_c = (55, 195, 255) if is_bf else ((45, 145, 235) if is_tg else (110, 115, 130))
             tx_c = (105, 222, 255) if is_bf else ((120, 205, 255) if is_tg else (205, 210, 220))
+            if pal:
+                bg_c, bd_c, tx_c = pal["badge_bg"], pal["accent"], pal["badge_text"]
             cv2.rectangle(frame_bgr, (bx1, by1), (bx2, by2), bg_c, -1)
             cv2.rectangle(frame_bgr, (bx1, by1), (bx2, by2), bd_c, 1)
             cv2.putText(frame_bgr, standby_label, (tx, ty), cv2.FONT_HERSHEY_DUPLEX, 0.50, tx_c, 1, cv2.LINE_AA)
@@ -2519,6 +2528,10 @@ class TickerOverlay:
             box_border_color = (42, 125, 218)   # warm harvest copper-gold in BGR
             ticker_text_color = (75, 198, 255)  # rich warm Thanksgiving gold (#FFC64B) in BGR
             box_bg_color = (18, 22, 32)
+        elif pal:
+            box_border_color = pal["accent"]
+            ticker_text_color = pal["ticker_text"]
+            box_bg_color = pal["ticker_bg"]
         else:
             box_border_color = (60, 60, 70)
             ticker_text_color = (0, 230, 255)

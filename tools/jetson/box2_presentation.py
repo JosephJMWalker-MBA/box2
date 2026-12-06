@@ -146,7 +146,7 @@ class MessageStore:
 
     def add(self, text: str, phases: Sequence[str] = (HOUSE, LIVE, BETWEEN), start: Optional[float] = None,
             end: Optional[float] = None, order: Optional[int] = None, created_by: str = "owner",
-            now: Optional[float] = None) -> Dict[str, Any]:
+            now: Optional[float] = None, profiles: Sequence[str] = ()) -> Dict[str, Any]:
         now = time.time() if now is None else now
         clean = safe_text(text, link_domains=self.link_domains)
         phases = tuple(dict.fromkeys(phases))
@@ -160,6 +160,8 @@ class MessageStore:
         row = {"id": str(mid), "text": clean, "phases": list(phases), "start_epoch": start, "end_epoch": end,
                "order": int(order) if order is not None else 10 * mid, "created_by": created_by,
                "created_epoch": now}
+        if profiles:  # programming profiles: shown only while one of these programs is live (stand-up: "standup")
+            row["profiles"] = [str(x) for x in dict.fromkeys(profiles)][:8]
         rows.append(row)
         self._save(rows)
         return row
@@ -172,10 +174,20 @@ class MessageStore:
         self._save(keep)
         return True
 
-    def active(self, now: float, phase: str) -> List[str]:
+    def active(self, now: float, phase: str, profile: Optional[str] = None, scoped_only: bool = False) -> List[str]:
+        """Messages for ``phase``. A message scoped to profiles runs only while one of them is the program
+        (``profile`` None is the stand-up show); ``scoped_only`` leaves out unscoped messages (spoken-word
+        programs show only what the owner wrote for them)."""
         out = []
+        current = profile or "standup"
         for r in sorted(self.load(), key=lambda r: (int(r.get("order", 0) or 0), str(r["id"]))):
             if phase not in (r.get("phases") or ()):
+                continue
+            scope = r.get("profiles")
+            if scope:
+                if current not in scope:
+                    continue
+            elif scoped_only:
                 continue
             if r.get("start_epoch") is not None and now < float(r["start_epoch"]):
                 continue
@@ -209,11 +221,17 @@ class Plan:
     theme_note: str = ""
     lower_third: Optional[Dict[str, Any]] = None
     countdown_epoch: Optional[float] = None
+    palette: Optional[Dict[str, Tuple[int, int, int]]] = None   # programming profile colours (BGR); None: theme
+    profile: str = ""                                            # live public program's profile ("": stand-up)
+    captions: Optional[Dict[str, Any]] = None                    # caption style of the live public program
 
     def as_dict(self) -> Dict[str, Any]:
-        return {"phase": self.phase, "badge": self.badge, "theme": self.theme, "theme_note": self.theme_note,
-                "messages": len(self.messages), "lower_third": bool(self.lower_third),
-                "countdown_epoch": self.countdown_epoch}
+        d = {"phase": self.phase, "badge": self.badge, "theme": self.theme, "theme_note": self.theme_note,
+             "messages": len(self.messages), "lower_third": bool(self.lower_third),
+             "countdown_epoch": self.countdown_epoch}
+        if self.profile:
+            d["profile"] = self.profile
+        return d
 
 
 def showtime_label(target_epoch: float, now: float, tz, compact: bool = False) -> str:
@@ -241,17 +259,25 @@ def mmss(seconds: Optional[float]) -> str:
     return f"{s // 60}:{s % 60:02d}"
 
 
-def phase_for(mode: M, stage: StageView) -> str:
+def phase_for(mode: M, stage: StageView, program: Any = None) -> str:
     if mode not in box2_authority.PUBLIC_MODES:
         return HOUSE
+    if program is not None:  # a live public program (box2_profiles.ProgramView) is the segment on air
+        return LIVE
     return LIVE if stage.state in ("performing", "wrapup") else BETWEEN
 
 
 def plan(now: float, mode: M, stage: Optional[StageView], ticker: Dict[str, Any], jokes: Dict[str, Any],
          messages: List[str], schedule: Optional["box2_authority.ShowSchedule"] = None,
-         next_show_epoch: Optional[float] = None, settings: Optional[Dict[str, Any]] = None) -> Plan:
+         next_show_epoch: Optional[float] = None, settings: Optional[Dict[str, Any]] = None,
+         program: Any = None) -> Plan:
+    """``program``: the live public program (box2_profiles.ProgramView), or None for the stand-up show. It is
+    used only in a public mode: in standby, private and private rehearsal the broadcast is the same house
+    programming whatever program is drafted or practised."""
     stage = stage or StageView()
     settings = settings or {}
+    if program is not None and mode in box2_authority.PUBLIC_MODES:
+        return _program_plan(program, stage, ticker, jokes, messages)
     tz = schedule.tz if schedule else box2_authority.ZoneInfo(box2_authority.DEFAULT_TZ)
     today = datetime.fromtimestamp(now, timezone.utc).astimezone(tz).date()
     theme, note = effective_theme(ticker, today)
@@ -317,6 +343,36 @@ def plan(now: float, mode: M, stage: Optional[StageView], ticker: Dict[str, Any]
     return Plan(phase, badge, msgs, theme, note, lower, countdown)
 
 
+def _program_plan(program: Any, stage: StageView, ticker: Dict[str, Any], jokes: Dict[str, Any],
+                  messages: List[str]) -> Plan:
+    """A live public program: its badge, palette, lower third and ticker. Only what the profile includes runs
+    in the ticker (spoken-word profiles: their own lines and the owner messages written for them; no jokes,
+    venue lines or performer promos), and there is no seasonal decoration and no over-time colour."""
+    include = getattr(program, "ticker_include", frozenset())
+    msgs: List[str] = list(program.ticker)
+    if "owner_messages" in include or "scoped_messages" in include:
+        msgs.extend(messages)
+    if "venue_lines" in include:
+        for m in ticker.get("messages") or []:
+            if isinstance(m, str) and not LIVE_CLAIM.match(m):
+                try:
+                    msgs.append(safe_text(m))
+                except ValueError:
+                    continue
+    if "jokes" in include:
+        msgs.extend(j for j in (jokes.get("jokes") or []) if isinstance(j, str))
+    if "promos" in include:
+        msgs.extend(p for p in stage.promos if p)
+    msgs = list(dict.fromkeys(m for m in msgs if m)) or [program.badge]
+    lower = {"lines": list(program.lower_lines)[:2], "elapsed": "", "allotted": "", "over": False,
+             "palette": program.palette, "fade": float(getattr(program, "fade", 1.0))}
+    if program.show_elapsed and program.elapsed_s is not None:
+        lower["elapsed"] = mmss(program.elapsed_s)
+        lower["allotted"] = mmss(program.target_s) if program.target_s else ""
+    return Plan(LIVE, program.badge, msgs, "classic", "", lower, None, program.palette, program.profile_id,
+                dict(program.captions or {}))
+
+
 # --------------------------------------------------------------------------- layout and the lower third
 Rect = Tuple[int, int, int, int]  # x1, y1, x2, y2
 
@@ -359,6 +415,8 @@ class LowerThird:
     def draw(self, frame, lower: Optional[Dict[str, Any]], rect: Optional[Rect]) -> bool:
         if not lower or not rect:
             return False
+        if "lines" in lower:
+            return self._draw_program(frame, lower, rect)
         import cv2
         import numpy as np
         x1, y1, x2, y2 = rect
@@ -379,4 +437,53 @@ class LowerThird:
         if roi.shape[:2] != self._img.shape[:2]:
             return False
         frame[y1:y2, x1:x2] = (roi.astype(np.float32) * 0.15 + self._img.astype(np.float32) * 0.85).astype(np.uint8)
+        return True
+
+    def _draw_program(self, frame, lower: Dict[str, Any], rect: Rect) -> bool:
+        """A programming profile's lower third: one or two lines in the profile's colours, an optional elapsed
+        timer at the right (never an over-time colour), faded in over the profile's transition."""
+        import cv2
+        import numpy as np
+        x1, y1, x2, y2 = rect
+        w, h = x2 - x1, y2 - y1
+        pal = lower.get("palette") or {}
+        lines = [str(x) for x in (lower.get("lines") or [])][:2]
+        timer = lower.get("elapsed") or ""
+        if timer and lower.get("allotted"):
+            timer += f" / {lower['allotted']}"
+        key = ("program", tuple(lines), timer, tuple(sorted(pal.items())), w, h)
+        if key != self._key:
+            img = np.zeros((h, w, 3), np.uint8)
+            img[:] = pal.get("matte", (18, 16, 22))
+            cv2.rectangle(img, (0, 0), (max(3, w // 90), h), pal.get("accent", (40, 190, 250)), -1)
+            s = h / 72.0
+            font = cv2.FONT_HERSHEY_DUPLEX
+            x0 = int(18 * s)
+            right = w - int(12 * s)
+            if timer:
+                (tw, _), _ = cv2.getTextSize(timer, font, 0.58 * s, 1)
+                cv2.putText(img, timer, (right - tw, int(60 * s)), font, 0.58 * s, pal.get("text", (190, 200, 210)),
+                            1, cv2.LINE_AA)
+                right -= tw + int(14 * s)
+            rows = [(lines[0], int(30 * s), 0.74 * s, pal.get("text", (240, 240, 244)))] if lines else []
+            if len(lines) > 1:
+                rows.append((lines[1], int(60 * s), 0.60 * s, pal.get("ticker_text", (200, 205, 215))))
+            elif lines:
+                rows = [(lines[0], int(44 * s), 0.74 * s, pal.get("text", (240, 240, 244)))]
+            for text, y, scale, color in rows:
+                avail = (right if y > 45 * s else w - int(12 * s)) - x0
+                (tw, _), _ = cv2.getTextSize(text, font, scale, 1)
+                if tw > avail > 0:  # shrink to fit, never below 70%; then cut with "..."
+                    scale = max(scale * 0.7, scale * avail / tw)
+                    if cv2.getTextSize(text, font, scale, 1)[0][0] > avail:
+                        while len(text) > 1 and cv2.getTextSize(text + "...", font, scale, 1)[0][0] > avail:
+                            text = text[:-1]
+                        text = text.rstrip() + "..."
+                cv2.putText(img, text, (x0, y), font, scale, color, 1, cv2.LINE_AA)
+            self._img, self._key = img, key
+        roi = frame[y1:y2, x1:x2]
+        if roi.shape[:2] != self._img.shape[:2]:
+            return False
+        a = 0.85 * max(0.0, min(1.0, float(lower.get("fade", 1.0))))
+        frame[y1:y2, x1:x2] = (roi.astype(np.float32) * (1.0 - a) + self._img.astype(np.float32) * a).astype(np.uint8)
         return True
