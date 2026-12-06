@@ -21,7 +21,9 @@ command layer in ``box2_control.py``, the same one the Director Console uses.
                                               reading practice against a source text (private; Issue #11)
     preserve MINUTES [--ending-minutes-ago N] [--title T] [--accept-unaudited]
     import-clips
-    capture-selftest [--seconds N] [--keep] [--asr]   offline check of the recorder on this machine
+    capture-selftest [--seconds N] [--keep] [--asr] [--speech]   offline check of the recorder on this machine
+    audio-check SESSION [--json] [--all] [--no-save]   what the recorded audio contains, beside the transcript
+    audio-path [--json]                       where the capture and the broadcast microphone take their audio
 
 SESSION is a full id, a unique part of one (for example its last four characters), or "last".
 Exit status: 0 done, 2 refused (nothing changed), 1 unexpected error.
@@ -43,17 +45,19 @@ if str(CODE_DIR) not in sys.path:
 try:
     import box2_acceptance
     import box2_archive
+    import box2_audio_diag
     import box2_control
     import box2_reading
     import box2_sessions
     import box2_transcribe
 except ImportError:  # pragma: no cover
-    from tools.jetson import (box2_acceptance, box2_archive, box2_control, box2_reading,  # type: ignore
-                              box2_sessions, box2_transcribe)
+    from tools.jetson import (box2_acceptance, box2_archive, box2_audio_diag, box2_control,  # type: ignore
+                              box2_reading, box2_sessions, box2_transcribe)
 
 COMMANDS = ("rehearse", "finish", "cancel", "save", "record", "restore-standby", "session", "sessions",
             "transcript", "transcribe", "search", "highlight", "highlights", "export", "verify-export",
-            "preserve", "import-clips", "capture-selftest", "acceptance-report", "reading")
+            "preserve", "import-clips", "capture-selftest", "acceptance-report", "reading", "audio-check",
+            "audio-path")
 CommandError = box2_control.CommandError
 
 
@@ -291,8 +295,35 @@ def _dispatch(argv: List[str], c: "box2_control.Control") -> int:
         p.add_argument("--seconds", type=float, default=8.0)
         p.add_argument("--keep", action="store_true")
         p.add_argument("--asr", action="store_true", help="also load the configured speech model (no network)")
+        p.add_argument("--speech", action="store_true",
+                       help="also record synthetic speech, silence and a source without audio, and check each")
         a = p.parse_args(rest)
-        return capture_selftest(a.seconds, keep=a.keep, check_asr=a.asr, real_cfg=c.cfg)
+        return capture_selftest(a.seconds, keep=a.keep, check_asr=a.asr, real_cfg=c.cfg, speech=a.speech)
+    if cmd == "audio-check":
+        p = _Parser(prog="box2-stream audio-check", add_help=False)
+        p.add_argument("session")
+        p.add_argument("--json", action="store_true")
+        p.add_argument("--all", action="store_true", help=f"every segment (default: up to "
+                                                          f"{box2_audio_diag.DEFAULT_MAX_SEGMENTS}, evenly spread)")
+        p.add_argument("--no-save", action="store_true", help="do not keep the result beside the session")
+        a = p.parse_args(rest)
+        sid = resolve_id(c.store, a.session)
+        if c.store.require(sid)["state"] in box2_sessions.ACTIVE_STATES:
+            raise CommandError("Finish the session first: a segment still being written cannot be checked.")
+        result = box2_audio_diag.check_session(c.store, sid, cfg=c.cfg,
+                                               max_segments=None if a.all else box2_audio_diag.DEFAULT_MAX_SEGMENTS)
+        if not a.no_save:
+            box2_audio_diag.save_check(c.store, result)
+        c.audit("audio_check", session_id=sid, verdict=result["verdict"], counts=result["counts"])
+        _print(result, a.json, box2_audio_diag.format_check(result))
+        return 0
+    if cmd == "audio-path":
+        p = _Parser(prog="box2-stream audio-path", add_help=False)
+        p.add_argument("--json", action="store_true")
+        a = p.parse_args(rest)
+        path = box2_audio_diag.capture_audio_path(c.cfg)
+        _print(path, a.json, box2_audio_diag.format_path(path))
+        return 0
     if cmd == "import-clips":
         imported = box2_archive.import_saved_clips(c)
         print(f"Registered {len(imported)} saved clip(s) as sessions (the original files are unchanged).")
@@ -302,10 +333,50 @@ def _dispatch(argv: List[str], c: "box2_control.Control") -> int:
     raise CommandError(f"unknown command {cmd!r}")
 
 
+SPEECH_TEXT = "Box two audio check. One. Two. Three. Four. Five."
+SPEECH_WORDS = ("one", "two", "three", "four", "five")
+
+
+def synthetic_sources(root: Path, ffmpeg: str, seconds: float = 6.0) -> Dict[str, Any]:
+    """Synthetic FLV sources like the NVR's: a test tone, speech (ffmpeg flite, when built in), digital
+    silence, and video with no audio stream. Returns {name: path or None} and the video codec used."""
+    import subprocess
+    encoders = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    filters = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
+    vcodec = "libx264" if " libx264 " in encoders else "flv"
+    video = ["-f", "lavfi", "-i", f"testsrc=size=640x360:rate=15:duration={seconds:g}"]
+    venc = ["-c:v", vcodec, "-g", "15", "-pix_fmt", "yuv420p"]
+    aenc = ["-c:a", "aac", "-b:a", "64k", "-ar", "48000"]
+    specs = {
+        "tone": video + ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={seconds:g}"] + venc + aenc,
+        "silence": video + ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=mono", "-shortest"] + venc + aenc,
+        "no-audio": video + venc,
+    }
+    if " flite " in filters:
+        # The speech repeats for the whole source, so every recorded segment holds some of it.
+        specs["speech"] = video + ["-f", "lavfi", "-i", f"flite=text='{SPEECH_TEXT}',aloop=loop=-1:size=400000,"
+                                   f"atrim=duration={seconds:g}", "-af", "aresample=48000"] + venc + aenc
+    out: Dict[str, Any] = {"vcodec": vcodec, "speech_available": "speech" in specs}
+    for name, args in specs.items():
+        dest = root / f"{name}.flv"
+        res = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *args, "-f", "flv", str(dest)],
+                             capture_output=True, text=True, timeout=120)
+        out[name] = dest if res.returncode == 0 else None
+        if res.returncode != 0:
+            out[name + "_error"] = res.stderr.strip()[:200]
+    return out
+
+
 def capture_selftest(seconds: float = 8.0, keep: bool = False, check_asr: bool = False,
-                     real_cfg: Optional[Dict[str, Any]] = None, out=print) -> int:
-    """Record a synthetic H.264/AAC FLV source (like the NVR's) through the real recorder and controller
-    in a throw-away folder. No camera, NVR, network, Twitch or real state file is touched."""
+                     real_cfg: Optional[Dict[str, Any]] = None, out=print, speech: bool = False) -> int:
+    """Record synthetic H.264/AAC FLV sources (like the NVR's) through the real recorder and controller in a
+    throw-away folder. No camera, NVR, network, Twitch or real state file is touched.
+
+    With ``speech``, also records synthetic speech, digital silence and a source without audio, and checks
+    that the audio check tells them apart. With ``check_asr`` as well, the configured speech model (local files
+    only) transcribes the synthetic speech and the silence: this separates the recognizer on this device from
+    the room's audio source.
+    """
     import shutil
     import subprocess
     import tempfile
@@ -316,11 +387,13 @@ def capture_selftest(seconds: float = 8.0, keep: bool = False, check_asr: bool =
     root = Path(tempfile.mkdtemp(prefix="box2-capture-selftest-"))
     results: List[tuple] = []
 
-    def report(ok: bool, name: str, detail: str) -> None:
+    def report(ok: Optional[bool], name: str, detail: str) -> None:
         results.append((ok, name, detail))
-        out(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
+        out(f"{'NOT RUN' if ok is None else 'PASS' if ok else 'FAIL'}  {name}: {detail}")
 
     ctl = None
+    recorded: Dict[str, str] = {}
+    store = None
     try:
         home = root / "home"
         home.mkdir()
@@ -329,20 +402,15 @@ def capture_selftest(seconds: float = 8.0, keep: bool = False, check_asr: bool =
                          "stop_free_gb": 0, "asr_engine": "none"}, "clip_dir": str(root / "clips")}))
         paths = box2_control.Paths.from_home(home)
         ffmpeg = box2_capture._tool("ffmpeg")
-        encoders = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
-        vcodec = "libx264" if " libx264 " in encoders else "flv"
-        src = root / "camera.flv"
-        gen = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                              "-f", "lavfi", "-i", "testsrc=size=640x360:rate=15:duration=6",
-                              "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
-                              "-c:v", vcodec, "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
-                              "-f", "flv", str(src)], capture_output=True, text=True, timeout=120)
-        report(gen.returncode == 0, "synthetic-source", f"{vcodec}+aac FLV" if gen.returncode == 0
-               else gen.stderr.strip()[:200])
-        if gen.returncode != 0:
+        sources = synthetic_sources(root, ffmpeg)
+        src = sources.get("tone")
+        report(src is not None, "synthetic-source", f"{sources['vcodec']}+aac FLV" if src
+               else sources.get("tone_error", "could not generate"))
+        if src is None:
             return 1
+        current = {"src": str(src)}
         box2_control.update_state(paths, desired="on", view="auto")
-        ctl = box2_capture.CaptureController(paths, lambda: str(src), cfg=paths.cfg(), poll_s=0.25,
+        ctl = box2_capture.CaptureController(paths, lambda: current["src"], cfg=paths.cfg(), poll_s=0.25,
                                              realtime_source=True, loop_source=True,
                                              transcribe_launcher=lambda sid: None, log=lambda m: None)
         ctl.start()
@@ -375,15 +443,31 @@ def capture_selftest(seconds: float = 8.0, keep: bool = False, check_asr: bool =
         exported = box2_archive.export_session(store, sid, root / "export")
         problems = box2_archive.verify_export(exported)
         report(not problems, "portable-export", "verified" if not problems else "; ".join(problems))
+        if speech:
+            expect = {"speech": "signal", "silence": "silent_source", "no-audio": "no_audio_track"}
+            for name, want in expect.items():
+                if sources.get(name) is None:
+                    report(None if name == "speech" else False, f"audio-{name}",
+                           "ffmpeg here has no flite voice: synthetic speech cannot be made"
+                           if name == "speech" else sources.get(name + "_error", "could not generate"))
+                    continue
+                current["src"] = str(sources[name])
+                sess, _ = control.rehearsal_start(minutes=5)
+                time.sleep(max(4.0, min(seconds, 6.0)))
+                control.finish()
+                recorded[name] = sess["id"]
+                chk = box2_audio_diag.check_session(store, sess["id"], max_segments=None)
+                got = [r["audio"] for r in chk["segments"]]
+                mono = [r["mono"] for r in chk["segments"] if r["mono"]]
+                peak = max((m["peak_dbfs"] for m in mono if m["peak_dbfs"] is not None), default=None)
+                ok = bool(got) and all(g == want for g in got)
+                report(ok, f"audio-{name}", f"{len(got)} segment(s) read as {sorted(set(got)) or 'nothing'}"
+                       f" (expected {want}); loudest {peak if peak is not None else '-'} dBFS")
     except Exception as exc:
         report(False, "selftest", f"{exc.__class__.__name__}: {exc}")
     finally:
         if ctl is not None:
             ctl.stop("selftest done")
-        if keep:
-            out(f"Kept the self-test folder: {root}")
-        else:
-            shutil.rmtree(root, ignore_errors=True)
     if check_asr:
         try:
             engine = box2_transcribe.engine_from_config(real_cfg or {})
@@ -393,11 +477,42 @@ def capture_selftest(seconds: float = 8.0, keep: bool = False, check_asr: bool =
                 t0 = time.monotonic()
                 engine.ensure_ready()
                 report(True, "asr-model", f"{engine.model} loaded from {engine.model_dir} in {time.monotonic() - t0:.1f} s")
+                if speech and store is not None:
+                    _selftest_recognizer(store, engine, recorded, report)
         except Exception as exc:
             report(False, "asr-model", str(exc)[:300])
-    failed = [r for r in results if not r[0]]
-    out(f"capture self-test: {'PASS' if not failed else 'FAIL'} ({len(results) - len(failed)}/{len(results)} checks)")
+    if keep:
+        out(f"Kept the self-test folder: {root}")
+    else:
+        shutil.rmtree(root, ignore_errors=True)
+    failed = [r for r in results if r[0] is False]
+    skipped = [r for r in results if r[0] is None]
+    out(f"capture self-test: {'PASS' if not failed else 'FAIL'} ({sum(1 for r in results if r[0])}/{len(results)} checks"
+        + (f", {len(skipped)} not run" if skipped else "") + ")")
     return 0 if not failed else 1
+
+
+def _selftest_recognizer(store, engine, recorded: Dict[str, str], report) -> None:
+    """The configured recognizer on synthetic speech (expects the counted words) and on silence (expects none)."""
+    import re as _re
+    for name in ("speech", "silence"):
+        sid = recorded.get(name)
+        if not sid:
+            report(None, f"asr-{name}", "no synthetic recording to transcribe")
+            continue
+        if not store.require(sid)["transcribe"]:
+            report(None, f"asr-{name}", "transcription is switched off for sessions (sessions.transcription)")
+            continue
+        result = box2_transcribe.transcribe_session(store, sid, engine)
+        text = " ".join(o["text"] for o in store.observations(sid)).lower()
+        heard = [w for w in SPEECH_WORDS if _re.search(rf"\b({w}|{SPEECH_WORDS.index(w) + 1})\b", text)]
+        n = len(store.observations(sid))
+        if name == "speech":
+            report(n > 0 and len(heard) >= 3, "asr-speech",
+                   f"{result['state']}: {n} observation(s); counted words heard: {', '.join(heard) or 'none'}")
+        else:
+            report(len(heard) == 0, "asr-silence", f"{result['state']}: {n} observation(s) on digital silence"
+                   + ("" if not n else " (text: " + text[:80] + ")"))
 
 
 def _reading(rest: List[str], c: "box2_control.Control") -> int:

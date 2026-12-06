@@ -842,6 +842,50 @@ box2-stream capture-selftest --asr
 Also loads the speech model from disk, never from the network. If that check fails, the model is
 missing; see section 12.
 
+### When a transcript is "complete" but empty
+
+`complete` means the recognizer ran. It does not mean speech was captured. These three commands tell the
+cases apart. They only read: the media, the original transcript and the ledger are not changed.
+
+<!-- verify: syntax -->
+```bash
+box2-stream audio-check last
+```
+Measures each recorded segment of the session: whether it has an audio track, its peak and RMS level, how
+much of it is active, and what the recognizer produced. It ends with one verdict per segment and what to do
+next:
+
+| Verdict | Meaning |
+|---|---|
+| Speech recognized | the recognizer returned text that passed the caption filter |
+| Recognized, all filtered | the recognizer returned text; the caption filter dropped all of it (the original is kept) |
+| Signal, no speech recognized | the audio has signal, the recognizer returned nothing: listen to it privately |
+| Audio too quiet | below the level the transcriber normalizes (peak under -44.4 dBFS or RMS under -58 dBFS) |
+| Silent audio track | an audio track at or below -80 dBFS: digital silence from the source |
+| No audio track | the file has no audio: the source sent none |
+
+It checks up to 30 segments, spread evenly; add `--all` for every one. The result is also kept beside the
+session (no transcript text) and shown on the console's session page, under **Audio check**.
+
+<!-- verify: run -->
+```bash
+box2-stream audio-path
+```
+Shows where the session recorder takes its audio (the NVR channel's own stream, first audio track) and where
+the broadcast microphone comes from (a USB stage microphone on the Jetson when one is connected, otherwise the
+same NVR channel). If a USB stage microphone is connected, a rehearsal does not record it. Nothing is opened:
+it reads the configuration and the list of sound cards.
+
+<!-- verify: syntax -->
+```bash
+box2-stream capture-selftest --speech --asr
+```
+Records synthetic speech, digital silence and a source with no audio through the real recorder, in a
+temporary folder, and checks that the audio check tells them apart. With `--asr`, the speech model then
+transcribes the synthetic speech (it must hear the counted words) and the silence (it must hear nothing). If
+this passes and a real rehearsal is still empty, the recorder and the recognizer work: look at the room's
+audio source. No camera, NVR, network or Twitch is touched. Run it outside show hours (about a minute).
+
 <!-- verify: syntax -->
 ```bash
 box2-stream acceptance-report --out ~/m5-acceptance.md

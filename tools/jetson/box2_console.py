@@ -55,6 +55,7 @@ if str(CODE_DIR) not in sys.path:
 
 try:
     import box2_archive
+    import box2_audio_diag
     import box2_authority
     import box2_capture
     import box2_control
@@ -65,8 +66,9 @@ try:
     import box2_reading
     import box2_sessions
 except ImportError:  # pragma: no cover
-    from tools.jetson import (box2_archive, box2_authority, box2_capture, box2_control, box2_gateway,  # type: ignore
-                              box2_presentation, box2_profiles, box2_promo, box2_reading, box2_sessions)
+    from tools.jetson import (box2_archive, box2_audio_diag, box2_authority, box2_capture,  # type: ignore
+                              box2_control, box2_gateway, box2_presentation, box2_profiles, box2_promo, box2_reading,
+                              box2_sessions)
 
 STATIC_DIR = CODE_DIR / "console"
 STATIC_FILES = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8"}
@@ -930,6 +932,7 @@ class ConsoleApp:
             "<section class=\"card\"><h2>Transcript</h2>"
             f"<p class=\"muted\">State: {esc(sm['transcript_state'])}"
             + (f" — {esc(s['transcript_error'])}" if s["transcript_error"] else "") + "</p>"
+            f"<p id=\"speech-status\"><b>{esc(box2_audio_diag.speech_status(sm, len(orig)))}</b></p>"
             f"<details open><summary>Original speech recognition ({len(orig)} lines, unedited)</summary>"
             f"<ol class=\"transcript\">{lines(orig)}</ol></details>"
             f"<details><summary>Filtered captions ({len(caps)} lines)</summary>"
@@ -985,6 +988,7 @@ class ConsoleApp:
         manage.append("</section>")
         prov = json.loads(s["provenance_json"] or "{}")
         reading = self._reading_card(sid, s, sm, hidden, prov)
+        audio = self._audio_card(sid, sm, hidden)
         about = (f"<section class=\"card muted\"><p>{esc(sm['kind_label'])} · {esc(sm['privacy'])} · {esc(sm['state'])}"
                  f"{' · interrupted' if sm['interrupted'] else ''} · started {esc(sm['started_local'])} · "
                  f"{esc(box2_sessions.hms(sm['recorded_s']))} recorded in {sm['segments']} segment(s)"
@@ -992,8 +996,46 @@ class ConsoleApp:
                  + (f"<p>Source: {esc(prov.get('source'))}</p>" if prov.get("source") else "")
                  + f"<p>{esc(box2_archive.EVIDENCE_NOTE)}</p></section>")
         head = f"<h1>{esc(s['title'] or sm['kind_label'])}</h1><p class=\"muted\">{esc(sid)}</p>"
-        body = head + player + transcript + reading + highlights + "".join(manage) + about
+        body = head + player + transcript + audio + reading + highlights + "".join(manage) + about
         return Response(200, self.page(s["title"] or sid, body, ws, self._take_flash(ws)).encode())
+
+    def _audio_card(self, sid: str, sm: Dict[str, Any], hidden: str) -> str:
+        """Audio check (D2): what the recorded files contain, beside what the recognizer produced."""
+        chk = box2_audio_diag.load_check(self.store, sid)
+        out = ["<section class=\"card\" id=\"audio\"><details" + (" open" if chk and chk.get("verdict") !=
+                                                                    "speech_recognized" else "")
+               + "><summary><h2>Audio check</h2></summary>"
+               "<p class=\"muted\">Measures each recorded segment (audio track, level, activity) and puts it beside "
+               "what the recognizer produced. It only reads: the media and the original transcript are unchanged.</p>"]
+        if chk:
+            v = box2_audio_diag.VERDICTS.get(chk.get("verdict"), {})
+            out.append(f"<p><b>{esc(chk.get('summary', ''))}</b></p><p>{esc(v.get('means', ''))}</p>")
+            rows = []
+            for r in chk.get("segments", [])[:60]:
+                st = (r.get("streams") or [None])[0]
+                mono = r.get("mono") or {}
+                track = f"{st['codec']} {st['channels']} ch" if st else "none"
+                rows.append(f"<tr><td>{int(r['seq'])}</td><td>{esc(track)}</td>"
+                            f"<td>{esc(str(mono.get('peak_dbfs', '-')))}</td><td>{esc(str(mono.get('rms_dbfs', '-')))}</td>"
+                            f"<td>{esc(str(mono.get('active_pct', '-')))}</td><td>{int(r['observations'])}</td>"
+                            f"<td>{esc(box2_audio_diag.VERDICTS.get(r['verdict'], {}).get('label', r['verdict']))}</td></tr>")
+            out.append("<div class=\"scroll\"><table class=\"audio\"><thead><tr><th>Seg</th><th>Track</th><th>Peak dBFS</th>"
+                       "<th>RMS dBFS</th><th>Active %</th><th>Obs</th><th>Verdict</th></tr></thead><tbody>"
+                       + "".join(rows) + "</tbody></table></div>")
+            if chk.get("next"):
+                out.append("<p>Next:</p><ul>" + "".join(f"<li>{esc(n)}</li>" for n in chk["next"]) + "</ul>")
+            path = chk.get("capture_path") or {}
+            if path:
+                out.append("<p class=\"muted\">Capture source: " + esc(path["capture"]["source"]) + ". "
+                           + " ".join(esc(n) for n in path.get("notes", [])) + "</p>")
+            out.append(f"<p class=\"muted\">Checked {esc(box2_sessions.local_time(chk.get('checked_epoch')))}.</p>")
+        if sm["state"] in box2_sessions.ACTIVE_STATES:
+            out.append("<p class=\"muted\">Finish the session to check its audio.</p>")
+        else:
+            out.append(f"<form method=\"post\" action=\"/sessions/{esc(sid)}/audio-check\" class=\"inline\">{hidden}"
+                       f"<button type=\"submit\">{'Check again' if chk else 'Check the recorded audio'}</button></form>")
+        out.append("</details></section>")
+        return "".join(out)
 
     def _reading_card(self, sid: str, s: Dict[str, Any], sm: Dict[str, Any], hidden: str,
                       prov: Dict[str, Any]) -> str:
@@ -1289,6 +1331,14 @@ class ConsoleApp:
             removed = box2_reading.Reading(store, sid).remove()
             c.audit("reading_remove", session_id=sid)
             return ("Source text removed." if removed else "No source text was attached."), back + "#reading"
+        if name == "audio-check":
+            s = store.require(sid)
+            if s["state"] in box2_sessions.ACTIVE_STATES:
+                raise box2_control.CommandError("Finish the session first.")
+            result = box2_audio_diag.check_session(store, sid, cfg=self.paths.cfg())
+            box2_audio_diag.save_check(store, result)
+            c.audit("audio_check", session_id=sid, verdict=result["verdict"], counts=result["counts"])
+            return result["summary"], back + "#audio"
         if name == "transcribe":
             s = store.require(sid)
             if s["state"] in box2_sessions.ACTIVE_STATES:

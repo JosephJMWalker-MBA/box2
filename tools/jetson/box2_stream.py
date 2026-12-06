@@ -26,7 +26,9 @@ Core commands:
   box2-stream export SESSION [--dest DIR] [--no-media] [--zip] | verify-export FOLDER
   box2-stream preserve MINUTES [--ending-minutes-ago N]   keep recent broadcast before the ring expires
   box2-stream import-clips              register earlier saved clips as sessions (files unchanged)
-  box2-stream capture-selftest [--asr]  offline check of the session recorder (synthetic source, temp folder)
+  box2-stream capture-selftest [--asr] [--speech]   offline check of the session recorder (synthetic sources, temp folder)
+  box2-stream audio-check SESSION [--all] [--json]   what a session's recorded audio contains, beside its transcript
+  box2-stream audio-path [--json]       where the capture and the broadcast microphone take their audio (opens nothing)
   box2-stream acceptance-report [--out FILE]   read-only M5 acceptance evidence (no titles or transcript text)
   box2-stream sign [status|preview|save|list|restore V|clear]   wall-sign calibration (never moves the camera)
   box2-stream camera-probe [--json] [--raw] [--show-names] [--compare FILE] [--out FILE]

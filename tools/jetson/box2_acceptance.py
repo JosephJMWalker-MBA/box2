@@ -165,6 +165,9 @@ def collect(paths: "box2_control.Paths", cfg: Optional[Dict[str, Any]] = None, v
             disp, note = PASS, ""
         elif ts in ("unavailable", "disabled", "pending"):
             disp, note = NOT_RUN, " (install the speech model: DEPLOYMENT_M5.md Part D, step 11, then transcribe last)"
+        elif ts == "complete":
+            disp, note = FAIL, (" (the recognizer ran but recognized no speech; this does not say why: run "
+                                f"box2-stream audio-check {target['id']} and listen to the session privately)")
         else:
             disp, note = FAIL, ""
         check("A4", "Transcript produced and kept apart from captions", disp,

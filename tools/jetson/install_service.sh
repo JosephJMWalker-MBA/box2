@@ -72,6 +72,7 @@ RUNTIME_FILES=(
     box2_profiles.py
     box2_profile_cli.py
     box2_reading.py
+    box2_audio_diag.py
     box2_message_cli.py
     box2_stage.py
     box2_stage_cli.py
