@@ -29,7 +29,8 @@ Core commands:
   box2-stream capture-selftest [--asr]  offline check of the session recorder (synthetic source, temp folder)
   box2-stream acceptance-report [--out FILE]   read-only M5 acceptance evidence (no titles or transcript text)
   box2-stream sign [status|preview|save|list|restore V|clear]   wall-sign calibration (never moves the camera)
-  box2-stream camera-probe [--json] [--raw] [--out FILE]   read-only NVR/camera capabilities (presets, focus, light)
+  box2-stream camera-probe [--json] [--raw] [--show-names] [--compare FILE] [--out FILE]
+                                       read-only NVR/camera capabilities (every preset, monitor point, focus, light)
   box2-stream gateway [status|off|on|grant|revoke|grants|capabilities|try]   website/chat/agent command policy
   box2-stream link [status|once|run] | link key [new|list|revoke K]   outbound website link (no open port)
   box2-stream console-password          set the Director Console password (scrypt hash, mode 600)
@@ -469,7 +470,10 @@ def nvr_logout(ip, token):
         pass
 
 
-def nvr_goto_preset(ip, token, preset_id, channel=0, speed=32, settle_confirm=False):
+PRESET_RECALL_CHANNEL = 0  # _move_ptz and start-up recall presets on this channel (nvr_goto_preset's default)
+
+
+def nvr_goto_preset(ip, token, preset_id, channel=PRESET_RECALL_CHANNEL, speed=32, settle_confirm=False):
     """Recall a saved optical PTZ preset on the Reolink NVR (with optional backlash settle pass)."""
     if not ip or not token or not preset_id:
         return False
@@ -3489,7 +3493,8 @@ class DirectorStream:
         # Standby wall-sign validation (Issue #11 V1). Calibration lives in <BOX2_HOME>/standby; nothing here moves
         # the camera. Until the owner calibrates, standby.uncalibrated decides: the deployed fixed crop, or the card.
         self.standby_store = box2_standby.CalibrationStore(PATHS.home / "standby")
-        self.standby = box2_standby.StandbyValidator(self.standby_store, cfg)
+        # A calibration counts only for the preset it was saved on (Issue #11: 17 legacy, 18 candidate).
+        self.standby = box2_standby.StandbyValidator(self.standby_store, cfg, preset_id=self.privacy_preset_id)
         self.standby_cfg = box2_standby.settings(cfg)
         self.standby_focus = box2_standby.FocusCorrector(
             cfg, self._standby_focus_actuator if self.standby_cfg["focus_correction"] != "off" else None)
@@ -3964,7 +3969,7 @@ class DirectorStream:
         if v is not None and v.show_sign and not v.legacy and v.roi_px:
             return box2_standby.compose(frame, v.roi_px, self.out_w, self.out_h, self.top_matte_h,
                                         style=self.standby_cfg["style"], max_upscale=float(self.standby_cfg["max_upscale"]))
-        if self.standby.calibration is None and self.standby_cfg["uncalibrated"] == "legacy":
+        if self.standby.legacy_allowed and v is not None and v.show_sign and v.legacy:
             return self._render_privacy_canvas(frame)
         return self._render_private_canvas()
 
@@ -4258,7 +4263,7 @@ class DirectorStream:
                 self._standby_slew_until = cur_mono + 2.8
                 self.standby.reset()
                 if live_frame is not None and decision.mode != box2_authority.OperatingMode.PRIVATE \
-                        and self.standby.calibration is None:
+                        and self.standby.legacy_allowed:
                     self._held_canvas = self._render_stage_box2_fallback(live_frame)
                     self._ptz_slew_until = cur_mono + 2.8
                 else:
@@ -4935,11 +4940,22 @@ def _standby_preflight(cfg, config_path):
         s = box2_standby.settings(cfg)
         store = box2_standby.CalibrationStore(Path(config_path).parent / 'standby')
         cal = store.current()
+        preset = int(cfg.get('privacy_preset_id', 17))
+        stage = int(cfg.get('stage_resting_preset_id', 16))
+        candidate = int(cfg.get('standby_candidate_preset_id', 18))
+        if stage in (preset, candidate):
+            return [('FAIL', 'standby-sign', f'preset {stage} is both the stage and a standby preset '
+                     f'(stage_resting_preset_id {stage}, privacy_preset_id {preset}, standby_candidate_preset_id '
+                     f'{candidate}): standby would aim at the stage. Give each role its own preset')]
         if cal is None:
-            shown = ('the deployed fixed crop, unverified' if s['uncalibrated'] == 'legacy'
-                     else 'the synthetic BOX 2 card')
+            shown = ('the deployed fixed crop while the camera stays where the Director placed it, unverified'
+                     if s['uncalibrated'] == 'legacy' else 'the synthetic BOX 2 card')
             return [('WARN', 'standby-sign', f'not calibrated: standby shows {shown}. In standby, run '
                      '"box2-stream sign preview" then "box2-stream sign save" (OWNER_COMMANDS section 11)')]
+        if cal.preset_id is not None and int(cal.preset_id) != preset:
+            return [('WARN', 'standby-sign', f'calibration {cal.version} was saved on preset {cal.preset_id}, but '
+                     f'standby uses preset {preset}: standby shows the synthetic BOX 2 card until a calibration is '
+                     f'saved on preset {preset} (the old one is kept: "box2-stream sign list")')]
         ref_ok = store.reference(cal) is not None
         return [('PASS' if ref_ok else 'FAIL', 'standby-sign',
                  f"calibration {cal.version}{'' if ref_ok else ' has no readable reference image (sign restore or save)'}"
@@ -5182,6 +5198,17 @@ def run_camera_probe(args, cfg, transport=None):
     if out_path and Path(out_path).exists():
         print(f'Refused: {out_path} exists; choose another file.', file=sys.stderr)
         return 2
+    previous = None
+    compare_path = _parse_flag(args, '--compare')
+    if compare_path:
+        try:
+            previous = json.loads(Path(compare_path).read_text())
+            if not isinstance(previous, dict):
+                raise ValueError('not a JSON object')
+        except (OSError, ValueError) as exc:
+            print(f'Refused: {compare_path} is not an earlier "camera-probe --json" report ({type(exc).__name__}).',
+                  file=sys.stderr)
+            return 2
     channel = int(cfg.get('nvr_channel', 0))
     ip = token = None
     if transport is None:
@@ -5204,9 +5231,14 @@ def run_camera_probe(args, cfg, transport=None):
             probe.guard(cmd)
             return nvr_call(ip, f'cmd={cmd}&token={token}', body, timeout=6)
     try:
+        # The service recalls presets with nvr_goto_preset's default channel (0): row C16 compares it with
+        # nvr_channel. The standby candidate (Issue #11 owner comment, 2026-12-05) is reported, never used.
         report = probe.run(transport, channel=channel, user=str(cfg.get('nvr_user', '')),
                            privacy_preset=int(cfg.get('privacy_preset_id', 17)),
-                           stage_preset=int(cfg.get('stage_resting_preset_id', 16)))
+                           stage_preset=int(cfg.get('stage_resting_preset_id', 16)),
+                           candidate_preset=int(cfg.get('standby_candidate_preset_id', 18)),
+                           show_names='--show-names' in args, previous=previous,
+                           recall_channel=PRESET_RECALL_CHANNEL)
     finally:
         if ip and token:
             nvr_logout(ip, token)

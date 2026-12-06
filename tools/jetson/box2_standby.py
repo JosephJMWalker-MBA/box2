@@ -16,6 +16,14 @@ or the picture may be dark. This module decides, frame by frame, whether the sig
   the full width (the old 3-4x digital stretch of a 640x360 crop was a large part of the blur).
 * **Focus correction** (off by default; physical): with owner authorization, a bounded number of attempts to
   restore the calibrated focus position, only in STANDBY, outside the show window, with cool-downs.
+* **Manual camera control** (Issue #11, owner comments of 2026-12-05): the owner may move the camera with the
+  Reolink app at any time, and the camera's own monitor-point return, patrol or auto-tracking may move it too.
+  None of that may put the room on air. A calibration is bound to the preset it was saved on (another standby
+  preset shows the card until it is calibrated). Without a calibration, the deployed fixed crop is shown only
+  while the picture still matches the still reference taken right after the Director placed the camera; any
+  departure shows the card until the Director places it again or a calibration is saved. A calibrated sign is
+  re-checked on every frame between full readings. The camera position never changes what is authorized:
+  this module only chooses between the sign and the card.
 
 Nothing here opens a camera, moves the PTZ or talks to the network: the service passes frames in and injects
 the focus actuator.
@@ -47,6 +55,7 @@ SOFT = "soft_focus"
 BLURRY = "blurry"
 MISFRAMED = "misframed"
 UNREADABLE = "unreadable"
+MOVED = "moved"                    # the picture left the Director's placement (manual control, auto-return, tracking)
 SHOW_STATES = (VERIFIED, SOFT)
 
 DEFAULTS: Dict[str, Any] = {
@@ -70,7 +79,15 @@ DEFAULTS: Dict[str, Any] = {
     "focus_max_attempts": 2,
     "focus_retry_s": 60.0,
     "focus_cooldown_s": 1800.0,
+    "motion_guard": True,         # card when the picture departs from where the Director placed the camera
+    "motion_min": 0.6,            # correlation with the placement reference; below = moved
+    "motion_still": 0.9,          # frame-to-frame correlation that counts as a still camera
+    "motion_still_s": 1.5,        # still this long after a placement before the reference is taken
+    "motion_window_s": 20.0,      # no still picture within this after a placement: card until the next one
+    "motion_refresh_s": 60.0,     # follow gradual light changes: refresh the reference while it matches well
+    "motion_refresh_min": 0.85,
 }
+MOTION_W = 96
 REF_W = 240
 CAL_FILE = "calibration.json"
 
@@ -82,7 +99,30 @@ def settings(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         s["uncalibrated"] = "card"  # an unknown value fails closed
     if s["focus_correction"] not in ("off", "focus_pos"):
         s["focus_correction"] = "off"
+    s["motion_guard"] = s.get("motion_guard") is not False  # only an explicit false switches it off
     return s
+
+
+def _small(gray: np.ndarray, roi_px: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
+    """The region, grey, at MOTION_W wide and lightly blurred: cheap enough for every frame."""
+    x1, y1, x2, y2 = roi_px
+    crop = gray[y1:y2, x1:x2]
+    if crop.size == 0 or crop.shape[0] < 4 or crop.shape[1] < 4:
+        return None
+    h = max(8, int(round(MOTION_W * crop.shape[0] / float(crop.shape[1]))))
+    return cv2.GaussianBlur(cv2.resize(crop, (MOTION_W, h), interpolation=cv2.INTER_AREA), (3, 3), 0).astype(np.float32)
+
+
+def similarity(a: Optional[np.ndarray], b: Optional[np.ndarray]) -> float:
+    """Normalized correlation of two same-size patches (insensitive to overall brightness and contrast). A flat
+    patch has no structure to compare: then 1 - mean absolute difference / 64, so a large change still shows."""
+    if a is None or b is None or a.shape != b.shape:
+        return 0.0
+    da, db = a - a.mean(), b - b.mean()
+    na, nb = float(np.sqrt((da * da).sum())), float(np.sqrt((db * db).sum()))
+    if na < 1e-3 * a.size or nb < 1e-3 * b.size:
+        return max(0.0, 1.0 - float(np.abs(a - b).mean()) / 64.0)
+    return float((da * db).sum() / (na * nb))
 
 
 def sharpness(gray: np.ndarray) -> float:
@@ -290,10 +330,18 @@ class StandbyValidator:
     """Decides whether the wall sign may go on air. Call ``evaluate`` with every standby frame."""
 
     def __init__(self, store: CalibrationStore, cfg: Optional[Dict[str, Any]] = None,
-                 legacy_roi_frac: Optional[Tuple[float, float, float, float]] = None):
+                 legacy_roi_frac: Optional[Tuple[float, float, float, float]] = None, preset_id: Optional[int] = None):
         self.store = store
         self.s = settings(cfg)
         self.legacy_roi = legacy_roi_frac or legacy_roi()
+        self.preset_id = int(preset_id) if preset_id is not None else None
+        self.mismatch: Optional[int] = None  # the preset a stored calibration was saved on, when it is not ours
+        self._placed: Optional[float] = None  # monotonic time of the Director's last placement (None: not yet)
+        self._mref: Optional[np.ndarray] = None
+        self._mref_t = 0.0
+        self._mprev: Optional[np.ndarray] = None
+        self._mstill_since: Optional[float] = None
+        self._mpatch: Optional[np.ndarray] = None  # the calibrated sign at the last full reading
         self._cal: Optional[Calibration] = None
         self._ref: Optional[np.ndarray] = None
         self._cal_mtime = -1.0
@@ -306,6 +354,11 @@ class StandbyValidator:
     def calibration(self) -> Optional[Calibration]:
         return self._cal
 
+    @property
+    def legacy_allowed(self) -> bool:
+        """The deployed fixed crop may be used: no calibration, none saved for another preset, setting legacy."""
+        return self._cal is None and self.mismatch is None and self.s["uncalibrated"] == "legacy"
+
     def reload(self) -> bool:
         m = self.store.mtime()
         if m == self._cal_mtime:
@@ -314,34 +367,103 @@ class StandbyValidator:
         cal = self.store.current()
         ref = self.store.reference(cal) if cal else None
         self._cal, self._ref = (cal, ref) if (cal is not None and ref is not None) else (None, None)
+        self.mismatch = None
+        if (self._cal is not None and self.preset_id is not None and self._cal.preset_id is not None
+                and int(self._cal.preset_id) != self.preset_id):
+            # Saved on another preset (for example 17 while standby now uses 18): never used, and never the
+            # unverified crop either. The calibration itself is kept untouched for restore or comparison.
+            self.mismatch, self._cal, self._ref = int(self._cal.preset_id), None, None
         self._good = 0
+        self._mpatch = None
         return True
 
-    def reset(self) -> None:
-        """A transition or camera move: confirmations start again."""
+    def reset(self, now_mono: Optional[float] = None) -> None:
+        """The Director placed the camera (a transition, a preset recall): confirmations and the placement
+        reference start again."""
         self._good = 0
         self._last_eval = -1e9
+        self._placed = now_mono
+        self._mref = self._mprev = self._mpatch = None
+        self._mstill_since = None
 
     def evaluate(self, frame: Optional[np.ndarray], now_mono: float, slew_until: float = 0.0) -> Verdict:
         if frame is None:
             self._good = 0
             self._last = Verdict(NO_SIGNAL, False, reason="no fresh picture from the room camera")
             return self._last
+        if self._placed is None:
+            self._placed = now_mono  # the first picture after start-up: the Director has just placed the camera
         if self._cal is None:
-            show = self.s["uncalibrated"] == "legacy"
-            self._last = Verdict(UNCALIBRATED, show, legacy=show,
-                                 reason=("not calibrated: showing the deployed fixed crop (unverified)" if show
-                                         else "not calibrated: synthetic BOX 2 card"))
+            if self.mismatch is not None:
+                self._last = Verdict(UNCALIBRATED, False, reason=(
+                    f"the calibration was saved on preset {self.mismatch}; standby uses preset {self.preset_id}: "
+                    f"synthetic BOX 2 card until a calibration is saved on preset {self.preset_id}"))
+                return self._last
+            if self.s["uncalibrated"] != "legacy":
+                self._last = Verdict(UNCALIBRATED, False, reason="not calibrated: synthetic BOX 2 card")
+                return self._last
+            if not self.s["motion_guard"] or now_mono < slew_until:
+                # The Director's own slew is covered by the service's held picture, as deployed.
+                self._last = Verdict(UNCALIBRATED, True, legacy=True,
+                                     reason="not calibrated: showing the deployed fixed crop (unverified)")
+                return self._last
+            self._last = self._placement(frame, now_mono, slew_until)
             return self._last
         if now_mono < slew_until + float(self.s["settle_s"]):
             self._good = 0
             self._last = Verdict(SETTLING, False, reason="camera moving or settling", calibration=self._cal.version)
             return self._last
         if now_mono - self._last_eval < float(self.s["eval_interval_s"]) and self._last.state not in (NO_SIGNAL, SETTLING):
+            if self._last.state in SHOW_STATES and self.s["motion_guard"] and self._mpatch is not None \
+                    and self._last.roi_px is not None:
+                # Between full readings, every frame: the sign must still be where it was found.
+                if similarity(_small(_gray(frame), self._last.roi_px), self._mpatch) < float(self.s["motion_min"]):
+                    self._good = 0
+                    self._mpatch = None
+                    self._last = Verdict(MOVED, False, reason="the picture moved off the sign",
+                                         calibration=self._cal.version)
             return self._last
         self._last_eval = now_mono
         self._last = self._measure(frame)
+        if self._last.state in SHOW_STATES and self._last.roi_px is not None:
+            self._mpatch = _small(_gray(frame), self._last.roi_px)
         return self._last
+
+    def _placement(self, frame: np.ndarray, now_mono: float, slew_until: float) -> Verdict:
+        """Uncalibrated: the deployed fixed crop, but only while the picture matches the still reference taken
+        right after the Director placed the camera. Anything else is the card."""
+        gray = _gray(frame)
+        h, w = gray.shape[:2]
+        cur = _small(gray, roi_pixels(self.legacy_roi, w, h))
+        s = self.s
+        start = max(float(self._placed or 0.0), slew_until)
+        if self._mref is None:
+            still = similarity(cur, self._mprev) >= float(s["motion_still"])
+            self._mprev = cur
+            if not still:
+                self._mstill_since = None
+            elif self._mstill_since is None:
+                self._mstill_since = now_mono
+            if now_mono > start + float(s["motion_window_s"]):
+                return Verdict(MOVED, False, reason=("the camera did not settle after it was placed: synthetic BOX 2 "
+                                                     "card until the Director places it again or a calibration is saved"))
+            if self._mstill_since is not None and now_mono - self._mstill_since >= float(s["motion_still_s"]):
+                self._mref, self._mref_t, self._good = cur, now_mono, int(s["verify_consecutive"])
+            else:
+                return Verdict(SETTLING, False, reason="not calibrated: waiting for the camera to settle")
+        score = similarity(cur, self._mref)
+        if score < float(s["motion_min"]):
+            self._good = 0
+            return Verdict(MOVED, False, score=round(score, 3), reason=(
+                "not calibrated, and the picture moved from where the Director placed the camera (the Reolink app, "
+                "the monitor point, patrol or tracking?): synthetic BOX 2 card"))
+        self._good += 1
+        if self._good < int(s["verify_consecutive"]):
+            return Verdict(CONFIRMING, False, score=round(score, 3), reason="not calibrated: picture back; confirming")
+        if score >= float(s["motion_refresh_min"]) and now_mono - self._mref_t >= float(s["motion_refresh_s"]):
+            self._mref, self._mref_t = cur, now_mono  # gradual light changes; a camera move is never this close
+        return Verdict(UNCALIBRATED, True, legacy=True, score=round(score, 3),
+                       reason="not calibrated: showing the deployed fixed crop (unverified)")
 
     def _measure(self, frame: np.ndarray) -> Verdict:
         cal, ref, s = self._cal, self._ref, self.s

@@ -859,15 +859,18 @@ box2-stream sign
 box2-stream sign list
 ```
 This shows what standby has on air and why (`verified`, `soft_focus`, `misframed`, `blurry`,
-`unreadable`, `no_signal`, `settling`), and lists the saved calibrations. Nothing changes.
+`unreadable`, `moved`, `no_signal`, `settling`), and lists the saved calibrations. Nothing changes.
+
+**Presets.** Never re-save preset 17 in the Reolink app.
+
+- Preset 17 is the legacy standby position, kept for recovery and comparison.
+- Save a new composition under a new number. Your preferred one is preset 18, still to be verified.
+- Standby recalls the preset in `privacy_preset_id` (17 unless you change it).
 
 To calibrate, outside show hours:
 
-1. Check preset 17 in the Reolink app: the sign centred, filling about a third of the picture, and
-   sharp. If you re-save preset 17 there, do it outside show hours. The service never moves the camera
-   for calibration.
-2. Put standby on air (`box2-stream privacy`, or wait for the schedule) and wait 10 seconds.
-3. Run the commands below.
+1. Put standby on air (`box2-stream privacy`, or wait for the schedule) and wait 10 seconds.
+2. Run the commands below.
 
 <!-- verify: syntax -->
 ```bash
@@ -882,20 +885,45 @@ box2-stream sign save --roi 0.30,0.25,0.70,0.62 --note "preset 17 checked"
 - `box2-stream sign restore VERSION` goes back to an earlier calibration. `box2-stream sign clear`
   returns to uncalibrated, and the history is kept.
 - Both commands refuse outside standby: "the room camera is not on the wall sign".
+- A calibration counts only on the preset it was saved on. If you change `privacy_preset_id` (for example
+  to 18), standby shows the synthetic card until you save a calibration on the new preset. The old one stays
+  in `sign list` for `sign restore`.
+
+**Moving the camera yourself (the Reolink app).** Moving the camera never changes the mode, the
+microphone or recording.
+
+- **Standby.** It never puts the room on air: on this version standby shows the synthetic card as soon as
+  the picture leaves the sign, or leaves where the Director placed the camera if the sign is not
+  calibrated. That gives you a private look: `sign preview` writes the current picture to the private
+  file, and nothing goes on air.
+- **Back to normal.** Recall the standby preset in the app, or save a calibration for the new framing.
+  Returning from `private` to standby does not move the camera.
+- **Listening.** To check what viewers hear, listen to Twitch, not the Reolink app. The app plays the
+  camera's own microphone, which never reaches the broadcast in standby.
 
 <!-- verify: syntax -->
 ```bash
 box2-stream camera-probe --out ~/camera-probe.md
+box2-stream camera-probe --show-names --out ~/camera-probe-names.md
+box2-stream camera-probe --json --out ~/camera-presets-baseline.json
+box2-stream camera-probe --compare ~/camera-presets-baseline.json --out ~/camera-probe-after.md
 ```
 This asks the NVR, read-only, what the room camera reports:
 
-- presets 16 and 17;
-- the lens zoom and focus positions and ranges;
-- whether autofocus is on;
+- every saved preset, with 16 (stage), 17 (standby) and 18 (standby candidate) marked;
+- the monitor point and whether the camera returns to it by itself;
+- patrol routes, the current pan and tilt, and the camera's own auto-tracking;
+- the lens zoom and focus positions and ranges, and whether autofocus is on;
 - whether the spotlight and the audible alarm can be controlled.
 
-It sends only `Get` commands. It moves, switches and sounds nothing, and the output has no addresses,
-serial numbers, names or passwords. Focus correction (`standby.focus_correction`, off by default) and
+It sends only `Get` commands. It moves, switches and sounds nothing, and it never saves, renames or deletes
+a preset. The output has no addresses, serial numbers, names or passwords.
+
+- **Preset names** appear only with `--show-names`. That copy is yours; keep it private.
+- **`--json`** keeps a fingerprint of each name. A later `--compare` of that file shows any preset removed,
+  added or renamed since (row C17).
+- **Who moved the camera.** Row C15 says whether the camera can report who recalled a preset. Until it can,
+  a preset you recall in the app is never treated as an instruction. Focus correction (`standby.focus_correction`, off by default) and
 any spotlight or sound cue stay off until you have read this report and separately authorized a test
 outside show hours.
 

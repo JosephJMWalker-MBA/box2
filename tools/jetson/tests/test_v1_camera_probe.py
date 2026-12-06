@@ -74,7 +74,11 @@ class ProbeTests(unittest.TestCase):
                     "SetPtzPreset", "SetAiCfg", "SetIsp", "Format", "Upgrade"):
             with self.assertRaises(probe.ProbeRefused):
                 probe.guard(cmd)
-        self.assertEqual([r["status"] for r in report["summary"]], ["FOUND"] * 8, report["summary"])
+        status = {r["id"]: r["status"] for r in report["summary"]}
+        self.assertEqual([status[f"C{i}"] for i in range(1, 9)], ["FOUND"] * 8, report["summary"])
+        # Owner comments 2026-12-05 (test_r1_camera_presets): 18 is not saved in this fixture; nothing reports
+        # who recalled a preset.
+        self.assertEqual((status["C9"], status["C15"]), ("NOT FOUND", "NOT FOUND"))
 
     def test_summary_facts(self):
         call, _ = fake_nvr()

@@ -114,6 +114,8 @@ class StandbyServiceTests(m2.AuthorityIntegrationBase):
         s = self.start(self.standby_cfg())
         self.heartbeat(s)
         self.assertTrue(m2.wait_for(lambda: (self.home / "status.json").exists() and s.stats.get("standby"), 8))
+        # Uncalibrated, the first moments after a placement wait for a still camera (the motion guard).
+        self.assertTrue(m2.wait_for(lambda: (s.stats.get("standby") or {}).get("state") not in (None, sb.SETTLING), 8))
         import contextlib
         import io
         import types

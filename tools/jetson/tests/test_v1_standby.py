@@ -65,8 +65,14 @@ class StandbyTests(unittest.TestCase):
         return r
 
     def test_uncalibrated_keeps_the_deployed_crop_or_the_card_by_setting(self):
-        r = self.validator().evaluate(scene(), 10.0)
+        v = self.validator()
+        r = v.evaluate(scene(), 10.0)
+        self.assertEqual((r.state, r.show_sign), (sb.SETTLING, False), "the card until the camera is seen still")
+        for i in range(1, 6):
+            r = v.evaluate(scene(), 10.0 + i * 0.4)
         self.assertEqual((r.state, r.show_sign, r.legacy), (sb.UNCALIBRATED, True, True))
+        r = self.validator(motion_guard=False).evaluate(scene(), 10.0)
+        self.assertEqual((r.state, r.show_sign, r.legacy), (sb.UNCALIBRATED, True, True), "the deployed behaviour")
         r = self.validator(uncalibrated="card").evaluate(scene(), 10.0)
         self.assertEqual((r.state, r.show_sign), (sb.UNCALIBRATED, False))
         r = self.validator(uncalibrated="bogus").evaluate(scene(), 10.0)
