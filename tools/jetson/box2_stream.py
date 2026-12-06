@@ -5745,6 +5745,37 @@ def _handle_message_cli(args):
         return exc.code
 
 
+def _handle_profile_cli(args):
+    """box2-stream profile ...: programming profiles (box2_profile_cli); ``preview --png`` renders a still here."""
+    try:
+        import box2_profile_cli
+    except ImportError:  # pragma: no cover
+        from tools.jetson import box2_profile_cli
+    control = box2_control.Control(PATHS, origin='cli')
+    try:
+        if not args or args[0] != 'preview':
+            return box2_profile_cli.main(args, control)
+        p = box2_profile_cli._Parser(prog='box2-stream profile preview', add_help=False)
+        p.add_argument('--png', default='')
+        a = p.parse_args(args[1:])
+        plan, view = box2_profile_cli.preview_plan(control)
+        if plan is None:
+            print('Stand-up uses the comedy presentation: box2-stream message preview --phase live')
+            return 0
+        print(box2_profile_cli.preview_text(plan, view))
+        if a.png:
+            out = Path(a.png).expanduser()
+            if out.exists():
+                raise box2_control.CommandError(f"{out} exists; choose a new file name")
+            if not cv2.imwrite(str(out), render_presentation_preview(plan)):
+                raise box2_control.CommandError(f"could not write {out}")
+            print(f"Preview written to {out} (nothing was put on air).")
+        return 0
+    except box2_control.CommandError as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return exc.code
+
+
 def _handle_theme_cli(args):
     theme = normalize_seasonal_theme(args[0] if args else 'black_friday')
     tk_path = HOME / 'ticker.json'
@@ -5912,6 +5943,8 @@ def main():
         _handle_theme_cli(sys.argv[2:])
     elif command in ('message', 'messages'):
         sys.exit(_handle_message_cli(sys.argv[2:]))
+    elif command in ('profile', 'profiles', 'program'):
+        sys.exit(_handle_profile_cli(sys.argv[2:]))
     elif command in ('lineup', 'timer', 'cue'):
         try:
             import box2_stage_cli

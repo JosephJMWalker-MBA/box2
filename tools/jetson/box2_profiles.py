@@ -808,6 +808,18 @@ class ProgramView:
                 "captions": dict(self.captions)}
 
 
+def program_messages(store: Any, now: float, view: Optional["ProgramView"]) -> List[str]:
+    """The owner messages a live program's ticker runs: none unless the profile includes owner messages; a
+    profile with ``scoped_messages`` only (spoken word) gets just the messages written for it."""
+    if view is None:
+        return store.active(now, box2_presentation.LIVE)
+    include = view.ticker_include
+    if "owner_messages" not in include and "scoped_messages" not in include:
+        return []
+    return store.active(now, box2_presentation.LIVE, profile=view.profile_id,
+                        scoped_only="owner_messages" not in include)
+
+
 def view_for(profile: Profile, metadata: Mapping[str, Any], news: Sequence[Mapping[str, Any]], began_epoch: float,
              now: float, link_domains: Sequence[str] = (), program_id: str = "") -> ProgramView:
     target = None

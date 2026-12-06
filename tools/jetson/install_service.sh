@@ -69,6 +69,8 @@ RUNTIME_FILES=(
     box2_gateway_cli.py
     box2_link.py
     box2_presentation.py
+    box2_profiles.py
+    box2_profile_cli.py
     box2_message_cli.py
     box2_stage.py
     box2_stage_cli.py

@@ -52,9 +52,10 @@ try:
     import box2_authority
     import box2_control
     import box2_presentation
+    import box2_profiles
     import box2_stage
 except ImportError:  # pragma: no cover
-    from tools.jetson import box2_authority, box2_control, box2_presentation, box2_stage  # type: ignore
+    from tools.jetson import box2_authority, box2_control, box2_presentation, box2_profiles, box2_stage  # type: ignore
 
 M = box2_authority.OperatingMode
 
@@ -70,6 +71,8 @@ CAPABILITIES: Dict[str, str] = {
     "message.post": "owner messages on the broadcast ticker (V4)",
     "promo.control": "show or hide a performer's approved promotion (V6)",
     "public.read": "public read-only chat commands (!time !schedule !next !comic !socials !tickets)",
+    "profile.manage": ("programming profiles: choose and describe a program, preview it, begin or end it (beginning "
+                       "also needs the grant for what it starts; a profile never puts the room on air by itself)"),
     # sensitive: only through an explicit owner grant, never a role or a source default
     "view.public": "put the stage on air (stage, public rehearsal)",
     "view.auto": "resume the nightly schedule (puts the stage on air during show hours)",
@@ -346,11 +349,18 @@ def _message_add(ctx: Ctx, args: Dict[str, Any]) -> str:
     if end - begin > MESSAGE_MAX_DAYS * 86400:
         raise ValueError("a message may run for at most 90 days")
     by = f"{ctx.principal.source}:{ctx.principal.subject}"
+    scope: Tuple[str, ...] = ()
+    if args.get("profile"):  # shown only while that program is live (programming profiles)
+        try:
+            scope = (ctx.control.catalog().require(args["profile"]).id,)
+        except box2_profiles.ProfileError as exc:
+            raise ValueError(str(exc))
     row = message_store(ctx.gateway.paths).add(args["text"], phases, start=start, end=end, order=args.get("order"),
-                                               created_by=by[:80], now=ctx.now)
+                                               created_by=by[:80], now=ctx.now, profiles=scope)
     tz = box2_authority.ShowSchedule.from_config(ctx.control.cfg).tz
     until = _fmt_local(datetime.fromtimestamp(end, timezone.utc).astimezone(tz))
-    return f"Message {row['id']} added ({phase}, order {row['order']}, until {until}): {row['text']}"
+    only = f"; only during {scope[0]}" if scope else ""
+    return f"Message {row['id']} added ({phase}{only}, order {row['order']}, until {until}): {row['text']}"
 
 
 def _message_remove(ctx: Ctx, args: Dict[str, Any]) -> str:
@@ -369,7 +379,9 @@ def _message_list(ctx: Ctx, args: Dict[str, Any]) -> str:
         start = r.get("start_epoch")
         state = ("expired" if end is not None and ctx.now >= float(end) else
                  "scheduled" if start is not None and ctx.now < float(start) else "active")
-        out.append(f"#{r['id']} [{state}; {','.join(r.get('phases') or [])}; order {r.get('order')}] {r.get('text', '')}")
+        scope = f"; only during {','.join(r['profiles'])}" if r.get("profiles") else ""
+        out.append(f"#{r['id']} [{state}; {','.join(r.get('phases') or [])}{scope}; order {r.get('order')}] "
+                   f"{r.get('text', '')}")
     return "\n".join(out)
 
 
@@ -411,6 +423,156 @@ def _finish(ctx: Ctx, args: Dict[str, Any]) -> str:
         raise box2_control.CommandError("not permitted: finishing into the nightly schedule needs view.auto; "
                                         "finish into standby or private")
     return ctx.control.finish(then=then)[1]
+
+
+# --------------------------------------------------------------------------- programming profiles
+def _who(ctx: Ctx) -> str:
+    return f"{ctx.principal.source}:{ctx.principal.subject}"[:80]
+
+
+def _pdone(ctx: Ctx, message: str) -> str:
+    """Chat replies are public: they never describe a program."""
+    return "Done." if ctx.principal.source == "twitch" else message
+
+
+def _profile_list(ctx: Ctx, args: Dict[str, Any]) -> str:
+    cat = ctx.control.catalog()
+    rows = []
+    for pid in cat.ids():
+        p = cat.profiles[pid]
+        rows.append(f"{pid}: {p.label}" + ("" if p.available else f" (not yet: {p.unavailable_reason})"))
+    return "\n".join(rows)
+
+
+def _profile_show(ctx: Ctx, args: Dict[str, Any]) -> str:
+    cat = ctx.control.catalog()
+    data = ctx.control.program_store.load()
+    out = []
+    lv = data.get("live")
+    if lv:
+        out.append(f"LIVE: {lv.get('label')} ({'on air' if lv.get('audience') == 'public' else 'private practice'})"
+                   + (f", session {lv['session_id']}" if lv.get("session_id") else ""))
+    d = data.get("draft")
+    if not d:
+        out.append("No profile selected.")
+        return "\n".join(out)
+    p = cat.get(d.get("profile"))
+    out.append(f"Draft: {p.label if p else d.get('profile')} (not on air)")
+    for f in (p.fields if p else ()):
+        v = (d.get("metadata") or {}).get(f.name)
+        if v:
+            if not f.public and not ctx.principal.local:  # private notes never leave the Jetson
+                out.append(f"  {f.name} = (set; private, shown only on the Jetson)")
+            else:
+                out.append(f"  {f.name} = {v}" + ("" if f.public else "   [private]"))
+    for i, n in enumerate(d.get("news") or [], 1):
+        out.append(f"  news {i}: {box2_profiles.news_line(n)}")
+    if p:
+        problems = box2_profiles.readiness(p, d, "public")
+        out.append("Ready to go public." if not problems else "Not ready to go public: " + "; ".join(problems) + ".")
+    return "\n".join(out)
+
+
+def _profile_call(fn: Callable[..., Any]) -> Any:
+    try:
+        return fn()
+    except box2_profiles.ProfileError as exc:
+        raise ValueError(str(exc))
+
+
+def _profile_select(ctx: Ctx, args: Dict[str, Any]) -> str:
+    c = ctx.control
+    d = _profile_call(lambda: box2_profiles.select(c.program_store, c.catalog(), args["profile"], _who(ctx), now=ctx.now))
+    p = c.catalog().require(d["profile"])
+    kept = f"; kept {', '.join(sorted(d['metadata']))}" if d["metadata"] else ""
+    return _pdone(ctx, f"Selected {p.label} (draft, not on air{kept}). Fields: "
+                       + ", ".join(f.name for f in p.fields) + ".")
+
+
+def _profile_set(ctx: Ctx, args: Dict[str, Any]) -> str:
+    c = ctx.control
+    if "values" in args:
+        try:
+            values = json.loads(args["values"])
+        except ValueError:
+            raise ValueError("values must be a JSON object of field: value")
+        if not isinstance(values, dict) or not values:
+            raise ValueError("values must be a JSON object of field: value")
+    else:
+        if "field" not in args:
+            raise ValueError("give field and value, or values")
+        values = {args["field"]: args.get("value", "")}
+    d = _profile_call(lambda: box2_profiles.set_fields(c.program_store, c.catalog(), values, _who(ctx),
+                                                        link_domains=c.link_domains(), now=ctx.now))
+    return _pdone(ctx, f"Saved {', '.join(sorted(values))} (draft, not on air; {len(d['metadata'])} field(s) set).")
+
+
+def _profile_news_add(ctx: Ctx, args: Dict[str, Any]) -> str:
+    c = ctx.control
+    item = {k: args.get(k, "") for k in ("headline", "kind", "source", "date", "url")}
+    d = _profile_call(lambda: box2_profiles.add_news(c.program_store, c.catalog(), item, _who(ctx), now=ctx.now))
+    return _pdone(ctx, f"News item {len(d['news'])} added: {box2_profiles.news_line(d['news'][-1])}")
+
+
+def _profile_news_remove(ctx: Ctx, args: Dict[str, Any]) -> str:
+    c = ctx.control
+    _profile_call(lambda: box2_profiles.remove_news(c.program_store, c.catalog(), args["number"], _who(ctx), now=ctx.now))
+    return _pdone(ctx, f"News item {args['number']} removed.")
+
+
+def _profile_clear(ctx: Ctx, args: Dict[str, Any]) -> str:
+    had = box2_profiles.clear_draft(ctx.control.program_store)
+    return _pdone(ctx, "Draft cleared." if had else "No draft to clear.")
+
+
+def _profile_preview(ctx: Ctx, args: Dict[str, Any]) -> str:
+    """The draft as it would look on air, as text (the CLI and console also render a still). Nothing goes on air."""
+    c = ctx.control
+    cat = c.catalog()
+    d = c.program_store.load().get("draft")
+    if not d:
+        raise ValueError("no profile is selected")
+    p = cat.require(d["profile"])
+    if p.legacy:
+        return "Stand-up uses the comedy presentation (box2-stream message preview --phase live)."
+    v = box2_profiles.view_for(p, d.get("metadata") or {}, d.get("news") or [], ctx.now, ctx.now, c.link_domains())
+    lines = [f"Badge: {v.badge}", "Lower third: " + " / ".join(v.lower_lines), "Ticker:"]
+    lines += [f"  * {t}" for t in v.ticker] or ["  (only owner messages written for this profile)"]
+    lines.append(f"Sound: {v.music_live}{'' if v.ads else ', no sponsor breaks'}; cues "
+                 f"{'on' if v.stage_cues else 'off'}; framing {v.framing}; captions "
+                 f"{'as authorized' if v.captions.get('enabled') else 'off'}.")
+    return "\n".join(lines)
+
+
+def _profile_begin(ctx: Ctx, args: Dict[str, Any]) -> str:
+    audience = args["audience"]
+    if audience == "private":
+        if "capture.private" not in ctx.caps:
+            raise box2_control.CommandError("not permitted: private practice records the room; it needs capture.private")
+        return ctx.control.program_begin("private", minutes=args.get("minutes"),
+                                         guest_consent=args.get("guest_consent", ""))
+    public_now = ctx.decision is not None and ctx.decision.mode in box2_authority.PUBLIC_MODES
+    if not public_now:
+        if "view.public" not in ctx.caps:
+            raise box2_control.CommandError("not permitted: beginning a public program puts the stage on air; it needs "
+                                            "view.public")
+        if ctx.principal.source != "cli" and not args.get("confirm_public"):
+            raise box2_control.CommandError("Tick the confirmation: this puts the stage on air.")
+        if not ctx.principal.local and not ctx.gateway.rate.allow(("sens", ctx.principal.subject), 1, 15.0):
+            raise box2_control.CommandError("too many requests; wait 15 seconds")
+    if args.get("record") and "capture.public" not in ctx.caps:
+        raise box2_control.CommandError("not permitted: recording needs capture.public")
+    return ctx.control.program_begin("public", rehearsal_minutes=args.get("rehearsal_minutes"),
+                                     record=bool(args.get("record")))
+
+
+def _profile_end(ctx: Ctx, args: Dict[str, Any]) -> str:
+    live = ctx.control.program_store.load().get("live")
+    if live and live.get("audience") == "private" and "capture.stop" not in ctx.caps:
+        raise box2_control.CommandError("not permitted: ending private practice finishes its recording (capture.stop)")
+    if args.get("then", "stay") != "stay" and "view.safe" not in ctx.caps:
+        raise box2_control.CommandError("not permitted: --then standby/private changes the view (view.safe)")
+    return _pdone(ctx, ctx.control.program_end(args.get("then", "stay")))
 
 
 PUBLIC_ONLY = frozenset(box2_authority.PUBLIC_MODES)
@@ -477,11 +639,43 @@ def default_registry() -> Registry:
                           "hours": Arg("float", lo=0.05, hi=MESSAGE_MAX_DAYS * 24),
                           "start_epoch": Arg("float", lo=1.6e9, hi=4.1e9),
                           "end_epoch": Arg("float", lo=1.6e9, hi=4.1e9),
-                          "order": Arg("int", lo=0, hi=100000)},
-                    summary="add an owner message to the broadcast ticker (it always expires)"))
+                          "order": Arg("int", lo=0, hi=100000), "profile": Arg("str", max_len=32)},
+                    summary="add an owner message to the broadcast ticker (it always expires; with profile, "
+                            "only while that program is live)"))
     add(CommandSpec("message.remove", "message.post", _message_remove,
                     args={"id": Arg("str", required=True, max_len=12)}, summary="remove an owner message"))
     add(CommandSpec("message.list", "message.post", _message_list, summary="list owner messages"))
+    # Issue #11 Oration and Programming Profiles
+    add(CommandSpec("profile.list", "status.read", _profile_list, summary="the programming profiles"))
+    add(CommandSpec("profile.show", "profile.manage", _profile_show, summary="the draft and live program"))
+    add(CommandSpec("profile.select", "profile.manage", _profile_select,
+                    args={"profile": Arg("str", required=True, max_len=32)},
+                    summary="choose the program to prepare (a draft; nothing goes on air)"))
+    add(CommandSpec("profile.set", "profile.manage", _profile_set,
+                    args={"field": Arg("str", max_len=32), "value": Arg("str", max_len=2000, audit=False),
+                          "values": Arg("str", max_len=8000, audit=False)},
+                    summary="describe the program (title, speaker, reference, rights...; draft only)"))
+    add(CommandSpec("profile.news.add", "profile.manage", _profile_news_add,
+                    args={"headline": Arg("str", required=True, max_len=200, audit=False),
+                          "kind": Arg("choice", required=True, choices=box2_profiles.NEWS_KINDS),
+                          "source": Arg("str", max_len=60, audit=False), "date": Arg("str", max_len=10),
+                          "url": Arg("str", max_len=400, audit=False)},
+                    summary="add a news item: reported (source and date), commentary or unverified"))
+    add(CommandSpec("profile.news.remove", "profile.manage", _profile_news_remove,
+                    args={"number": Arg("int", required=True, lo=1, hi=box2_profiles.MAX_NEWS)},
+                    summary="remove a news item"))
+    add(CommandSpec("profile.clear", "profile.manage", _profile_clear, summary="clear the draft"))
+    add(CommandSpec("profile.preview", "profile.manage", _profile_preview,
+                    summary="what the draft would show on air (nothing goes on air)"))
+    add(CommandSpec("profile.begin", "profile.manage", _profile_begin,
+                    args={"audience": Arg("choice", required=True, choices=box2_profiles.AUDIENCES),
+                          "minutes": Arg("float", lo=1, hi=24 * 60), "rehearsal_minutes": Arg("float", lo=1, hi=240),
+                          "record": Arg("bool"), "guest_consent": Arg("str", max_len=200, audit=False)},
+                    summary="begin the program: private practice (needs capture.private) or on air "
+                            "(needs view.public unless the stage is already public)"))
+    add(CommandSpec("profile.end", "profile.manage", _profile_end,
+                    args={"then": Arg("choice", choices=("stay", "standby", "private"))},
+                    summary="end the program (its details leave the broadcast)"))
     for cid, h in (("public.time", _public_time), ("public.schedule", _public_schedule), ("public.next", _public_next),
                    ("public.comic", _public_info("comic")), ("public.socials", _public_info("socials")),
                    ("public.tickets", _public_info("tickets"))):
@@ -499,7 +693,8 @@ PRIVILEGED_CHAT = {"status": ("status", None), "standby": ("view.standby", None)
                    "stage": ("view.stage", None), "auto": ("view.auto", None),
                    "clear": ("cue.clear", None), "advance": ("stage.advance", None),
                    "noshow": ("stage.noshow", None), "extend": ("timer.extend", "minutes"),
-                   "start": ("timer.start", None), "stop": ("timer.stop", None)}
+                   "start": ("timer.start", None), "stop": ("timer.stop", None),
+                   "profile": ("profile.select", "profile"), "endprogram": ("profile.end", None)}
 _CHAT = re.compile(r"^(![a-z0-9]+)(?:\s+(.*))?$")
 
 

@@ -32,9 +32,10 @@ if str(CODE_DIR) not in sys.path:
 
 try:
     import box2_authority
+    import box2_profiles
     import box2_sessions
 except ImportError:  # pragma: no cover - package-style import
-    from tools.jetson import box2_authority, box2_sessions  # type: ignore
+    from tools.jetson import box2_authority, box2_profiles, box2_sessions  # type: ignore
 
 M = box2_authority.OperatingMode
 SSD_ROOT = Path("/mnt/ssd")
@@ -298,7 +299,8 @@ class Control:
             msg = VIEW_MESSAGES[command]
         if ended:
             msg = self.ended_note(ended, "Private rehearsal") + " " + msg
-        return msg
+        note = self.sync_program(f"operator changed mode ({command})")
+        return msg + (f" {note}" if note else "")
 
     def rehearse_public(self, minutes: float) -> str:
         ended = self._end_rehearsal_for_view_change("rehearse")
@@ -309,6 +311,7 @@ class Control:
         self.audit("rehearse", public=True, minutes=minutes, until_epoch=round(until_ts, 1),
                    **({"ended_session": ended["id"]} if ended else {}))
         until_str = box2_sessions.local_time(until_ts, "%I:%M %p").lstrip("0")
+        self.sync_program("operator started a public rehearsal")
         return ((self.ended_note(ended, "Private rehearsal") + " " if ended else "") +
                 f'PUBLIC REHEARSAL until {until_str}: the stage camera and microphone are ON AIR to Twitch '
                 '(background music quiet). For a rehearsal that is NOT broadcast, use '
@@ -324,7 +327,8 @@ class Control:
         return self._await_or_finish(sid, reason=f"operator changed mode ({command})") or {"id": sid}
 
     # ----- private rehearsal ---------------------------------------------------------------------
-    def rehearsal_start(self, minutes: Optional[float] = None, title: str = "", guest_consent: str = "") -> Tuple[Dict[str, Any], str]:
+    def rehearsal_start(self, minutes: Optional[float] = None, title: str = "", guest_consent: str = "",
+                        program: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], str]:
         cfg = self.cfg
         settings = session_settings(cfg)
         policy = box2_authority.AuthorityPolicy.from_config(cfg)
@@ -354,13 +358,15 @@ class Control:
             box2_sessions.KIND_PRIVATE_REHEARSAL, title=title, subject=subject, consent_ref=consent,
             authorized_by=self.operator, origin=self.origin, planned_end_epoch=until,
             transcribe=policy.session_transcription, now=now,
-            authority={"mode": M.PRIVATE_REHEARSAL.value, "grant_minutes": minutes, "broadcast": "house programming only"})
+            authority={"mode": M.PRIVATE_REHEARSAL.value, "grant_minutes": minutes, "broadcast": "house programming only"},
+            provenance={"program": program} if program else None)
         grant = {"session_id": session["id"], "started_epoch": now, "until_epoch": until, "subject": subject,
                  "consent_ref": consent, "authorized_by": self.operator, "origin": self.origin}
         update_state(self.paths, desired=st.get("desired"), view="privacy", private=True, view_until=None,
                      private_rehearsal=grant)
         self.audit("rehearse", private=True, session_id=session["id"], minutes=minutes, subject=subject,
                    **({"consent_ref": consent} if consent else {}))
+        self.sync_program("operator started a private rehearsal")  # a public program leaves the air
         until_str = box2_sessions.local_time(until, "%I:%M %p").lstrip("0")
         msg = (f"PRIVATE REHEARSAL {session['id']} until {until_str}: the stage camera's picture and sound are "
                "recorded ON THIS DEVICE ONLY" + (" and transcribed" if policy.session_transcription else "") +
@@ -403,16 +409,18 @@ class Control:
             update_state(self.paths, public_recording=None)
         s = self._await_or_finish(sid, "operator finish")
         self.audit("finish", session_id=sid, then=then if kind == box2_sessions.KIND_PRIVATE_REHEARSAL else None)
+        pnote = self.sync_program("session finished")
+        pnote = f" {pnote}" if pnote else ""
         summary = self.store.summary(s)
         after = {"standby": "Standby (wall sign) is on air.", "auto": "Following the nightly schedule.",
                  "private": "Private room: no room camera or microphone."}[then] \
             if kind == box2_sessions.KIND_PRIVATE_REHEARSAL else "The public stage continues."
         if s["state"] == box2_sessions.FAILED:
             return s, (f"{self.ended_note(s, 'Session')} {after} "
-                       f"\"box2-stream sessions show {sid}\" lists what happened.")
+                       f"\"box2-stream sessions show {sid}\" lists what happened.{pnote}")
         return s, (f"Finished {sid}: {box2_sessions.hms(summary['recorded_s'])} recorded in {summary['segments']} "
                    f"segment(s); transcript {summary['transcript_state']}. {after} "
-                   f"Keep it with \"box2-stream save {sid}\".")
+                   f"Keep it with \"box2-stream save {sid}\".{pnote}")
 
     def cancel(self) -> Tuple[Dict[str, Any], str]:
         st = read_state(self.paths)
@@ -426,10 +434,11 @@ class Control:
             update_state(self.paths, public_recording=None)
         self._await_or_finish(sid, "operator cancel")
         s = self.store.cancel(sid)
+        pnote = self.sync_program("session cancelled")
         hours = session_settings(self.cfg)["cancelled_retention_hours"]
         self.audit("cancel", session_id=sid)
         return s, (f"Cancelled {sid}. Its media is removed after {hours:g} hours; until then "
-                   f"\"box2-stream sessions restore {sid}\" brings it back.")
+                   f"\"box2-stream sessions restore {sid}\" brings it back." + (f" {pnote}" if pnote else ""))
 
     def save(self, session_id: Optional[str] = None, title: Optional[str] = None,
              notes: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
@@ -448,7 +457,7 @@ class Control:
         raise CommandError("No finished session to save.")
 
     # ----- public recording ----------------------------------------------------------------------
-    def record_start(self, title: str = "") -> Tuple[Dict[str, Any], str]:
+    def record_start(self, title: str = "", program: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], str]:
         decision, auths, _, policy = current_decision(self.paths)
         if decision.mode not in box2_authority.PUBLIC_MODES:
             raise CommandError(f"Recording a public performance needs a public mode; now: "
@@ -468,7 +477,8 @@ class Control:
         session = self.store.create_session(
             box2_sessions.KIND_PUBLIC_PERFORMANCE, title=title, authorized_by=self.operator, origin=self.origin,
             transcribe=policy.session_transcription, now=now,
-            authority={"mode": decision.mode.value, "reason": decision.reason, "authorization": decision.authorization})
+            authority={"mode": decision.mode.value, "reason": decision.reason, "authorization": decision.authorization},
+            provenance={"program": program} if program else None)
         update_state(self.paths, public_recording={"session_id": session["id"], "started_epoch": now,
                                                    "authorized_by": self.operator, "origin": self.origin})
         self.audit("record_start", session_id=session["id"])
@@ -533,7 +543,134 @@ class Control:
             "session": session, "recent_sessions": recent,
             "disk_free_gb": round(disk_free_gb(sdir), 1), "sessions_dir": str(sdir),
             "now_local": box2_sessions.local_time(now),
+            "program": self.program_summary(),
         }
+
+    # ----- programming profiles (Issue #11 Oration) -----------------------------------------------
+    @property
+    def program_store(self) -> "box2_profiles.ProgramStore":
+        return box2_profiles.ProgramStore(self.paths.home)
+
+    def catalog(self) -> "box2_profiles.Catalog":
+        return box2_profiles.load_catalog(self.cfg)
+
+    def link_domains(self) -> Tuple[str, ...]:
+        pres = self.cfg.get("presentation") if isinstance(self.cfg.get("presentation"), dict) else {}
+        return tuple(pres.get("link_domains") or box2_profiles.box2_presentation.DEFAULT_LINK_DOMAINS)
+
+    def program_summary(self, audience_for: str = "owner") -> Dict[str, Any]:
+        try:
+            return box2_profiles.summary(self.catalog(), self.program_store.load(), audience_for)
+        except Exception:  # a broken program file never breaks the status page
+            return {}
+
+    def _program_ended(self, ended: Dict[str, Any], reason: str) -> str:
+        self.audit("program_end", program=ended.get("id"), profile=ended.get("profile"),
+                   audience=ended.get("audience"), session_id=ended.get("session_id") or None, reason=reason)
+        where = "on air" if ended.get("audience") == "public" else "private practice"
+        return f"Program ended ({ended.get('label')}, {where}); its details left the broadcast."
+
+    def sync_program(self, reason: str) -> str:
+        """End a live program the room no longer supports: a public program when the mode is not public; a
+        private program when its private rehearsal is no longer active. Returns a note ('' if nothing ended)."""
+        try:
+            live = self.program_store.load().get("live")
+        except Exception:
+            return ""
+        if not live:
+            return ""
+        st = read_state(self.paths)
+        if live.get("audience") == "public":
+            decision = current_decision(self.paths, state=st)[0]
+            if decision.mode in box2_authority.PUBLIC_MODES:
+                return ""
+        else:
+            req = active_request(st)
+            if req and req[0] == box2_sessions.KIND_PRIVATE_REHEARSAL and (
+                    not live.get("session_id") or req[1] == live.get("session_id")):
+                return ""
+        ended = box2_profiles.end(self.program_store, reason, now=self.clock(), program_id=live.get("id"))
+        return self._program_ended(ended, reason) if ended else ""
+
+    def program_begin(self, audience: str, minutes: Optional[float] = None, guest_consent: str = "",
+                      rehearsal_minutes: Optional[float] = None, record: bool = False) -> str:
+        """Begin the drafted program. Private: a private rehearsal (recorded here only) carrying the program;
+        nothing changes on air. Public: the stage on air if it is not already (or a timed public rehearsal),
+        then the program's presentation. The caller (the gateway) has checked the grants this needs."""
+        catalog, store = self.catalog(), self.program_store
+        data = store.load()
+        draft = data.get("draft")
+        if not draft:
+            raise CommandError("No profile is selected: \"box2-stream profile select ID\" first.")
+        profile = catalog.get(draft.get("profile"))
+        if profile is None:
+            raise CommandError(f"The selected profile {draft.get('profile')!r} is no longer configured; select again.")
+        problems = box2_profiles.readiness(profile, draft, audience)
+        if problems:
+            raise CommandError("Not ready: " + "; ".join(problems) + ".")
+        if data.get("live"):
+            raise CommandError(f"A program is already live ({data['live'].get('label')}); end it first.")
+        by = f"{self.origin}:{self.operator}"
+        snap = box2_profiles.snapshot(profile, draft, catalog)
+        if audience == "private":
+            try:
+                live = box2_profiles.begin(store, catalog, "private", by, now=self.clock(), origin=self.origin)
+            except box2_profiles.ProfileError as exc:
+                raise CommandError(str(exc))
+            try:
+                session, msg = self.rehearsal_start(minutes, title=box2_profiles.session_title(profile, draft),
+                                                    guest_consent=guest_consent, program=dict(snap, program_id=live["id"]))
+            except BaseException:
+                box2_profiles.end(store, "private rehearsal did not start", now=self.clock(), program_id=live["id"])
+                raise
+            box2_profiles.attach_session(store, live["id"], session["id"])
+            self.audit("program_begin", program=live["id"], profile=profile.id, audience="private",
+                       session_id=session["id"])
+            return f"{profile.label}: private practice. " + msg
+        decision = current_decision(self.paths)[0]
+        notes = []
+        if decision.mode not in box2_authority.PUBLIC_MODES:
+            notes.append(self.rehearse_public(rehearsal_minutes) if rehearsal_minutes else self.set_view("stage"))
+        try:
+            live = box2_profiles.begin(store, catalog, "public", by, now=self.clock(), origin=self.origin)
+        except box2_profiles.ProfileError as exc:
+            raise CommandError(f"The stage is on air, but the program did not begin: {exc}")
+        self.audit("program_begin", program=live["id"], profile=profile.id, audience="public",
+                   **({"rehearsal_minutes": rehearsal_minutes} if rehearsal_minutes else {}))
+        notes.append(f"{profile.label} is on air: its titles, ticker, colours and sound replace the comedy "
+                     "presentation until the program ends or the room leaves the public stage.")
+        if record:
+            try:
+                session, rmsg = self.record_start(box2_profiles.session_title(profile, draft),
+                                                  program=dict(snap, program_id=live["id"]))
+                box2_profiles.attach_session(store, live["id"], session["id"])
+                notes.append(rmsg)
+            except CommandError as exc:
+                notes.append(f"Not recording: {exc}")
+        return " ".join(notes)
+
+    def program_end(self, then: str = "stay") -> str:
+        """End the live program. Private practice: finishes the rehearsal (kept). Public: the presentation
+        returns to the stand-up show; ``then`` standby or private also takes the stage off air."""
+        if then not in ("stay", "standby", "private"):
+            raise CommandError("--then must be stay, standby or private")
+        live = self.program_store.load().get("live")
+        if not live:
+            raise CommandError("No program is live.")
+        if live.get("audience") == "private":
+            req = active_request(read_state(self.paths))
+            if req and req[0] == box2_sessions.KIND_PRIVATE_REHEARSAL:
+                _, msg = self.finish(then="private" if then == "private" else "standby")
+                return msg
+            ended = box2_profiles.end(self.program_store, "operator ended the program", now=self.clock(),
+                                      program_id=live.get("id"))
+            return self._program_ended(ended, "operator ended the program") if ended else "No program is live."
+        ended = box2_profiles.end(self.program_store, "operator ended the program", now=self.clock(),
+                                  program_id=live.get("id"))
+        msg = self._program_ended(ended, "operator ended the program") if ended else "No program is live."
+        if then in ("standby", "private"):
+            msg += " " + self.set_view(then)
+        return msg
 
 
 def describe_mode(decision, auths) -> str:
