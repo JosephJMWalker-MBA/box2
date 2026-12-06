@@ -16,6 +16,7 @@ a { color: #8fb8ff; }
 .status { border-radius: .6rem; padding: 1rem; margin: .5rem 0 1rem; border: 2px solid transparent; }
 .status.air-public { background: var(--public); border-color: #ff6b6b; }
 .status.air-private { background: var(--private); }
+.status.air-sign { background: #5c4200; border-color: #e0a526; }
 .status.air-off { background: var(--off); }
 .onair { font-weight: 800; font-size: 1.1rem; margin: 0; letter-spacing: .01em; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: .2rem 1rem; margin: .8rem 0 0; }

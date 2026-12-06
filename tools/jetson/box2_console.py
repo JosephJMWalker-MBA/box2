@@ -359,6 +359,30 @@ class Request:
 
 
 # --------------------------------------------------------------------------- the application
+def on_air_line(mode: str, auths: Dict[str, Any]) -> Tuple[str, str]:
+    """The console's top line: what the room puts on air, from the authority's separate video and audio flags.
+
+    Standby puts the room camera on air framed on the wall sign, normally with no room sound. It must not read
+    as the public stage (K1). The line may say more than is on air, never less.
+    """
+    if mode == "off":
+        return "Stream off: nothing is broadcast.", "off"
+    video, audio = bool(auths.get("room_video")), bool(auths.get("room_audio"))
+    if mode == "standby":
+        if video and audio:
+            return ("ON AIR: room camera on the wall sign AND the room microphone, with house programming.",
+                    "public")
+        if video:
+            return ("On air: room camera framed on the wall sign, with house programming. No room sound.", "sign")
+    if video and audio:
+        return "ON AIR: stage camera and microphone (PUBLIC)", "public"
+    if video:
+        return "ON AIR: room camera (PUBLIC). No room sound.", "public"
+    if audio:
+        return "ON AIR: room microphone (PUBLIC). No room picture.", "public"
+    return "On air: house programming only. Nothing from the room is broadcast.", "private"
+
+
 class ConsoleApp:
     def __init__(self, paths: "box2_control.Paths", settings: Optional[ConsoleSettings] = None,
                  clock: Callable[[], float] = time.time, transcribe_launcher: Optional[Callable] = None,
@@ -560,14 +584,7 @@ class ConsoleApp:
         c._store = self.store
         st = c.status()
         st["now_epoch"] = self.clock()
-        auths = st["authorities"]
-        if st["mode"] == "off":
-            st["on_air_text"], st["air_class"] = "Stream off: nothing is broadcast.", "off"
-        elif auths.get("room_video") or auths.get("room_audio"):
-            st["on_air_text"], st["air_class"] = "ON AIR: stage camera and microphone (PUBLIC)", "public"
-        else:
-            st["on_air_text"], st["air_class"] = ("On air: house programming only. Nothing from the room is broadcast.",
-                                                  "private")
+        st["on_air_text"], st["air_class"] = on_air_line(st["mode"], st["authorities"])
         s = st.get("session")
         if st["recording"] and s:
             where = "on this device only (private)" if s.get("privacy") == "private" else "on this device"
