@@ -392,6 +392,18 @@ def _stage_op(op: str) -> Callable[[Ctx, Dict[str, Any]], str]:
     return handler
 
 
+def _cue_test(ctx: Ctx, args: Dict[str, Any]) -> str:
+    """The owner's physical cue test (V7): only at the venue (CLI or console), off air, outside show hours."""
+    if not ctx.principal.local:
+        raise ValueError("a cue test runs only from the CLI or the Director Console at the venue")
+    _, sched = _local_time(ctx)
+    now = datetime.fromtimestamp(ctx.now, timezone.utc)
+    until = sched.seconds_until_live(now)
+    if sched.is_live(now) or (until is not None and until < 1800):
+        raise ValueError("not during show hours or the 30 minutes before them")
+    return _stage_op("cue_test")(ctx, args)
+
+
 def _finish(ctx: Ctx, args: Dict[str, Any]) -> str:
     then = args.get("then", "standby")
     if then == "auto" and "view.auto" not in ctx.caps:
@@ -455,6 +467,10 @@ def default_registry() -> Registry:
     add(CommandSpec("timer.extend", "timer.control", _stage_op("timer_extend"),
                     args={"minutes": Arg("float", required=True, lo=1, hi=10)}, summary="give the set more time"))
     add(CommandSpec("cue.clear", "cue.clear", _stage_op("cue_clear"), summary="switch the light and sound cues off now"))
+    add(CommandSpec("cue.test", "stage.manage", _cue_test, modes=frozenset({M.STANDBY, M.PRIVATE}),
+                    args={"kind": Arg("choice", choices=("light", "chime"), required=True),
+                          "seconds": Arg("float", lo=1, hi=5)},
+                    summary="one bounded light pulse or chime, off air and outside show hours (CLI/console only)"))
     add(CommandSpec("message.add", "message.post", _message_add,
                     args={"text": Arg("str", required=True, max_len=200, audit=False),
                           "phase": Arg("choice", choices=("all",) + box2_presentation.PHASES),

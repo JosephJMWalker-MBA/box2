@@ -413,6 +413,7 @@ class StageManager:
         self._last_chime_e: Optional[float] = None
         self._light_wanted = False
         self._cue_reason = ""
+        self._test_until: Optional[float] = None  # owner's bounded cue test (cue test light), off stage only
         self._load()
 
     # ----- persistence (mode 600; elapsed survives a service restart, flagged as restored)
@@ -643,7 +644,42 @@ class StageManager:
         e.state = "removed"
         return f"{e.ref} removed from the line-up."
 
+    def op_cue_test(self, now, kind: str = "light", seconds: float = 3.0) -> str:
+        """The owner's physical validation (ISSUE11_PHYSICAL_VALIDATION.md P5): one bounded light pulse or one
+        chime through the same worker and actuator as a show, but only off the public stage and with no set
+        armed or running. A light pulse is at most 5 seconds; the watchdog, stale-drop and fault rules apply."""
+        if self._public:
+            raise StageError("not on the public stage: a cue test runs only off air (standby or private)")
+        if self.timer in ("armed", "running"):
+            raise StageError("a set is armed or running: end it first")
+        if self._test_until is not None:
+            raise StageError("a cue test is already running")
+        self.worker.reset_fault()
+        act = getattr(self.worker.act, "name", "?")
+        if kind == "light":
+            secs = min(5.0, max(1.0, float(seconds)))
+            self._test_until = now + secs
+            self.worker.want(True, now)
+            self._light_wanted, self._cue_reason = True, "owner cue test"
+            self.audit("stage_cue_test", kind="light", seconds=secs, actuator=act)
+            return (f"Light test on the {act} actuator: on for {secs:g} s at brightness {self.worker.brightness}, "
+                    "then off. Check the result with: box2-stream lineup")
+        if kind == "chime":
+            self.worker.request_chime(now)
+            self.audit("stage_cue_test", kind="chime", actuator=act)
+            return (f"Chime test on the {act} actuator: one soft chime at volume {self.worker.volume}. "
+                    "Check the result with: box2-stream lineup")
+        raise StageError("cue test is light or chime")
+
+    def _test_tick(self, now: float, public: bool) -> None:
+        if public or self.timer in ("armed", "running") or now >= (self._test_until or now) or self.worker.fault:
+            self._test_until = None
+            self._clear_cues("cue test ended" if not self.worker.fault else "actuator fault")
+            return
+        self.worker.want(True, now)
+
     def op_cue_clear(self, now) -> str:
+        self._test_until = None
         self._cleared_at = self.elapsed(now)
         self._chimes = max(self._chimes, int(self.s["chime_max"]))
         self._clear_cues("host_clear")
@@ -716,7 +752,10 @@ class StageManager:
                     and self._last_present is not None and now - self._last_present >= self.s["exit_s"]):
                 self._end(now, "left_stage", at=self._last_present)
                 self._save()
-            self._cues(now, public, present)
+            if self._test_until is not None:
+                self._test_tick(now, public)
+            else:
+                self._cues(now, public, present)
             self.worker.heartbeat(now)
 
     def presence_ok(self, now: float) -> bool:
@@ -831,7 +870,7 @@ class StageManager:
 
 # --------------------------------------------------------------------------- the inbox (commands -> service)
 OPS = ("add", "checkin", "start", "arm", "timer_start", "timer_stop", "timer_extend", "advance", "noshow",
-       "remove", "cue_clear", "list")
+       "remove", "cue_clear", "cue_test", "list")
 
 
 def request(paths, op: str, args: Optional[Dict[str, Any]] = None, by: str = "", wait_s: float = 6.0,

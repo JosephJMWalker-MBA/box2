@@ -695,6 +695,23 @@ box2-stream cue clear
     `"chime_device": "..."`) are switched on only after the physical validation procedure in
     `docs/runbooks/ISSUE11_PHYSICAL_VALIDATION.md`.
   - The camera's siren is never used.
+- **Testing a cue by hand (physical validation only).** This switches the real light or plays the real
+  chime once the actuator is enabled, so run it only as part of that procedure:
+
+<!-- verify: syntax -->
+```bash
+box2-stream cue test light 3 --confirm
+box2-stream cue test chime --confirm
+```
+
+  - A light test lasts 1 to 5 seconds (3 if you give no number) and then switches off; one chime is one
+    chime.
+  - It runs only at the venue (this command or the Director Console), never from the website or chat.
+  - It is refused on the public stage, with a set armed or running, during show hours and in the 30
+    minutes before them.
+  - Going public, starting a set, `cue clear` or a device fault ends it at once.
+  - It first clears a fault recorded earlier, so it is also how you retry after fixing the device (arming
+    the next set clears it too; within a set, nothing switches on again after a fault).
 - Every limit has a ceiling in the program: volume at most 60 of 100, a pulse at most 5 seconds, a
   wrap-up light at most 3 minutes, and at most 3 chimes.
 - The website needs `stage.manage` and `timer.control` grants for these buttons. A Twitch moderator can

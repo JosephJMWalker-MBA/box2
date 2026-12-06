@@ -593,10 +593,12 @@ class ServiceHookTests(unittest.TestCase):
         r.op("timer_start")
         fake = SimpleNamespace(current_mode=ba.OperatingMode.PUBLIC_STAGE, current_view_mode="stage",
                                _stage_presence=True, authorities=SimpleNamespace(room_audio=True),
-                               audio_mixer=SimpleNamespace(stage_mic_enabled=True), stage_manager=r.m,
-                               _stage_error_logged=False)
+                               audio_mixer=SimpleNamespace(stage_mic_enabled=True, _raw_pre_mix_dbfs=-30.0),
+                               stage_manager=r.m, _stage_error_logged=False)
         box2_stream.DirectorStream._tick_stage(fake, r.mono.t + 0.1)
         self.assertEqual(r.m.timer, "running")
+        self.assertFalse(fake._stage_error_logged, "a normal tick is not a fault")
+        del fake.audio_mixer._raw_pre_mix_dbfs
         cleared = []
         r.worker.clear = lambda: cleared.append(1)
         import contextlib

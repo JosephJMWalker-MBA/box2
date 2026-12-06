@@ -11,6 +11,9 @@
     box2-stream timer start|stop                start (or resume) / stop the set timer now
     box2-stream timer extend MINUTES            1 to 10 minutes more (a set is at most an hour)
     box2-stream cue clear                       switch the light and sound cues off now
+    box2-stream cue test light|chime [SECONDS] --confirm
+                                                one bounded test of the configured light or chime, off air,
+                                                outside show hours (ISSUE11_PHYSICAL_VALIDATION.md P5)
 
 Every command goes through the shared gateway (the same path as the console, the website and chat) to the
 stage manager inside the stream service. ``box2-stream stage`` is unchanged: it still puts the stage on air.
@@ -82,9 +85,19 @@ def main(command: str, argv: List[str], c: "box2_control.Control") -> int:
     sub = argv[0] if argv else "status"
     rest = argv[1:]
     if command == "cue":
-        if sub != "clear" or rest:
-            raise CommandError("usage: box2-stream cue clear")
-        return _run(c, "cue.clear")
+        if sub == "clear" and not rest:
+            return _run(c, "cue.clear")
+        if sub == "test" and rest and rest[0] in ("light", "chime") and "--confirm" in rest:
+            nums = [x for x in rest[1:] if x != "--confirm"]
+            args = {"kind": rest[0]}
+            if nums:
+                try:
+                    args["seconds"] = float(nums[0])
+                except ValueError:
+                    raise CommandError("seconds must be a number from 1 to 5")
+            return _run(c, "cue.test", args)
+        raise CommandError("usage: box2-stream cue clear | cue test light|chime [SECONDS] --confirm "
+                           "(the test may switch the real spotlight or chime: see ISSUE11_PHYSICAL_VALIDATION.md)")
     if command == "timer":
         if sub in ("start", "stop") and not rest:
             return _run(c, f"timer.{sub}")
