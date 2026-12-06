@@ -146,7 +146,8 @@ class MessageStore:
 
     def add(self, text: str, phases: Sequence[str] = (HOUSE, LIVE, BETWEEN), start: Optional[float] = None,
             end: Optional[float] = None, order: Optional[int] = None, created_by: str = "owner",
-            now: Optional[float] = None, profiles: Sequence[str] = ()) -> Dict[str, Any]:
+            now: Optional[float] = None, profiles: Sequence[str] = (), segments: Sequence[str] = ()
+            ) -> Dict[str, Any]:
         now = time.time() if now is None else now
         clean = safe_text(text, link_domains=self.link_domains)
         phases = tuple(dict.fromkeys(phases))
@@ -162,6 +163,8 @@ class MessageStore:
                "created_epoch": now}
         if profiles:  # programming profiles: shown only while one of these programs is live (stand-up: "standup")
             row["profiles"] = [str(x) for x in dict.fromkeys(profiles)][:8]
+        if segments:  # house segments (box2_layouts): shown only while one of them is on air in house programming
+            row["segments"] = [str(x) for x in dict.fromkeys(segments)][:8]
         rows.append(row)
         self._save(rows)
         return row
@@ -174,14 +177,19 @@ class MessageStore:
         self._save(keep)
         return True
 
-    def active(self, now: float, phase: str, profile: Optional[str] = None, scoped_only: bool = False) -> List[str]:
+    def active(self, now: float, phase: str, profile: Optional[str] = None, scoped_only: bool = False,
+               segment: Optional[str] = None) -> List[str]:
         """Messages for ``phase``. A message scoped to profiles runs only while one of them is the program
         (``profile`` None is the stand-up show); ``scoped_only`` leaves out unscoped messages (spoken-word
-        programs show only what the owner wrote for them)."""
+        programs show only what the owner wrote for them). A message scoped to house segments runs only in
+        house programming while one of them is on air (``segment``; None: layouts off, never shown)."""
         out = []
         current = profile or "standup"
         for r in sorted(self.load(), key=lambda r: (int(r.get("order", 0) or 0), str(r["id"]))):
             if phase not in (r.get("phases") or ()):
+                continue
+            segs = r.get("segments")
+            if segs and (phase != HOUSE or segment not in segs):
                 continue
             scope = r.get("profiles")
             if scope:

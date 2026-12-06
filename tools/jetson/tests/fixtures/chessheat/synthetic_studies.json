@@ -1,0 +1,38 @@
+{
+ "box2_synthetic_note": "SYNTHETIC fixture for BOX 2 layout tests: not ChessHeat output, not for broadcast",
+ "studies": [
+  {
+   "id": "syn-backrank",
+   "box2_synthetic": true,
+   "fen": "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1",
+   "prompt": "Find the forcing move",
+   "solution": [
+    "d1d8"
+   ],
+   "source": "BOX 2 synthetic test fixture",
+   "validated_by": "test fixture",
+   "reveal_after_s": 30
+  },
+  {
+   "id": "syn-no-validator",
+   "box2_synthetic": true,
+   "fen": "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1",
+   "prompt": "Rejected: nobody validated this",
+   "solution": [
+    "d1d8"
+   ],
+   "source": "BOX 2 synthetic test fixture"
+  },
+  {
+   "id": "syn-wrong-side",
+   "box2_synthetic": true,
+   "fen": "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1",
+   "prompt": "Black to move",
+   "solution": [
+    "d1d8"
+   ],
+   "source": "BOX 2 synthetic test fixture",
+   "validated_by": "test fixture"
+  }
+ ]
+}

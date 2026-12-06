@@ -1,0 +1,71 @@
+{
+ "box2_synthetic": true,
+ "box2_synthetic_note": "SYNTHETIC recurrence values invented for BOX 2 layout tests; not ChessHeat output",
+ "fen": "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
+ "layer": "recurrence",
+ "candidate_policy": {
+  "top_n": 3
+ },
+ "recurrence_provenance": {
+  "note": "synthetic"
+ },
+ "engine_name": "SYNTHETIC",
+ "engine_options": {},
+ "recurrence": {
+  "d4": {
+   "overall": {
+    "distinct_line_count": 3,
+    "line_fraction": 1.0,
+    "visit_count": 6,
+    "earliest_ply": 1
+   },
+   "by_role": {}
+  },
+  "c3": {
+   "overall": {
+    "distinct_line_count": 2,
+    "line_fraction": 0.67,
+    "visit_count": 4,
+    "earliest_ply": 1
+   },
+   "by_role": {}
+  },
+  "b5": {
+   "overall": {
+    "distinct_line_count": 1,
+    "line_fraction": 0.33,
+    "visit_count": 2,
+    "earliest_ply": 1
+   },
+   "by_role": {}
+  },
+  "f1": {
+   "overall": {
+    "distinct_line_count": 2,
+    "line_fraction": 0.67,
+    "visit_count": 4,
+    "earliest_ply": 1
+   },
+   "by_role": {}
+  },
+  "c4": {
+   "overall": {
+    "distinct_line_count": 1,
+    "line_fraction": 0.33,
+    "visit_count": 2,
+    "earliest_ply": 1
+   },
+   "by_role": {}
+  },
+  "e5": {
+   "overall": {
+    "distinct_line_count": 3,
+    "line_fraction": 1.0,
+    "visit_count": 6,
+    "earliest_ply": 1
+   },
+   "by_role": {}
+  }
+ },
+ "attributions": {}
+}
