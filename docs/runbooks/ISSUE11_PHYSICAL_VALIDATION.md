@@ -23,7 +23,13 @@ This runbook covers what software tests cannot show: the real camera, the real r
 | Turning on the website link or Twitch chat | new outbound connections |
 | Switching on the spotlight or the chime, even once | physical cue in the room |
 | Turning on standby focus correction | the software then moves the lens focus |
+| Recalling a preset or moving the camera as a test step (S4) | physical preview |
+| Changing `privacy_preset_id` to 18 (S7) | production configuration |
+| Changing the monitor point, patrol or auto-tracking in the Reolink app | camera settings |
 | A public stage test | the room goes on air |
+
+**Never, at any stage:** re-saving, renaming or deleting preset 17, or any other existing preset. A camera
+position, a recalled preset or the monitor point never grants the microphone, recording or the public stage.
 
 **At any moment, these make everything safe again.** None of them needs the website or Twitch:
 
@@ -47,22 +53,67 @@ the Reolink app.
 
 ## Stage A. Read-only evidence (no production change)
 
+These commands are exact for the code revision `a87ac5c73ca6757c309904a0c25922558669bcdb` (branch `claude/practical-gates-mq8k03`). The only
+things not known in advance are the date stamps the commands make themselves, and, in W1, where the website's
+database is. Run stage A outside show hours (the staging command refuses from 20:30 to 02:30 New York time).
+
+**Rehearsed offline (2026-12-06).** Every command in A1 to A3 and W1 was run as written in a scratch home.
+The home had a fake production folder (`~/box2-stream`, installed from this revision) and a PR #5 database
+at `~/box2/var/box2.sqlite`. The clone and the inspector download came from GitHub.
+
+| Step | Result |
+|---|---|
+| A1 checkout | printed the expected line |
+| A1 staging | every row `PASS`; production byte-identical; staged program at the path used below |
+| A2 | report written; `NOT RUN` rows, because the fake home has no sessions |
+| A3 | each of the three runs stopped with "NOT RUN: the NVR was not found" (exit 3); nothing written |
+| W1 checksum | matched |
+| W1 inspector | read the database without changing it, and its tables equal the appendix |
+
+The only differences from the Jetson:
+
+- the sandbox runs as root, so `--test-allow-root` was added;
+- `--clip-dir` pointed at a sandbox folder;
+- the sandbox's Python with OpenCV stood in for `/usr/bin/python3`;
+- `ping` and `ip` were inert stubs, so the probe searched for no NVR.
+
 ### A1. Stage the Issue #11 version beside production
 
-Follow `DEPLOYMENT_M5.md` **Part A**, with the reviewed Issue #11 commit (the head of
-`claude/practical-gates-mq8k03` that you approve). It clones into a new folder, backs up, takes the M0
-evidence, stages the new code in `~/box2-staging-<UTC>/box2-stream/`, and checks the production settings
-with the new code. It never writes in `~/box2-stream`, never restarts anything and never contacts the NVR.
+Clone into a new folder named after the revision (an existing `~/box2-deploy` from the M5 cutover is left
+alone), and check that the checkout is exactly the revision:
 
-Expected: every row `PASS`, as in `DEPLOYMENT_M5.md`. Additional `WARN` rows that are normal at this point:
+```bash
+git clone https://github.com/JosephJMWalker-MBA/box2.git ~/box2-issue11-a87ac5c
+```
+```bash
+cd ~/box2-issue11-a87ac5c && git checkout --detach a87ac5c73ca6757c309904a0c25922558669bcdb && git log -1 --format='%H %s'
+```
+
+Expected: `a87ac5c73ca6757c309904a0c25922558669bcdb Issue #11 camera reconciliation: preset discovery, manual-move privacy, preset binding`.
+
+Then the one staging command (`DEPLOYMENT_M5.md` Part A explains every step it takes). The two folders are
+new and named, so the later commands know where they are:
+
+```bash
+python3 ~/box2-issue11-a87ac5c/tools/deploy/owner_stage_and_collect.py --staging ~/box2-staging-issue11-a87ac5c --out ~/box2-evidence-issue11-a87ac5c
+```
+
+It backs up, takes the M0 evidence, stages the new code in `~/box2-staging-issue11-a87ac5c/box2-stream/`,
+and checks the production settings with the new code. It never writes in `~/box2-stream`, never restarts
+anything and never contacts the NVR.
+
+Expected: every row `PASS`, as in `DEPLOYMENT_M5.md`. Additional `WARN` rows that are normal now:
 
 - `standby-sign`: the wall sign is not calibrated yet (stage S).
 - remote sources, the link and Twitch are off; the stage actuator is `fake`.
 
-In the steps below, `STAGED` means that staged program:
+A `FAIL standby-sign` that says a preset is "both the stage and a standby preset" means `config.json` gives
+two roles the same preset number: stop and review before stage C.
+
+The staged program used by A2 and A3:
 
 ```bash
-STAGED=$(ls -d ~/box2-staging-*/box2-stream | tail -1)/box2_stream.py
+ls -l ~/box2-staging-issue11-a87ac5c/box2-stream/box2_stream.py
 ```
 
 ### A2. M5 acceptance on the deployed version
@@ -70,56 +121,115 @@ STAGED=$(ls -d ~/box2-staging-*/box2-stream | tail -1)/box2_stream.py
 M1, M2 and M5 are deployed. Their outstanding physical acceptance is the owner drill in `DEPLOYMENT_M5.md`
 Part D, step 9 onwards (private rehearsal → save → transcript → export → standby). The report command came
 after the deployed version, so run it from the staged program. It reads the session ledger read-only and
-changes nothing:
+writes only the report file:
 
 ```bash
-BOX2_HOME=~/box2-stream python3 "$STAGED" acceptance-report --out ~/m5-acceptance.md
+BOX2_HOME=~/box2-stream /usr/bin/python3 ~/box2-staging-issue11-a87ac5c/box2-stream/box2_stream.py acceptance-report --out ~/m5-acceptance-$(date -u +%Y%m%d).md
 ```
 
 - Expected after the drill: rows A1–A7 `PASS`; A4 `NOT RUN` until the speech model is installed.
 - `NOT RUN` rows name what to do first. Any `FAIL` blocks M5 acceptance; keep the file with the record.
+- The command refuses to overwrite an existing file; nothing else is written.
 
-### A3. Camera capabilities (read-only)
+### A3. Camera presets and capabilities (read-only)
+
+Three runs of the same read-only probe. Each logs in to the NVR once, sends only `Get` commands, and logs
+out. Nothing moves, switches or sounds, and no preset, monitor point or patrol is saved, renamed or deleted.
+The broadcast keeps its own NVR session; if the NVR allows only one, the probe fails cleanly and the
+broadcast is unaffected (record `FAIL` with the message). Each run appends one `camera-probe` line to
+`~/box2-stream/audit.jsonl`; it writes nothing else in `~/box2-stream`.
+
+1. The shareable report (no names, addresses or serial numbers):
 
 ```bash
-BOX2_HOME=~/box2-stream python3 "$STAGED" camera-probe --out ~/camera-probe.md
+BOX2_HOME=~/box2-stream /usr/bin/python3 ~/box2-staging-issue11-a87ac5c/box2-stream/box2_stream.py camera-probe --out ~/camera-probe-$(date -u +%Y%m%d).md
 ```
 
-It logs in to the NVR once, sends only `Get` commands, and logs out. Nothing moves, switches or sounds. The
-broadcast holds its own NVR session; if the NVR allows only one, the probe fails cleanly and the broadcast
-is unaffected (record `FAIL` with the message).
+2. Your private copy with the preset names, to see which number is which composition:
 
-Read `~/camera-probe.md` and record:
+```bash
+BOX2_HOME=~/box2-stream /usr/bin/python3 ~/box2-staging-issue11-a87ac5c/box2-stream/box2_stream.py camera-probe --show-names --out ~/camera-probe-names-$(date -u +%Y%m%d).md
+```
+
+3. The preset baseline, kept for later comparison (row C17 after any change):
+
+```bash
+BOX2_HOME=~/box2-stream /usr/bin/python3 ~/box2-staging-issue11-a87ac5c/box2-stream/box2_stream.py camera-probe --json --out ~/camera-presets-baseline.json
+```
+
+Read the first report and record:
 
 | Question | Report row | What it decides |
 |---|---|---|
 | Firmware and model recorded | C1 | which Reolink API notes apply |
-| Preset 17 (privacy, wall sign) and preset 16 (stage) present | C2, C3 | standby framing (stage S) |
+| Preset 17 (legacy standby) and preset 16 (stage) present | C2, C3 | standby and stage framing as deployed |
+| Preset 18 (preferred standby candidate) present | C9 | whether S4 and S7 can evaluate it |
+| Every saved preset, with roles marked | C10 | the inventory to preserve; anything you do not recognise is kept, not removed |
 | Focus position and range reported | C4 | whether focus correction is possible at all |
 | Autofocus on or off | C5 | whether focus correction is needed at all |
 | White LED (spotlight) controllable | C6 | whether P5 is possible; `NOT FOUND` makes P5 `BLOCKED` |
 | Audible alarm (siren) present | C7 | **informational only**: BOX2 never uses it |
 | Channel abilities | C8 | background for C4 to C6 |
+| Monitor point saved, automatic return on or off, timeout | C11 | `ATTENTION` (return on): a stage B decision |
+| Patrol routes, any running | C12 | `ATTENTION` (running): a stage B decision |
+| Pan and tilt readable | C13 | whether a preset arrival could ever be observed (a suggestion only) |
+| Camera auto-tracking | C14 | `ATTENTION` (on): a stage B decision |
+| Who recalled a preset | C15 | expected `NOT FOUND`: a preset recalled in the app is never an instruction |
+| Channel used for preset recalls | C16 | `ATTENTION`: presets are recalled on a different channel from `nvr_channel`; stop before stage C |
 
-The report has no addresses, serial numbers, names or passwords. Skim it, then it can be shared.
+The first report has no addresses, serial numbers, names or passwords. Skim it, then it can be shared. Keep
+the `-names` copy and the JSON baseline private.
 
 ### W1. The live website's schema (read-only, on the web host)
 
-The admin live at box2.yurrmom.com is not in this repository and could not be inspected. Before the
-Director link or promotion is installed there, compare its database with PR #5's.
+The admin at box2.yurrmom.com is not in this repository and could not be inspected. The hosting panel shows
+the document root as `/domains/box2.yurrmom.com/public_html`; `docs/HOST_PREFLIGHT_2026-10-13.md` records that
+this is a panel path, not a verified file-system path, and that the live site may still be the legacy site
+rather than PR #5. So W1 first finds the database, then inspects it. Everything here only reads.
 
-1. Copy `web/director/tools/schema_inspect.php` to the web host, outside the web root.
-2. Run it against the site's SQLite file: `box2.sqlite` inside the folder that the site's private config names
-   as `storage_path`:
+In an SSH session on the web host:
+
+1. PHP on the command line, and its SQLite driver:
 
 ```bash
-php schema_inspect.php /private/path/box2.sqlite > ~/box2-schema.md
+php -v && php -m | grep -i sqlite
 ```
 
-It opens the database read-only and prints table, column and index names, applied migrations, and the PHP
-and SQLite versions. It never prints a row, a count, a name or an email. It is safe while the site is live.
+2. The inspector, at the reviewed revision, outside the web root (your home folder is not served), and
+   its checksum:
 
-3. Compare `box2-schema.md` with the **appendix** below.
+```bash
+curl -fsSL -o ~/box2-schema-inspect.php https://raw.githubusercontent.com/JosephJMWalker-MBA/box2/a87ac5c73ca6757c309904a0c25922558669bcdb/web/director/tools/schema_inspect.php && sha256sum ~/box2-schema-inspect.php
+```
+
+   Expected checksum: `40897e769e813fc07177074520990ec0e2ea0fe803ec559a49e220c213c9829b`. Anything else: delete the file and stop.
+
+3. Where the SQLite databases are (names only; nothing is opened):
+
+```bash
+find ~ -xdev -type f \( -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \) -not -path '*/mail/*' 2>/dev/null
+```
+
+4. Inspect the booking database. PR #5 keeps it as `box2.sqlite` in its private `storage_path`; its
+   runbook suggests `~/box2/var`. If step 3 printed `~/box2/var/box2.sqlite` (shown with your full home path):
+
+```bash
+php ~/box2-schema-inspect.php ~/box2/var/box2.sqlite > ~/box2-schema-$(date -u +%Y%m%d).md
+```
+
+   If step 3 printed a different booking database, use that path in the same command instead. This is the
+   one value that cannot be known in advance. If step 3 printed no SQLite file, record W1 as "no SQLite
+   database: not the PR #5 site" (stage L `BLOCKED`).
+
+5. Remove the inspector:
+
+```bash
+rm ~/box2-schema-inspect.php
+```
+
+The inspector opens the database read-only and prints table, column and index names, applied migrations,
+and the PHP and SQLite versions. It never prints a row, a count, a name or an email, and it is safe while
+the site is live. Compare the output with the **appendix** below:
 
 | Result | Meaning | Next |
 |---|---|---|
@@ -128,16 +238,24 @@ and SQLite versions. It never prints a row, a count, a name or an email. It is s
 | Missing tables, or no `schema_migrations` | not the PR #5 schema | stage L is `BLOCKED`; the add-on is not applied |
 | Not SQLite, or no file | a different site | stage L is `BLOCKED` |
 
-If PHP cannot run there, `sqlite3 -readonly /private/path/box2.sqlite .schema` prints the same structure
-(without rows). Delete the script from the host afterwards.
+**Without SSH:** download a copy of the database file through the hosting panel's file manager, run the
+same `php … box2-schema-inspect.php` command on that copy on your Mac (or `sqlite3 -readonly COPY .schema`),
+then delete the copy: it holds bookings and contact details.
 
 ---
 
 ## Stage B. Review (no production change)
 
 1. Stage A rows: every row `PASS` or explained.
-2. `camera-probe.md`: decide whether P5 (spotlight) is possible.
-3. `box2-schema.md`: decide whether stage L can proceed.
+2. `camera-probe-*.md`:
+   - C6: whether P5 (spotlight) is possible.
+   - C9 and the names copy: whether preset 18 is the composition you meant (S4, S7).
+   - C11, C12, C14 (`ATTENTION`): decide whether to switch off the monitor point's automatic return, a
+     running patrol or auto-tracking in the Reolink app. A return or patrol can turn the camera away from
+     the stage during a set (the Director only zooms during a set); in standby the card covers it. Changing
+     them is a camera setting: AUTHORIZATION, and record the before and after values from the report.
+   - C16 `ATTENTION`: stop; presets would be recalled on a different channel from the one checked.
+3. `box2-schema-*.md`: decide whether stage L can proceed.
 4. Record who authorizes stage C, the commit and the SHA-256 of the evidence archive (as in
    `DEPLOYMENT_M5.md` Part B).
 
@@ -145,12 +263,14 @@ If PHP cannot run there, `sqlite3 -readonly /private/path/box2.sqlite .schema` p
 
 ## Stage C. Install the Issue #11 version on the Jetson (AUTHORIZATION)
 
-Follow `DEPLOYMENT_M5.md` **Part C** with the reviewed commit: the installer backs up every replaced file,
-writes `ROLLBACK.sh`, and restarts only when asked. Everything new in Issue #11 ships **off or inert**:
+Follow `DEPLOYMENT_M5.md` **Part C**, with the clone from A1: run the installer from
+`~/box2-issue11-a87ac5c` instead of `~/box2-deploy`. The installer backs up every replaced file, writes
+`ROLLBACK.sh`, and restarts only when asked. Everything new in Issue #11 ships **off or inert**:
 
 | Feature | Default after install |
 |---|---|
-| Standby sign check | uncalibrated: the same fixed crop as before (`standby.uncalibrated: legacy`) |
+| Standby sign check | uncalibrated: the same fixed crop as before (`standby.uncalibrated: legacy`), but only while the camera stays where the Director placed it; otherwise the synthetic card |
+| Standby preset | 17, as before (`privacy_preset_id`); 18 is only reported (`standby_candidate_preset_id`) |
 | Focus correction | `off` |
 | Stage manager | runs, with the `fake` actuator: no light, no sound |
 | Website link | off (`link.enabled` absent) |
@@ -182,12 +302,12 @@ box2-stream twitch status
 | Check | Expected |
 |---|---|
 | C1 preflight | no `FAIL`; `standby-sign` WARN until stage S |
-| C2 `sign` | a state such as `uncalibrated` or `settling`, standby on air as before |
+| C2 `sign` | `uncalibrated` (the fixed crop) a few seconds after standby settles; `settling` briefly before |
 | C3 `lineup` | "No set."; cues: light off, actuator `fake` |
 | C4 `gateway` | remote commands not paused; every source `off` |
 | C5 `link status` | `Link: off` |
 | C6 `twitch status` | `Twitch chat: off` |
-| C7 the broadcast | standby looks as before: the same wall sign, ticker and countdown. Expected differences: the countdown names the real next show; a seasonal theme past its dates is gone; old "NOW ON STAGE" or "UP NEXT" ticker lines are not shown outside a set |
+| C7 the broadcast | standby looks as before: the same wall sign, ticker and countdown. Expected differences: the countdown names the real next show; a seasonal theme past its dates is gone; old "NOW ON STAGE" or "UP NEXT" ticker lines are not shown outside a set; the synthetic card for a moment after each camera placement |
 
 **Rollback:** `DEPLOYMENT_M5.md` "Roll back" (end any session, `ROLLBACK.sh`, `daemon-reload`, restart). The
 files Issue #11 adds (`stage/`, `standby/`, `lineup.json`, `messages.json`, `gateway.db`,
@@ -195,37 +315,65 @@ files Issue #11 adds (`stage/`, `standby/`, `lineup.json`, `messages.json`, `gat
 
 ---
 
-## Stage S. Standby wall sign (outside show hours)
+## Stage S. Standby wall sign, presets 17 and 18 (outside show hours)
 
-The software never moves the camera here. Preset 17 is yours to set in the Reolink app.
+The software never saves, renames or deletes a preset. **Never re-save preset 17**: it is the legacy standby
+position, kept for recovery and comparison. A new composition goes under a new number (yours is 18).
+Throughout stage S, judge the broadcast **on Twitch**, not in the Reolink app (the app plays the camera's own
+microphone).
 
-1. **S1.** In the Reolink app, check preset 17: the sign centred, about a third of the picture, sharp. If
-   you re-save it, do it now (outside show hours).
-2. **S2.** Put standby on air and wait 10 seconds:
+1. **S1. Calibrate on preset 17 (the current standby).** Put standby on air and wait 10 seconds:
 
 ```bash
 box2-stream privacy
 ```
 
-3. **S3.** Preview, adjust the region until the yellow box frames the sign, then save:
+   Preview, adjust the region until the yellow box frames the sign, then save:
 
 ```bash
 box2-stream sign preview --roi 0.30,0.25,0.70,0.62
 ```
 ```bash
-box2-stream sign save --roi 0.30,0.25,0.70,0.62 --note "preset 17 checked"
+box2-stream sign save --roi 0.30,0.25,0.70,0.62 --note "preset 17 legacy"
 ```
 
-Copy `~/box2-stream/standby/preview.jpg` off the Jetson to look at it (it is mode 600 and stays private).
+   Copy `~/box2-stream/standby/preview.jpg` off the Jetson to look at it (it is mode 600 and stays private).
 
-4. **S4.** For two minutes, `box2-stream sign` should read `verified`, and the broadcast shows the sign.
-5. **S5 (doubt drill, optional).** Hold a sheet of paper in front of the sign for 10 seconds. Within a few
-   seconds the broadcast shows the synthetic BOX 2 card (no room pixels), and `sign` reads `misframed` or
-   `unreadable`. Take the paper away: after two good readings the sign returns.
+2. **S2.** For two minutes, `box2-stream sign` should read `verified`, and the broadcast shows the sign.
+3. **S3 (doubt drill, optional).** Hold a sheet of paper in front of the sign for 10 seconds. Within a few
+   seconds the broadcast shows the synthetic BOX 2 card (no room pixels), and `sign` reads `misframed`,
+   `unreadable` or `moved`. Take the paper away: after two good readings the sign returns.
+4. **S4. Manual move and preset 18 preview (AUTHORIZATION: physical preview).** With the sign `verified`
+   on air, recall preset 18 in the Reolink app. Expected on Twitch: the synthetic card within about a
+   second, never the room; `box2-stream sign` reads `moved` or `misframed`; `box2-stream mode` is unchanged
+   (standby, room audio off). Then, still with the card on air:
+
+```bash
+box2-stream sign preview --roi 0.30,0.25,0.70,0.62
+```
+
+   The preview is preset 18's composition, written only to the private file. Adjust `--roi` and preview
+   again as needed (nothing is saved). Recall preset 17 in the app: the sign returns after two good
+   readings. Compare the two previews.
+5. **S5. Night check.** After dark, with the room lit as on a show night, repeat S2 and record the state
+   and the `sharpness_ratio` shown by `box2-stream sign`. `soft_focus` is shown but recorded; `blurry` or
+   `unreadable` means the night composition needs work (focus or light) before relying on it.
 6. **S6 (microphone isolation is not an alarm).** In standby the room microphone is off by policy.
    `box2-stream integrity` shows `"status": "MIC_ISOLATED_BY_POLICY"` under `signal_integrity`, and
    `mic_interruptions` does not grow. Record that standby raises no fault or alert for the missing
    microphone.
+7. **S7. Adopt preset 18 (AUTHORIZATION: production configuration and restart).** Only if S4 and a night
+   check of preset 18 favour it. In `~/box2-stream/config.json` set `"privacy_preset_id": 18` and
+   `"standby_candidate_preset_id": 17` (17 stays reported), then restart. Standby recalls 18 and shows the
+   synthetic card ("saved on preset 17"), because the preset-17 calibration does not count on 18. Calibrate
+   on 18 as in S1 with `--note "preset 18"`, then repeat S2, S3 and S5. Afterwards, check the presets are
+   all still there:
+
+```bash
+box2-stream camera-probe --compare ~/camera-presets-baseline.json --out ~/camera-probe-after-$(date -u +%Y%m%d).md
+```
+
+   Expected: row C17 `FOUND` ("all … earlier presets still saved with the same names").
 
 **Focus correction (AUTHORIZATION, optional).** Only if A3 reported a focus range, and only if the sign
 drifts out of focus on its own. With `"standby": {"focus_correction": "focus_pos"}` and a restart, the
@@ -233,8 +381,9 @@ service may restore the calibrated focus position: only in standby, never in the
 spaced attempts, then a cool-down. Watch it once outside show hours; switch it back to `off` if anything
 looks wrong.
 
-**Rollback:** `box2-stream sign restore VERSION` (an earlier calibration) or `box2-stream sign clear`
-(back to uncalibrated; history kept).
+**Rollback:** `box2-stream sign restore VERSION` (an earlier calibration, from `box2-stream sign list`) or
+`box2-stream sign clear` (back to uncalibrated; history kept). After S7: set `"privacy_preset_id": 17` again,
+restart, and `box2-stream sign restore` the preset-17 calibration.
 
 ---
 
@@ -376,11 +525,11 @@ Set up as in `OWNER_COMMANDS.md`, "Twitch chat commands". Then, in #cantonrefine
 |---|---|---|---|---|
 | A1 | stage the commit, M0 evidence, staged preflight | none (read-only) | — | NOT RUN |
 | A2 | M5 acceptance report | none (read-only) | M5 drill | NOT RUN |
-| A3 | camera capability probe | none (read-only `Get` commands) | A1 | NOT RUN |
+| A3 | camera presets and capabilities (three probe runs) | none (read-only `Get` commands; one audit line each) | A1 | NOT RUN |
 | W1 | live website schema | none (read-only) | web host access | NOT RUN |
-| B | review | — | A, W1 | NOT RUN |
+| B | review; decisions on the monitor point, patrol, tracking (C11, C12, C14) | — (a camera setting change: **yes**) | A, W1 | NOT RUN |
 | C | install Issue #11 on the Jetson | **yes** (install, restart) | B | NOT RUN |
-| S | standby sign calibration | none for S1–S6; **yes** for focus correction | C | NOT RUN |
+| S | standby sign: calibrate 17, night check, preview 18, adopt 18 | none for S1–S3, S5, S6; **yes** for S4, S7 and focus correction | C | NOT RUN |
 | L1–L5 | link and promotion on a copy of the site | **yes** (outbound link) | C, W1 | NOT RUN |
 | L6 | the same on the live site | **yes** | L1–L5 | NOT RUN |
 | T | stage manager in a real set (fake cues) | **yes** (public test) or a show night | C | NOT RUN |
@@ -397,6 +546,7 @@ Set up as in `OWNER_COMMANDS.md`, "Twitch chat commands". Then, in #cantonrefine
 | W1 | | NOT RUN | |
 | C1–C7 | | NOT RUN | |
 | S1–S6 | | NOT RUN | |
+| S7 (preset 18 adopted?) and C17 | | NOT RUN | |
 | L1–L6 | | NOT RUN | |
 | T1–T10 | | NOT RUN | |
 | P5.1–P5.4 | | NOT RUN | |

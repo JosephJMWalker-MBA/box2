@@ -1,6 +1,9 @@
 # Issue #11 evidence: booking-aware stage management and performer promotion (V0–V7)
 
 Branch `claude/practical-gates-mq8k03`, commits `589eebe` (V0) to the V7 commit that adds this file.
+The owner's camera comments of 2026-12-05 are reconciled in `ISSUE11_CAMERA_RECONCILIATION_2026-12-06.md`
+(commit `a87ac5c`). That work supersedes this file's A3 row list (now C1–C17) and its Stage S (presets 17
+and 18).
 Nothing was merged, deployed, installed or restarted. Nothing was changed on the Jetson, the NVR, the
 cameras, box2.yurrmom.com, its database or Twitch. No light, chime or alarm was switched.
 
