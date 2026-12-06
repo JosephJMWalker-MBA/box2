@@ -397,8 +397,9 @@ class OverlayTests(unittest.TestCase):
             _plan=None, _plan_mono=-1e9, _plan_error_logged=False, current_mode=mode, schedule=ba.ShowSchedule(),
             ticker=bs.TickerOverlay(config_path=str(d / "none.json"), jokes_path=str(d / "none.json")),
             countdown_overlay=bs.ShowtimeCountdownOverlay(), presenter_messages=store, presentation_settings={},
-            stats={})
+            stats={}, program_runtime=bs.box2_profiles.ProgramRuntime(d))  # no program: the stand-up show
         fake._stage_view = lambda: PERFORMING
+        fake._apply_program = lambda program, mono: None
         return fake
 
     def test_the_stream_hook_plans_by_mode_and_fails_neutral(self):

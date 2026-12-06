@@ -413,6 +413,7 @@ class StageManager:
         self._last_chime_e: Optional[float] = None
         self._light_wanted = False
         self._cue_reason = ""
+        self._program_cues = True  # False while a program without performer cues is live (Issue #11 Oration)
         self._test_until: Optional[float] = None  # owner's bounded cue test (cue test light), off stage only
         self._load()
 
@@ -743,8 +744,10 @@ class StageManager:
                 self._speech.append((now, dt))
             while self._speech and now - self._speech[0][0] > self.s["speech_window_s"]:
                 self._speech.popleft()
-            # automatic start: an armed performer, tracked on stage and speaking on the authorized mic
-            if self.timer == "armed" and public and self.presence_ok(now) and self.speech_ok():
+            # automatic start: an armed performer, tracked on stage and speaking on the authorized mic (never while
+            # a spoken-word program is live: its timing is the owner's, not a comedy set's)
+            if (self.timer == "armed" and public and self._program_cues and self.presence_ok(now)
+                    and self.speech_ok()):
                 self._start(now, "auto")
                 self._save()
             # out of frame long enough: the set ends, frozen at the last sighting
@@ -771,6 +774,8 @@ class StageManager:
         reason = ""
         if not self.s["cues"]:
             reason = "cues off in config"
+        elif not self._program_cues:
+            reason = "a program without performer cues is live"
         elif not public:
             reason = "not on the public stage"
         elif self.timer != "running":
@@ -807,6 +812,16 @@ class StageManager:
             self._last_chime_e = e
             self.worker.request_chime(now)
             self.audit("stage_cue_chime", count=self._chimes, elapsed_s=round(e, 1))
+
+    def set_program_cues(self, allowed: bool) -> None:
+        """Issue #11 Oration: a live program whose profile has no performer cues (spoken word) turns the cue
+        light, chime and automatic set start off; they return when it ends. Cues stay opt-in outside comedy."""
+        with self._lock:
+            allowed = bool(allowed)
+            if allowed != self._program_cues:
+                self._program_cues = allowed
+                if not allowed:
+                    self._clear_cues("a program without performer cues is live")
 
     def fault(self, reason: str) -> None:
         """Called by the service on any internal fault: everything off."""

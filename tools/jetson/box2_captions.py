@@ -643,6 +643,11 @@ class LiveCaptionOverlay:
         self.active_tail_words = 3
 
         self._last_cfg_check = 0.0
+        # Issue #11 Oration: a live program's caption style. It may switch captions off or change their size
+        # and fade; it never switches on captions the owner or the authorities have off.
+        self._program_style: Optional[dict] = None
+        self._cfg_font_size = self.font_size
+        self._cfg_fade_s = self.fade_after_silence_s
         self._font_cache: dict = {}
         self._sprite_key = None
         self._sprite_bgra: Optional["np.ndarray"] = None
@@ -661,9 +666,9 @@ class LiveCaptionOverlay:
                     if "enabled" in lc:
                         enabled = bool(lc["enabled"])
                     if "font_size" in lc:
-                        self.font_size = max(20, min(68, int(lc["font_size"])))
+                        self._cfg_font_size = max(20, min(68, int(lc["font_size"])))
                     if "fade_after_silence_s" in lc:
-                        self.fade_after_silence_s = max(0.8, float(lc["fade_after_silence_s"]))
+                        self._cfg_fade_s = max(0.8, float(lc["fade_after_silence_s"]))
                     if "bottom_margin" in lc:
                         self.bottom_margin = max(12, int(lc["bottom_margin"]))
             except Exception:
@@ -678,8 +683,27 @@ class LiveCaptionOverlay:
             except Exception:
                 pass
 
+        style = self._program_style or {}
+        if style.get("enabled") is False:
+            enabled = False
+        try:
+            scale = max(0.8, min(1.4, float(style.get("font_scale", 1.0))))
+        except (TypeError, ValueError):
+            scale = 1.0
+        self.font_size = max(20, min(68, int(round(self._cfg_font_size * scale))))
+        try:
+            self.fade_after_silence_s = max(0.8, min(8.0, float(style.get("fade_after_silence_s", self._cfg_fade_s))))
+        except (TypeError, ValueError):
+            self.fade_after_silence_s = self._cfg_fade_s
         self.enabled = enabled
         self.engine.enabled = enabled and self._engine_allowed
+
+    def set_program_style(self, style: Optional[dict]) -> None:
+        """The live program's caption style (None: the stand-up show's). Applied at the next frame."""
+        style = dict(style) if isinstance(style, dict) else None
+        if style != self._program_style:
+            self._program_style = style
+            self._last_cfg_check = 0.0
 
     def _get_font(self, px_size: int):
         if not HAS_PIL:

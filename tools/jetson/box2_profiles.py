@@ -1135,3 +1135,106 @@ def summary(catalog: Catalog, data: Mapping[str, Any], audience_for: str = "owne
     if lv:
         out["live"] = {k: lv.get(k) for k in ("id", "profile", "label", "audience", "began_epoch", "session_id", "by")}
     return out
+
+
+# --------------------------------------------------------------------------- the stream service's side
+CLEAR_GRACE_S = 10.0
+_PUBLIC_MODES = frozenset(box2_presentation.box2_authority.PUBLIC_MODES)
+_PRIVATE_REHEARSAL = box2_presentation.box2_authority.OperatingMode.PRIVATE_REHEARSAL
+
+
+class ProgramRuntime:
+    """What the stream service shows of the program file, and the backstop that ends a program the room no
+    longer supports (the command layer ends it first; this covers a timed rehearsal or the nightly schedule
+    ending on its own, and a service restart).
+
+    ``tick(mode)`` returns the live public program's view only in a public mode, else None. A public program
+    ends when the room leaves the public stage (at once if it began before the change; otherwise after
+    ``CLEAR_GRACE_S``, so a program whose mode change the service has not seen yet is never cut); private
+    practice ends ``CLEAR_GRACE_S`` after the private rehearsal is gone."""
+
+    def __init__(self, home: os.PathLike, config_path: Optional[os.PathLike] = None,
+                 on_end: Optional[Callable[[Dict[str, Any], str], None]] = None,
+                 clock: Callable[[], float] = time.time, grace_s: float = CLEAR_GRACE_S):
+        self.store = ProgramStore(home)
+        self.config_path = Path(config_path) if config_path else Path(home) / "config.json"
+        self.on_end = on_end
+        self.clock = clock
+        self.grace_s = grace_s
+        self._cfg_key: Any = object()
+        self._catalog: Optional[Catalog] = None
+        self._link_domains: Tuple[str, ...] = ()
+        self._prev_public: Optional[bool] = None
+        self._left_public: Optional[float] = None
+        self._left_private: Optional[float] = None
+        self.view: Optional[ProgramView] = None
+
+    def catalog(self) -> Catalog:
+        try:
+            st = self.config_path.stat()
+            key: Any = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = None
+        if key != self._cfg_key or self._catalog is None:
+            try:
+                cfg = json.loads(self.config_path.read_text()) if key else {}
+            except (OSError, ValueError):
+                cfg = {}
+            cfg = cfg if isinstance(cfg, dict) else {}
+            self._catalog = load_catalog(cfg)
+            pres = cfg.get("presentation") if isinstance(cfg.get("presentation"), dict) else {}
+            self._link_domains = tuple(pres.get("link_domains") or box2_presentation.DEFAULT_LINK_DOMAINS)
+            self._cfg_key = key
+        return self._catalog
+
+    def tick(self, mode: Any, now: Optional[float] = None) -> Optional[ProgramView]:
+        now = self.clock() if now is None else now
+        public = mode in _PUBLIC_MODES
+        private = mode == _PRIVATE_REHEARSAL
+        if public:
+            self._left_public = None
+        elif self._left_public is None:
+            self._left_public = now
+        if private:
+            self._left_private = None
+        elif self._left_private is None:
+            self._left_private = now
+        just_left = self._prev_public is True and not public
+        self._prev_public = public
+        catalog = self.catalog()
+        try:
+            live = self.store.load_cached().get("live")
+        except Exception:
+            live = None
+        if live:
+            began = float(live.get("began_epoch") or 0.0)
+            settled = now - began >= self.grace_s
+            reason = ""
+            if live.get("audience") == "public" and not public:
+                if (just_left and began < now) or (settled and now - (self._left_public or now) >= self.grace_s):
+                    reason = "the room left the public stage"
+            elif live.get("audience") == "private" and not private:
+                if settled and now - (self._left_private or now) >= self.grace_s:
+                    reason = "the private rehearsal ended"
+            if reason:
+                ended = end(self.store, reason, now=now, program_id=live.get("id"))
+                if ended and self.on_end:
+                    try:
+                        self.on_end(ended, reason)
+                    except Exception:
+                        pass
+                live = None
+        self.view = public_view(catalog, live, now, self._link_domains) if (live and public) else None
+        return self.view
+
+    def audio_policy(self) -> Optional[Dict[str, Any]]:
+        v = self.view
+        return {"music": v.music_live, "ads": v.ads} if v is not None else None
+
+    def camera_preset(self, stage_preset: int) -> Tuple[int, str]:
+        """The stage preset, or the live program's camera role preset where the owner verified one
+        (config.json camera_preset_roles, after the read-only preset probe)."""
+        v = self.view
+        if v is None or self._catalog is None:
+            return stage_preset, "stage"
+        return self._catalog.camera_preset(v.camera_role or "stage", stage_preset)

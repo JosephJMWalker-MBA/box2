@@ -139,11 +139,12 @@ try:
     import box2_standby
     import box2_standby_cli
     import box2_presentation
+    import box2_profiles
     import box2_stage
     import box2_promo
 except ImportError:  # pragma: no cover - package-style import in tests
     from tools.jetson import box2_control, box2_session_cli, box2_sessions, box2_standby, box2_standby_cli
-    from tools.jetson import box2_presentation, box2_stage, box2_promo
+    from tools.jetson import box2_presentation, box2_profiles, box2_stage, box2_promo
 
 try:
     import box2_authority
@@ -827,6 +828,44 @@ def resolve_effective_dj_mode(cur_view: str, dj_mode: str, stage_dj_mode: str = 
     return djm
 
 
+def shot_config_for(base, framing):
+    """Issue #11 Oration: the shot director's cadence for a program's framing. dynamic is the stand-up show's
+    own; steady holds medium shots far longer and rarely cuts closer; still holds one shot at the resting zoom
+    (no live optical moves), for readings and addresses."""
+    if framing == "steady":
+        return dataclasses.replace(base, min_medium_dwell_seconds=max(base.min_medium_dwell_seconds, 45.0),
+                                   closeup_cooldown_seconds=max(base.closeup_cooldown_seconds, 90.0),
+                                   max_closeup_seconds=min(base.max_closeup_seconds, 10.0))
+    if framing == "still":
+        return dataclasses.replace(base, entrance_wide_seconds=min(base.entrance_wide_seconds, 3.0),
+                                   min_medium_dwell_seconds=1e9, enable_live_optical_shot_moves=False)
+    return base
+
+
+def program_allows_ads(policy):
+    """Issue #11 Oration: sponsor breaks run only when no live program says otherwise."""
+    return not (isinstance(policy, dict) and policy.get("ads") is False)
+
+
+def program_music_policy(policy, restrained_gain=0.05):
+    """(music gain cap, instrumental beds only) for a live program's sound policy. None or standard: (1.0, False),
+    the stand-up show's normal mixing. restrained: a quiet instrumental stage bed at most. silence: no music."""
+    music = policy.get("music") if isinstance(policy, dict) else None
+    if music == "silence":
+        return 0.0, True
+    if music == "restrained":
+        return float(restrained_gain), True
+    return 1.0, False
+
+
+def program_cap_step(current, target, dt, per_second=1.0):
+    """Move the program music cap toward ``target`` at ``per_second`` (gain units per second)."""
+    step = per_second * dt
+    if current < target:
+        return min(target, current + step)
+    return max(target, current - step)
+
+
 class BroadcastAudioMixer:
     """Real-time 48kHz stereo PCM broadcast mixer feeding FFmpeg via local OS pipe.
 
@@ -852,9 +891,15 @@ class BroadcastAudioMixer:
         secrets=None,
         ticker_path=str(TICKER_FILE),
         authority_getter=None,
+        program_audio_getter=None,
     ):
         self.cfg = cfg or {}
         self.ip = ip
+        # Issue #11 Oration: a live program's sound policy (None: the stand-up show's normal mixing).
+        # {"music": "standard"|"restrained"|"silence", "ads": bool}; it can only lower the music, never raise it.
+        self.program_audio_getter = program_audio_getter or (lambda: None)
+        self.program_restrained_gain = max(0.0, min(0.25, float(self.cfg.get("program_restrained_music_gain", 0.05))))
+        self._program_cap = 1.0
         # M2: room audio and ASR are acquired only while the current authorities grant them.
         self.authority_getter = authority_getter or (lambda: box2_authority.DENY_ALL)
         self.mic_open_count = 0
@@ -1135,6 +1180,7 @@ class BroadcastAudioMixer:
                 or self._scheduled_ad_active
                 or self._radio_decision.action in ("ad_break_swap", "dmca_shield_swap")
             )
+            and program_allows_ads(self.program_audio_getter())
         )
 
     @staticmethod
@@ -1618,8 +1664,10 @@ class BroadcastAudioMixer:
                 dj_bus_hot = (now_mono - self._dj_bus_last_audible_mono) < 3.0
                 dec = self._radio_decision
                 ad_swap_active = self._ad_swap_desired_now
+                prog_cap, beds_only = program_music_policy(self.program_audio_getter(), self.program_restrained_gain)
                 dj_air_active = (
                     not ad_swap_active
+                    and not beds_only
                     and self._effective_dj_mode not in ("house", "beds")
                     and dec.action == "air_bus"
                     and dj_bus_hot
@@ -1630,7 +1678,8 @@ class BroadcastAudioMixer:
                 want_stage_bed = bool(
                     self._current_stage_bed
                     and not ad_swap_active
-                    and (self._effective_dj_mode == "beds" or (is_onstage and self.envelope.onstage_mode == "bed"))
+                    and (beds_only or self._effective_dj_mode == "beds"
+                         or (is_onstage and self.envelope.onstage_mode == "bed"))
                 )
                 target_bed_ratio = 1.0 if want_stage_bed else 0.0
                 bed_step = self.CHUNK_SEC / 0.90
@@ -1647,6 +1696,12 @@ class BroadcastAudioMixer:
                     now_mono=now_mono,
                     dt=self.CHUNK_SEC,
                 )
+                # A live program may only lower the music (spoken word: silence or a quiet instrumental bed);
+                # the cap moves over about a second so beginning or ending a program never clicks.
+                if beds_only and not self._current_stage_bed:
+                    prog_cap = 0.0
+                self._program_cap = program_cap_step(self._program_cap, prog_cap, self.CHUNK_SEC)
+                music_gain = min(music_gain, self._program_cap)
 
                 music_raw = None
                 bed_raw = None
@@ -1681,7 +1736,7 @@ class BroadcastAudioMixer:
                             active_source = f"dj_{dec.source_role or 'bus'}"
                             active_track_label = f"{dec.artist} - {dec.title}".strip(" -") if (dec.artist or dec.title) else dec.source_role
                             banner_str = dec.ticker_banner
-                        elif self._music_desired_now:
+                        elif self._music_desired_now and not beds_only:
                             if music_gain > 0.0005:
                                 with self._music_lock:
                                     music_raw = self._music_queue.popleft() if self._music_queue else None
@@ -1742,6 +1797,7 @@ class BroadcastAudioMixer:
                     now_playing_banner=banner_str if self._music_desired_now else "",
                     music_gain=round(music_gain, 3),
                     music_onstage_mode=self.envelope.onstage_mode,
+                    program_music_cap=round(self._program_cap, 3),
                 )
 
                 try:
@@ -3408,6 +3464,13 @@ class DirectorStream:
         self.show_end_hour = int(cfg.get("show_end_hour", 2))
         # M2: exactly one operating mode with separate authorities; every change is audited.
         self.audit = box2_authority.AuditLog(Path(cfg.get("audit_log", str(AUDIT_FILE))))
+        # Issue #11 Oration: the live program (program.json) as the broadcast shows it; it changes how the show
+        # looks and sounds on the public stage, never whether the room is on air, recorded or transcribed.
+        self._program_audio = None
+        self._program_framing = "dynamic"
+        self._stage_preset_recalled = None
+        self._last_role_recall_mono = -1e9
+        self.program_runtime = box2_profiles.ProgramRuntime(HOME, CONFIG, on_end=self._program_ended_by_service)
         start_state = read_state()
         self._decision, self.authorities, self.schedule, self.auth_policy = current_decision(
             state_data=start_state, cfg=cfg)
@@ -3693,6 +3756,7 @@ class DirectorStream:
             caption_engine=self.caption_engine,
             secrets=secrets,
             authority_getter=(lambda: self.authorities),
+            program_audio_getter=(lambda: self._program_audio),
         )
 
         # P2/#C/#I: Autonomous Shot Director, Optical Slew Concealer & Signal Integrity Monitor
@@ -3703,6 +3767,7 @@ class DirectorStream:
             optical_zoom_closeup_pos=int(cfg.get("optical_zoom_closeup_pos", 14)),
         )
         self.shot_director = ShotDirector(config=shot_cfg, canvas_width=src_w)
+        self._base_shot_cfg = shot_cfg
         self.slew_concealer = OpticalSlewConcealer()
         self.integrity_monitor = SignalIntegrityMonitor(
             policy=self.audio_mixer.audio_policy,
@@ -4095,18 +4160,24 @@ class DirectorStream:
         self._plan_mono = cur_mono
         now_e = time.time()
         try:
+            program = self.program_runtime.tick(self.current_mode, now_e)
             stage = self._stage_view()
-            phase = box2_presentation.phase_for(self.current_mode, stage)
+            phase = box2_presentation.phase_for(self.current_mode, stage, program)
+            messages = (box2_profiles.program_messages(self.presenter_messages, now_e, program) if program is not None
+                        else self.presenter_messages.active(now_e, phase))
             plan = box2_presentation.plan(
                 now_e, self.current_mode, stage, self.ticker.data, self.ticker.jokes_data,
-                self.presenter_messages.active(now_e, phase), self.schedule,
-                next_show_epoch=getattr(self, '_next_show_epoch', None), settings=self.presentation_settings)
+                messages, self.schedule,
+                next_show_epoch=getattr(self, '_next_show_epoch', None), settings=self.presentation_settings,
+                program=program)
+            self._apply_program(program, cur_mono)
         except Exception as exc:
             # Fail neutral, never back to texts that could claim someone is on stage.
             if not self._plan_error_logged:
                 log(f"Presentation plan failed ({type(exc).__name__}: {exc}); showing neutral house programming")
                 self._plan_error_logged = True
             plan = box2_presentation.Plan("house", "STAGE STANDBY", ["BOX 2"], "classic")
+            self._program_audio = {"music": "silence", "ads": False} if self.program_runtime.view else None
         prev = self._plan
         self._plan = plan
         self.ticker.set_plan(plan)
@@ -4125,6 +4196,56 @@ class DirectorStream:
             if plan.theme_note and (prev is None or prev.theme_note != plan.theme_note):
                 log(f"Presentation: {plan.theme_note}")
         return plan
+
+    def _apply_program(self, program, cur_mono):
+        """The live program's sound, cues, captions, framing and camera role (stand-up: the show's own)."""
+        self._program_audio = self.program_runtime.audio_policy()
+        self.stage_manager.set_program_cues(program.stage_cues if program is not None else True)
+        self.caption_overlay.set_program_style(program.captions if program is not None else None)
+        self._apply_program_framing(program.framing if program is not None else "dynamic", cur_mono)
+        self._apply_program_camera(cur_mono)
+        self.stats['program'] = program.as_dict() if program is not None else None
+
+    def _apply_program_framing(self, framing, cur_mono):
+        framing = framing if framing in box2_profiles.FRAMINGS else "dynamic"
+        if framing == self._program_framing:
+            return
+        self._program_framing = framing
+        cfg = shot_config_for(self._base_shot_cfg, framing)
+        self.shot_director.config = cfg
+        wide = cfg.optical_zoom_wide_pos
+        if not cfg.enable_live_optical_shot_moves and self._active_optical_zoom_pos != wide:
+            # A still program holds the resting zoom: return to it once (the same move the director makes).
+            self._active_optical_zoom_pos = wide
+            if self.ip and self.current_view_mode == "stage":
+                self.slew_concealer.notify_optical_move_started(self._last_rendered_stage_frame, cur_mono)
+                threading.Thread(target=nvr_set_zoom_pos, args=(self.ip, self.get_token(), wide,
+                                                                int(self.cfg.get('nvr_channel', 0))), daemon=True).start()
+        self.shot_director.reset(monotonic_seconds=cur_mono)
+        log(f"Program framing: {framing}")
+
+    def _apply_program_camera(self, cur_mono):
+        """A program's camera role preset, only where the owner verified one (config.json camera_preset_roles,
+        empty by default): recalled once when the program begins or ends while the stage is on air."""
+        if self._stage_preset_recalled is None:
+            self._stage_preset_recalled = self.stage_preset_id
+        preset, why = self.program_runtime.camera_preset(self.stage_preset_id)
+        if (preset == self._stage_preset_recalled or not self.ip or self.current_view_mode != "stage"
+                or self._ptz_target != "stage" or cur_mono - self._last_role_recall_mono < 5.0):
+            return
+        self._last_role_recall_mono = cur_mono
+        self._stage_preset_recalled = preset
+        self._active_optical_zoom_pos = self.shot_director.config.optical_zoom_wide_pos
+        self.shot_director.reset(monotonic_seconds=cur_mono)
+        log(f"Program camera: preset {preset} ({why})")
+        self.audit.record("program_camera", preset=preset, role=why)
+        threading.Thread(target=nvr_goto_preset, args=(self.ip, self.get_token(), preset), daemon=True).start()
+
+    def _program_ended_by_service(self, ended, reason):
+        log(f"Program ended ({ended.get('label')}, {ended.get('audience')}): {reason}")
+        self.audit.record("program_end", program=ended.get("id"), profile=ended.get("profile"),
+                          audience=ended.get("audience"), session_id=ended.get("session_id") or None,
+                          reason=reason, by="stream service")
 
     def _lower_third_rect(self, frame):
         fh, fw = frame.shape[:2]
@@ -4199,8 +4320,11 @@ class DirectorStream:
         if not self.ip:
             return
         if target == 'stage':
+            preset = self.program_runtime.camera_preset(self.stage_preset_id)[0]
+            self._stage_preset_recalled = preset
+
             def _stage_hw():
-                nvr_goto_preset(self.ip, self.get_token(), self.stage_preset_id)
+                nvr_goto_preset(self.ip, self.get_token(), preset)
                 nvr_configure_stage_optics(self.ip, self.get_token(), channel=int(self.cfg.get('nvr_channel', 0)))
             threading.Thread(target=_stage_hw, daemon=True).start()
         else:
@@ -4994,6 +5118,20 @@ def _gateway_preflight(cfg):
     return out
 
 
+def _profiles_preflight(cfg):
+    """Issue #11 Oration: the programming profiles the owner can choose, and configuration the catalog ignored.
+    Read-only."""
+    try:
+        cat = box2_profiles.load_catalog(cfg)
+    except Exception as exc:
+        return [('WARN', 'profiles', f'not checked: {type(exc).__name__}')]
+    on = [p for p in cat.ids() if cat.profiles[p].available]
+    roles = ', '.join(f'{r}={n}' for r, n in sorted(cat.camera_roles.items())) or 'none (every program uses the stage preset)'
+    out = [('INFO', 'profiles', f"{len(on)} available ({', '.join(on)}); default {cat.default}; camera roles: {roles}")]
+    out += [('WARN', 'profiles-config', p) for p in cat.problems]
+    return out
+
+
 def _stage_preflight(cfg):
     """Issue #11 V5: which cue actuator the stage manager would use, and its bounds. Read-only; switches nothing."""
     s = box2_stage.settings(cfg)
@@ -5171,6 +5309,8 @@ def preflight_checks(config_path=None, code_dir=None):
     for status, name, detail in _gateway_preflight(cfg):
         add(status, name, detail)
     for status, name, detail in _stage_preflight(cfg):
+        add(status, name, detail)
+    for status, name, detail in _profiles_preflight(cfg):
         add(status, name, detail)
 
     provenance = code_dir / 'INSTALLED_FROM.txt'
