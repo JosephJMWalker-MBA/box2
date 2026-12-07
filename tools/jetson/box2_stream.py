@@ -37,6 +37,9 @@ Core commands:
   box2-stream link [status|once|run] | link key [new|list|revoke K]   outbound website link (no open port)
   box2-stream console-password          set the Director Console password (scrypt hash, mode 600)
   box2-stream console [--bind A --port N]   run the Director Console (127.0.0.1:8765 by default)
+  box2-stream show status|arm|start [--end-rehearsal]|hold|end [--json]
+                                        owner show controls (Issue #14): readiness, ARM before the show,
+                                        START SHOW (verified on air), SAFE HOLD (private card), END (standby)
   box2-stream auto | done               resume the nightly schedule (9PM-2AM stage, otherwise standby)
   box2-stream stage | privacy           manual view lock without dropping stream (privacy = standby)
   box2-stream private                   room camera and microphone not acquired; house programming stays on air
@@ -151,8 +154,9 @@ except ImportError:  # pragma: no cover - package-style import in tests
 
 try:
     import box2_authority
+    import box2_showstart
 except ImportError:
-    from tools.jetson import box2_authority
+    from tools.jetson import box2_authority, box2_showstart
 
 # The data files above, for the shared command layer (state lock, audit, sessions).
 PATHS = box2_control.Paths.from_home(HOME)
@@ -329,6 +333,16 @@ def normalize_seasonal_theme(raw_theme, default="black_friday"):
     if t in ("classic", "none", "default", "standard"):
         return "classic"
     return t or default
+
+
+def _local_today():
+    from zoneinfo import ZoneInfo
+    return datetime.now(timezone.utc).astimezone(ZoneInfo(box2_authority.DEFAULT_TZ)).date()
+
+
+def seasonal_theme_now(raw_theme, today=None):
+    """Issue #14: the configured theme, retired to classic outside its season (no Black Friday in December)."""
+    return box2_showstart.effective_seasonal_theme(normalize_seasonal_theme(raw_theme), today or _local_today())
 
 
 def load_jokes_data(jokes_path=None):
@@ -2358,7 +2372,7 @@ class TickerOverlay:
     def theme(self):
         if self.plan is not None:
             return self.plan.theme
-        return normalize_seasonal_theme(self.data.get("seasonal_theme", "black_friday"))
+        return seasonal_theme_now(self.data.get("seasonal_theme", "black_friday"))
 
     def set_refresh_hours(self, refresh_hours):
         rh = int(refresh_hours)
@@ -2375,9 +2389,9 @@ class TickerOverlay:
         # Interleave seasonal greeting & jokes cleanly into ticker rotation
         jokes = list(self.jokes_data.get("jokes", []))
         greeting = self.jokes_data.get("seasonal_greeting", "").strip()
-        theme = normalize_seasonal_theme(self.data.get("seasonal_theme", "black_friday"))
+        theme = seasonal_theme_now(self.data.get("seasonal_theme", "black_friday"))
         raw_msgs = []
-        if greeting and theme != "classic":
+        if greeting and theme != "classic" and not box2_showstart.mentions_retired_theme(greeting, _local_today()):
             raw_msgs.append(greeting)
         if jokes:
             # Weave core venue messages with seasonal & Yurrmom.com jokes in the scrolling ticker
@@ -2564,6 +2578,8 @@ class TickerOverlay:
             )
             standby_label = self.plan.badge if self.plan is not None else \
                 self.data.get("privacy_placeholder", {}).get("badge_label", default_standby)
+            if box2_showstart.mentions_retired_theme(standby_label, _local_today()):
+                standby_label = "STAGE STANDBY"  # Issue #14: an expired seasonal label is not shown
             (tw, th), _ = cv2.getTextSize(standby_label, cv2.FONT_HERSHEY_DUPLEX, 0.50, 1)
             bx1, by1 = (490 if is_bf else (478 if is_tg else 500)), 12
             bx2, by2 = max(710, bx1 + tw + 30), 42
@@ -2815,6 +2831,9 @@ class ShowtimeCountdownOverlay:
         ]
         self._reload(force=True)
 
+    def _start_minute(self):
+        return int(self.schedule.start.minute) if self.schedule is not None else 0
+
     def _get_font(self, size):
         if size in self._fonts:
             return self._fonts[size]
@@ -2984,7 +3003,11 @@ class ShowtimeCountdownOverlay:
             hdr_text = f"THANKSGIVING  •  SHOWTIME {when[1]}" if when else "HAPPY THANKSGIVING  •  SHOWTIME @ 9PM"
             hdr_color = (255, 212, 110, 255)
         else:
-            hdr_text = f"LIVE STAGE SHOWTIME  •  {when[0]}" if when else "LIVE STAGE SHOWTIME @ 9:00 PM EST"
+            if when:
+                hdr_text = f"LIVE STAGE  •  SCHEDULED {when[0]}"
+            else:
+                _, sched_words = box2_showstart.countdown_words(1, self.start_hour, self._start_minute())
+                hdr_text = "LIVE STAGE  •  " + sched_words.split("  •  ")[0]
             hdr_color = (120, 225, 255, 255)
 
         hb = draw.textbbox((0, 0), hdr_text, font=f_hdr)
@@ -3022,12 +3045,18 @@ class ShowtimeCountdownOverlay:
                 draw.text((cx_s + 2, ty + 2), ":", font=f_timer, fill=(0, 0, 0, 180))
                 draw.text((cx_s, ty - 2), ":", font=f_timer, fill=colon_fill)
         else:
-            t_str = "SHOWTIME!"
+            # Issue #14: this card is drawn only while the stage is NOT on air, so at or after the start it
+            # says the show is delayed. It never claims SHOWTIME.
+            t_str, sub_str = box2_showstart.countdown_words(rem_sec_int, self.start_hour, self._start_minute())
+            size = self.timer_font_size
             tb = draw.textbbox((0, 0), t_str, font=f_timer)
+            while tb[2] - tb[0] > w - 28 and size > 20:
+                size -= 4
+                f_timer = self._get_font(size)
+                tb = draw.textbbox((0, 0), t_str, font=f_timer)
             tx = (w - (tb[2] - tb[0])) // 2
             draw.text((tx + 2, 46), t_str, font=f_timer, fill=(0, 0, 0, 200))
             draw.text((tx, 44), t_str, font=f_timer, fill=(255, 205, 85, 255))
-            sub_str = "STAGE RETURNING SHORTLY  •  CANTON REFINERY"
             sb = draw.textbbox((0, 0), sub_str, font=f_sub)
             draw.text(((w - (sb[2] - sb[0])) // 2, h - 25), sub_str, font=f_sub, fill=unit_fill)
 
@@ -3057,7 +3086,7 @@ class ShowtimeCountdownOverlay:
         if not self.enabled or not standby_mode:
             return
 
-        theme = normalize_seasonal_theme(self.theme_override or self.theme)
+        theme = seasonal_theme_now(self.theme_override or self.theme)
         if theme == "thanksgiving" and self.show_falling_leaves:
             self._draw_falling_leaves(frame_bgr, top_matte_h=top_matte_h)
 
@@ -3495,6 +3524,14 @@ class DirectorStream:
         self._current_policy = view_policy(state_data=start_state)
         self._weakening = box2_authority.privacy_weakening_settings(cfg)
         self._nvr_ack_epoch = start_state.get('nvr_ack_epoch')
+        # Issue #14: requested vs actual on-air, with a bounded deadline (see _watch_show_start).
+        self._show_watch = {'requested_mono': None, 'requested_epoch': None, 'verified': False, 'late': False}
+        self._last_room_frame_mono = None
+        _ss = cfg.get('show_start') if isinstance(cfg.get('show_start'), dict) else {}
+        try:
+            self._show_deadline_s = min(120.0, max(5.0, float(_ss.get('deadline_s', box2_showstart.START_DEADLINE_S))))
+        except (TypeError, ValueError):
+            self._show_deadline_s = box2_showstart.START_DEADLINE_S
         self._director_key = None
         self._last_arm_attempt_mono = -1e9
         # Subject selections made before this start are stale: only newer ones are honoured.
@@ -4396,6 +4433,10 @@ class DirectorStream:
         the set locally while the broadcast shows house programming), the wall sign otherwise."""
         return 'stage' if decision.mode in box2_authority.CAPTURE_MODES else 'privacy'
 
+    def _record_ptz(self, target, ok):
+        # Issue #14: what the camera confirmed, so "on air" is never inferred from the request alone.
+        self.stats['ptz'] = {'target': target, 'ok': bool(ok), 'epoch': round(time.time(), 1)}
+
     def _move_ptz(self, target):
         self._ptz_target = target
         if not self.ip:
@@ -4405,12 +4446,60 @@ class DirectorStream:
             self._stage_preset_recalled = preset
 
             def _stage_hw():
-                nvr_goto_preset(self.ip, self.get_token(), preset)
+                ok = nvr_goto_preset(self.ip, self.get_token(), preset)
+                self._record_ptz('stage', ok)
                 nvr_configure_stage_optics(self.ip, self.get_token(), channel=int(self.cfg.get('nvr_channel', 0)))
             threading.Thread(target=_stage_hw, daemon=True).start()
         else:
-            threading.Thread(target=nvr_goto_preset, args=(self.ip, self.get_token(), self.privacy_preset_id),
-                             kwargs={"settle_confirm": True}, daemon=True).start()
+            def _standby_hw():
+                self._record_ptz(target, nvr_goto_preset(self.ip, self.get_token(), self.privacy_preset_id,
+                                                         settle_confirm=True))
+            threading.Thread(target=_standby_hw, daemon=True).start()
+
+    def _watch_show_start(self, cur_utc, cur_mono):
+        """Issue #14: compare the requested mode with what is actually on air, with a bounded deadline, and
+        leave a timestamped, reason-coded audit record for every scheduled start: blocked, verified or not
+        verified. It only reports; it never changes the mode (the authority kernel alone does that)."""
+        w = self._show_watch
+        d = self._decision
+        win = self.schedule.current_window(cur_utc) if self.auth_policy.nightly_live_stage else None
+        win_key = win[0].isoformat() if win else None
+        public = d.mode in box2_authority.PUBLIC_MODES
+        room_ok = self._last_room_frame_mono is not None and cur_mono - self._last_room_frame_mono <= 3.0
+        on_stage = public and self.current_view_mode == "stage" and room_ok
+        if public and w['requested_mono'] is None:
+            w.update(requested_mono=cur_mono, requested_epoch=round(time.time(), 1), verified=False, late=False)
+        elif not public:
+            w.update(requested_mono=None, requested_epoch=None, verified=False, late=False)
+        if win and not public and w.get('blocked_window') != win_key:
+            w['blocked_window'] = win_key
+            self.audit.record("show_start_blocked", window_start=win_key, mode=d.mode.value, reason=d.reason)
+            log(f"SHOW START BLOCKED: the show window opened at {win_key} but the mode is "
+                f"{d.mode.value} ({d.reason}). Owner: box2-stream show status")
+        if public and on_stage and not w['verified']:
+            w['verified'] = True
+            self.audit.record("show_start_verified", mode=d.mode.value, reason=d.reason, window_start=win_key,
+                              latency_s=round(cur_mono - w['requested_mono'], 1))
+            log(f"Show start verified on this device: {d.mode.value} ({d.reason}), stage view with camera pictures")
+        if public and not w['verified'] and not w['late'] and cur_mono - w['requested_mono'] > self._show_deadline_s:
+            w['late'] = True
+            problems = []
+            if self.current_view_mode != "stage":
+                problems.append(f"on-air view {self.current_view_mode}")
+            if not room_ok:
+                problems.append("no stage camera pictures (house card on air)")
+            ptz = self.stats.get('ptz') or {}
+            if ptz.get('target') == 'stage' and ptz.get('ok') is False:
+                problems.append("stage preset not confirmed by the camera")
+            self.audit.record("show_start_not_verified", mode=d.mode.value, reason=d.reason, window_start=win_key,
+                              deadline_s=self._show_deadline_s, problems=problems)
+            log(f"SHOW START NOT VERIFIED after {self._show_deadline_s:.0f} s: {', '.join(problems) or 'unknown'}. "
+                "Owner: box2-stream show status (SAFE HOLD: box2-stream show hold)")
+        self.stats['show'] = {
+            'window_open': bool(win), 'window_start': win_key, 'requested_mode': d.mode.value,
+            'reason': d.reason, 'on_air_view': self.current_view_mode, 'room_frames': room_ok if public else None,
+            'verified': bool(w['verified']) if public else False, 'requested_since_epoch': w.get('requested_epoch'),
+        }
 
     def _sync_lineup(self, now=None):
         """Booked sets, check-ins, cancellations and approved promotions into the stage manager (V6). Only when
@@ -4545,10 +4634,13 @@ class DirectorStream:
                     self._last_view_check = cur_mono
                     self.ticker.set_refresh_hours(effective_refresh_hours(self.cfg))
                     self._poll_authority(cur_utc, cur_mono)
+                    self._watch_show_start(cur_utc, cur_mono)
                 self._sync_director_authorization(cur_utc, cur_mono)
 
                 frame, is_fresh = self.cam_reader.get_frame() if self.authorities.room_video else (None, False)
                 room_frame = frame is not None
+                if room_frame:
+                    self._last_room_frame_mono = cur_mono
                 if frame is None:
                     frame = np.zeros((self.src_h, self.src_w, 3), dtype=np.uint8)
                 elif frame.shape[:2] != (self.src_h, self.src_w):
@@ -6250,6 +6342,37 @@ def _handle_mode_cli():
     print(json.dumps(out, indent=2))
 
 
+def _handle_show_cli(args, control):
+    """Issue #14 owner show controls. Exit 0: ready / live / verified; 3: blocked or delayed; 4: not verified;
+    2: refused (nothing changed)."""
+    sub = args[0] if args else 'status'
+    as_json = '--json' in args
+    try:
+        if sub == 'status':
+            pf = control.show_preflight()
+            print(json.dumps(pf, indent=2) if as_json else "\n".join(box2_showstart.preflight_lines(pf)))
+            return 0 if pf['verdict'] in (box2_showstart.READY, box2_showstart.LIVE) else 3
+        if sub == 'arm':
+            out = control.show_arm()
+            print(out)
+            return 0 if 'SHOW: READY' in out else 3
+        if sub == 'start':
+            out = control.show_start(end_rehearsal='--end-rehearsal' in args)
+            print(out)
+            return 0 if 'VERIFIED on this device' in out else 4
+        if sub == 'hold':
+            print(control.show_hold())
+            return 0
+        if sub == 'end':
+            print(control.show_end())
+            return 0
+    except box2_control.CommandError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    print("usage: box2-stream show status|arm|start [--end-rehearsal]|hold|end [--json]", file=sys.stderr)
+    return 2
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else 'status'
 
@@ -6278,6 +6401,8 @@ def main():
         print(f"Subject selection '{rule}' sent; it applies to the next ambiguous stage moment within 2 minutes.")
     elif command == 'mode':
         _handle_mode_cli()
+    elif command == 'show':
+        sys.exit(_handle_show_cli(sys.argv[2:], control))
     elif command == 'audit':
         n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
         for entry in box2_authority.AuditLog(AUDIT_FILE).tail(n):

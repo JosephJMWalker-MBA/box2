@@ -55,9 +55,11 @@ try:
     import box2_profiles
     import box2_stage
     import box2_layout_model as box2_layouts
+    import box2_showstart
 except ImportError:  # pragma: no cover
     from tools.jetson import box2_authority, box2_control, box2_presentation, box2_profiles, box2_stage  # type: ignore
     from tools.jetson import box2_layout_model as box2_layouts  # type: ignore
+    from tools.jetson import box2_showstart  # type: ignore
 
 M = box2_authority.OperatingMode
 
@@ -720,6 +722,43 @@ def _profile_end(ctx: Ctx, args: Dict[str, Any]) -> str:
     return _pdone(ctx, ctx.control.program_end(args.get("then", "stay")))
 
 
+# --------------------------------------------------------------------------- Issue #14: owner show controls
+def _venue_only(ctx: Ctx, what: str) -> None:
+    """ARM / START SHOW / SAFE HOLD / END stay with the owner at the venue: the CLI and the Director Console.
+    They work without the website, Twitch or an agent, and none of those can use them."""
+    if not ctx.principal.local:
+        raise box2_control.CommandError(f"not permitted: {what} is an owner control at the venue (CLI or Director "
+                                        "Console) only")
+
+
+def _show_status(ctx: Ctx, args: Dict[str, Any]) -> str:
+    return "\n".join(box2_showstart.preflight_lines(ctx.control.show_preflight()))
+
+
+def _show_arm(ctx: Ctx, args: Dict[str, Any]) -> str:
+    _venue_only(ctx, "ARM")
+    return ctx.control.show_arm()
+
+
+def _show_start(ctx: Ctx, args: Dict[str, Any]) -> str:
+    _venue_only(ctx, "START SHOW")
+    if args.get("end_rehearsal") and "capture.stop" not in ctx.caps:
+        raise box2_control.CommandError("not permitted: ending a private rehearsal needs capture.stop")
+    return ctx.control.show_start(end_rehearsal=bool(args.get("end_rehearsal")),
+                                  verify=ctx.principal.source == "cli")
+
+
+def _show_hold(ctx: Ctx, args: Dict[str, Any]) -> str:
+    _venue_only(ctx, "SAFE HOLD")
+    out = ctx.control.show_hold(verify=ctx.principal.source == "cli")
+    return out if ctx.principal.source == "cli" else out + " The Show card confirms what the stream reports."
+
+
+def _show_end(ctx: Ctx, args: Dict[str, Any]) -> str:
+    _venue_only(ctx, "END")
+    return ctx.control.show_end()
+
+
 PUBLIC_ONLY = frozenset(box2_authority.PUBLIC_MODES)
 
 
@@ -735,6 +774,12 @@ def default_registry() -> Registry:
     add(CommandSpec("view.auto", "view.auto", _view("auto"), confirm="remote", summary="resume the schedule"))
     add(CommandSpec("view.on", "stream.on", _view("on"), confirm="non_cli", summary="start the stream"))
     add(CommandSpec("view.stage", "view.public", _view("stage"), confirm="non_cli", summary="stage on air"))
+    add(CommandSpec("show.status", "status.read", _show_status, summary="will the show start; is it verified on air"))
+    add(CommandSpec("show.arm", "view.auto", _show_arm, summary="before the show: clear a leftover standby"))
+    add(CommandSpec("show.start", "view.public", _show_start, args={"end_rehearsal": Arg("bool")},
+                    confirm="non_cli", summary="START SHOW in the show window, verified on air"))
+    add(CommandSpec("show.hold", "view.safe", _show_hold, summary="SAFE HOLD: house card, no room camera or mic"))
+    add(CommandSpec("show.end", "view.safe", _show_end, summary="END: standby until the next scheduled show"))
     add(CommandSpec("rehearse.public", "view.public",
                     lambda c, a: c.control.rehearse_public(a.get("minutes", 30)),
                     args={"minutes": Arg("float", lo=1, hi=240)}, confirm="non_cli",

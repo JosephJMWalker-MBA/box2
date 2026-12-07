@@ -119,7 +119,7 @@ class InstallerSandboxTests(unittest.TestCase):
         self.assertIn("The running stream was NOT restarted", first.stdout)
         self.assertNotIn("Roll back", first.stdout)
         for name in ("box2_stream.py", "box2_radio.py", "box2_captions.py", "box2_chessheat.py",
-                     "box2_control.py", "box2_sessions.py", "box2_capture.py", "box2_transcribe.py",
+                     "box2_control.py", "box2_sessions.py", "box2_capture.py", "box2_showstart.py", "box2_transcribe.py",
                      "box2_archive.py", "box2_session_cli.py", "box2_console.py", "console/console.css",
                      "console/console.js", "box2-console.service", "stage_director/__init__.py", "stage_director/core.py", "INSTALLED_FROM.txt"):
             self.assertTrue((self.target / name).is_file(), name)

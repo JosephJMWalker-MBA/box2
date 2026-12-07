@@ -48,6 +48,7 @@
           set("service", st.service_running ? "running" : "NOT running");
           set("disk", st.disk_free_gb + " GB");
           set("now", st.now_local);
+          set("show-verdict", st.show_text || "");
           if (s) {
             timers.elapsed = s.elapsed_s;
             timers.remaining = (s.remaining_s === null || s.remaining_s === undefined) ? null : s.remaining_s;

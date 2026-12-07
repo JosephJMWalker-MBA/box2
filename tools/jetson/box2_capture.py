@@ -328,7 +328,7 @@ class CaptureController:
             if decision.reason == "private_rehearsal_ended":
                 if session and session["state"] in box2_sessions.ACTIVE_STATES:
                     self._finish(sid, "time up", now)
-                self._clear_request(kind, sid, standby=True)
+                self._clear_request(kind, sid, standby=True, now=now)
                 self.audit.record("private_rehearsal_expired", session_id=sid, then="standby")
                 self.log(f"capture: private rehearsal {sid} time is up; recording kept; standby")
             elif decision.reason.startswith("private_rehearsal_refused"):
@@ -339,7 +339,7 @@ class CaptureController:
             elif decision.mode == M.OFF:
                 if session and session["state"] in box2_sessions.ACTIVE_STATES:
                     self._finish(sid, "stream turned off", now)
-                self._clear_request(kind, sid, standby=True)
+                self._clear_request(kind, sid, standby=True, now=now)
         else:
             if session and session["state"] in box2_sessions.ACTIVE_STATES:
                 self._finish(sid, self._end_reason(req, decision), now)
@@ -347,7 +347,12 @@ class CaptureController:
             self.audit.record("public_recording_ended", session_id=sid, mode=decision.mode.value,
                               reason=decision.reason)
 
-    def _clear_request(self, kind: str, sid: str, standby: bool) -> None:
+    def _clear_request(self, kind: str, sid: str, standby: bool, now: Optional[float] = None) -> None:
+        # Issue #14: the standby after a private rehearsal ends at the next scheduled start (computed now, so
+        # a rehearsal that ends inside tonight's window holds until tomorrow's start: never straight to public).
+        bound = (box2_control.house_standby_until(self.paths, time.time() if now is None else now, cfg=self.cfg)
+                 if standby else None)
+
         def apply(cur):
             if kind == box2_sessions.KIND_PRIVATE_REHEARSAL:
                 g = cur.get("private_rehearsal")
@@ -357,6 +362,10 @@ class CaptureController:
                 if standby:
                     cur["view"] = "privacy"
                     cur.pop("private", None)
+                    if bound is None:
+                        cur.pop("view_until", None)
+                    else:
+                        cur["view_until"] = bound
                 else:
                     cur["private"] = True
             else:

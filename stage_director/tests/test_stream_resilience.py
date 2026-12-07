@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta
 
 try:
@@ -460,7 +461,9 @@ class StreamResilienceTests(unittest.TestCase):
 
             ticker = b2s.TickerOverlay(config_path=tk_p, refresh_hours=0, jokes_path=jk_p)
             ticker.reload_if_needed()
-            ticker._update_full_str()
+            # Issue #14: seasonal labels retire after their season, so pin the day this test describes.
+            with mock.patch.object(b2s, "_local_today", return_value=datetime(2026, 11, 27).date()):
+                ticker._update_full_str()
             self.assertIn("BLACK FRIDAY LIVE FROM BOX 2 & YURRMOM.COM", ticker.full_ticker_str)
             self.assertIn("Get your nuts from Yurrmom.com", ticker.full_ticker_str)
             self.assertIn("Black Friday doorbuster", ticker.full_ticker_str)

@@ -378,7 +378,8 @@ def on_air_line(mode: str, auths: Dict[str, Any]) -> Tuple[str, str]:
             return ("ON AIR: room camera on the wall sign AND the room microphone, with house programming.",
                     "public")
         if video:
-            return ("On air: room camera framed on the wall sign, with house programming. No room sound.", "sign")
+            return ("On air: room camera framed on the wall sign, with house programming. No room sound. "
+                    "The stage is NOT on air.", "sign")
     if video and audio:
         return "ON AIR: stage camera and microphone (PUBLIC)", "public"
     if video:
@@ -597,6 +598,10 @@ class ConsoleApp:
         st = c.status()
         st["now_epoch"] = self.clock()
         st["on_air_text"], st["air_class"] = on_air_line(st["mode"], st["authorities"])
+        show = st.get("show") or {}
+        st["show_text"] = " ".join(["SHOW: " + str(show.get("verdict", "?"))]
+                                   + [b["text"] for b in show.get("blockers", [])]
+                                   + ["Not verified: " + p for p in show.get("problems", [])])
         s = st.get("session")
         if st["recording"] and s:
             where = "on this device only (private)" if s.get("privacy") == "private" else "on this device"
@@ -663,6 +668,28 @@ class ConsoleApp:
                 "(reference)</label><input id=\"guest\" name=\"guest_consent\" maxlength=\"200\" "
                 "placeholder=\"e.g. signed form 12/05 #3\"></details>"
                 "<button type=\"submit\" class=\"primary\">Start private rehearsal</button></form></section>")
+        show = st.get("show") or {}
+        fixes = "".join(f"<li>{esc(b['text'])} <span class=\"muted\">Fix: {esc(b['fix'])}</span></li>"
+                        for b in show.get("blockers", []))
+        fixes += "".join(f"<li>Not verified: {esc(p)}</li>" for p in show.get("problems", []))
+        show_html = (
+            "<section id=\"show\" class=\"card\"><h2>Show</h2>"
+            f"<p id=\"show-verdict\" class=\"onair\">{esc(st.get('show_text', ''))}</p>"
+            + (f"<ul>{fixes}</ul>" if fixes else "")
+            + "<p class=\"muted\">LIVE means this device reports the stage on air. Always confirm on Twitch "
+            "from a phone that is not on this network.</p><div class=\"buttons\">"
+            + button("show-arm", "ARM tonight's show")
+            + "</div>"
+            f"<form method=\"post\" action=\"/action/show-start\">{hidden}"
+            "<label class=\"check\"><input type=\"checkbox\" name=\"confirm_public\" value=\"yes\" required> "
+            "Put the stage on air now (show window only)</label>"
+            "<label class=\"check\"><input type=\"checkbox\" name=\"end_rehearsal\" value=\"yes\"> "
+            "End a running private rehearsal first</label>"
+            "<button type=\"submit\" class=\"danger\">START SHOW</button></form><div class=\"buttons\">"
+            + button("show-hold", "SAFE HOLD (house card, no room camera or mic)", "primary")
+            + button("show-end", "END show (standby until the next show)", "secondary",
+                     confirm="End the show and put standby on air until the next scheduled show?")
+            + "</div></section>")
         modes_html = (
             "<section id=\"modes\" class=\"card\"><h2>Room and schedule</h2><div class=\"buttons\">"
             + button("standby", "Standby (wall sign)")
@@ -696,7 +723,8 @@ class ConsoleApp:
                      f"{esc(window_text(st.get('next_live_window_local')))}.</p>"
                      f"<p>{esc(st.get('nvr_independent_recording') or '')}</p>"
                      f"<p>Now: <span id=\"now\">{esc(st['now_local'])}</span></p></section>")
-        body = status_html + program_html + session_html + stage_html + modes_html + house_html + info_html
+        body = (status_html + show_html + program_html + session_html + stage_html + modes_html + house_html
+                + info_html)
         return Response(200, self.page("Status", body, ws, self._take_flash(ws)).encode())
 
     def _stage_card(self, button, hidden: str) -> str:
@@ -1446,6 +1474,9 @@ class ConsoleApp:
         "guide-add": ("guide.add", ("text",)), "guide-remove": ("guide.remove", ("id",)),
         "message-add": ("message.add", ("text", "phase", "segment", "hours")),
         "message-remove": ("message.remove", ("id",)),
+        # Issue #14: the owner's show controls (venue only: CLI and this console)
+        "show-arm": ("show.arm", ()), "show-start": ("show.start", ("end_rehearsal",)),
+        "show-hold": ("show.hold", ()), "show-end": ("show.end", ()),
     }
     FIXED_ARGS = {"profile-begin-private": {"audience": "private"}, "profile-begin-public": {"audience": "public"},
                   "layout-rotation-default": {"spec": "default"}}
@@ -1464,6 +1495,8 @@ class ConsoleApp:
             args.update(self.FIXED_ARGS.get(name, {}))
             if "record" in args:
                 args["record"] = args["record"] == "yes"
+            if "end_rehearsal" in args:
+                args["end_rehearsal"] = args["end_rehearsal"] == "yes"
         args = self._numbers(args)
         return self._gateway_run(cid, args, form, ws)
 

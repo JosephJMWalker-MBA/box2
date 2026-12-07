@@ -58,6 +58,7 @@ RUNTIME_FILES=(
     box2_control.py
     box2_sessions.py
     box2_capture.py
+    box2_showstart.py
     box2_transcribe.py
     box2_archive.py
     box2_session_cli.py

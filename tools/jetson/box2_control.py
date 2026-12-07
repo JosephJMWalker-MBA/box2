@@ -34,8 +34,9 @@ try:
     import box2_authority
     import box2_profiles
     import box2_sessions
+    import box2_showstart
 except ImportError:  # pragma: no cover - package-style import
-    from tools.jetson import box2_authority, box2_profiles, box2_sessions  # type: ignore
+    from tools.jetson import box2_authority, box2_profiles, box2_sessions, box2_showstart  # type: ignore
 
 M = box2_authority.OperatingMode
 SSD_ROOT = Path("/mnt/ssd")
@@ -218,6 +219,22 @@ def capture_alive(paths: Paths, now: Optional[float] = None) -> bool:
     return (now or time.time()) - float(cap.get("updated_epoch") or 0) <= HEARTBEAT_STALE_S
 
 
+def house_standby_until(paths: Paths, now_epoch: float, cfg: Optional[Dict[str, Any]] = None) -> Optional[float]:
+    """Issue #14: the end of a house standby written now = the next scheduled start (None: holds)."""
+    cfg = cfg if cfg is not None else paths.cfg()
+    return box2_showstart.standby_bound(box2_authority.ShowSchedule.from_config(cfg),
+                                        box2_authority.AuthorityPolicy.from_config(cfg),
+                                        datetime.fromtimestamp(now_epoch, timezone.utc))
+
+
+def read_status_with_age(paths: Paths, now_epoch: float) -> Tuple[Dict[str, Any], Optional[float]]:
+    try:
+        age = now_epoch - paths.status.stat().st_mtime
+    except OSError:
+        return {}, None
+    return read_json(paths.status), age
+
+
 # --------------------------------------------------------------------------- command layer
 VIEW_MESSAGES = {
     "on": "Going live (uninterrupted broadcast + nightly stage schedule): streaming to Twitch.",
@@ -287,6 +304,8 @@ class Control:
                 "private": "privacy", "stage": "stage"}[command]
         updates: Dict[str, Any] = {"desired": desired, "view": view, "view_until": None,
                                    "private": True if command == "private" else None, "private_rehearsal": None}
+        if command == "standby":
+            updates["view_until"] = house_standby_until(self.paths, self.clock())
         updates.update(extra or {})
         update_state(self.paths, **updates)
         if not quiet_audit:
@@ -295,6 +314,8 @@ class Control:
             decision, auths, schedule, _ = current_decision(self.paths)
             msg = (f'Auto schedule ON (live stage {schedule.describe()}; standby otherwise). '
                    f'Now: {describe_mode(decision, auths)}.')
+        elif command == "standby":
+            msg = self._standby_message(updates.get("view_until"))
         else:
             msg = VIEW_MESSAGES[command]
         if ended:
@@ -403,7 +424,8 @@ class Control:
         kind, sid, _ = req
         if kind == box2_sessions.KIND_PRIVATE_REHEARSAL:
             view = {"standby": "privacy", "auto": "auto", "private": "privacy"}[then]
-            update_state(self.paths, private_rehearsal=None, view=view, view_until=None,
+            update_state(self.paths, private_rehearsal=None, view=view,
+                         view_until=house_standby_until(self.paths, self.clock()) if then == "standby" else None,
                          private=True if then == "private" else None)
         else:
             update_state(self.paths, public_recording=None)
@@ -412,7 +434,8 @@ class Control:
         pnote = self.sync_program("session finished")
         pnote = f" {pnote}" if pnote else ""
         summary = self.store.summary(s)
-        after = {"standby": "Standby (wall sign) is on air.", "auto": "Following the nightly schedule.",
+        after = {"standby": "Standby (wall sign) is on air until the next scheduled show.",
+                 "auto": "Following the nightly schedule.",
                  "private": "Private room: no room camera or microphone."}[then] \
             if kind == box2_sessions.KIND_PRIVATE_REHEARSAL else "The public stage continues."
         if s["state"] == box2_sessions.FAILED:
@@ -429,7 +452,8 @@ class Control:
             raise CommandError("No private rehearsal or recording is active.")
         kind, sid, _ = req
         if kind == box2_sessions.KIND_PRIVATE_REHEARSAL:
-            update_state(self.paths, private_rehearsal=None, view="privacy", private=None, view_until=None)
+            update_state(self.paths, private_rehearsal=None, view="privacy", private=None,
+                         view_until=house_standby_until(self.paths, self.clock()))
         else:
             update_state(self.paths, public_recording=None)
         self._await_or_finish(sid, "operator cancel")
@@ -507,6 +531,169 @@ class Control:
         self.audit("restore-standby", **({"ended_session": req[1]} if req else {}))
         return " ".join(notes + [msg])
 
+    # ----- Issue #14: owner show controls (ARM / START SHOW / SAFE HOLD / END) ------------------------
+    def _standby_message(self, until: Optional[float]) -> str:
+        sched = box2_authority.ShowSchedule.from_config(self.cfg)
+        end = (f"until the next scheduled show ({box2_showstart.local_hm(sched, until)}); the show then starts "
+               "on its own" if until is not None else "with no end (the nightly live stage is switched off)")
+        return (f"STANDBY {end}. House programming on air; the room camera stays on, framed on the BOX 2 wall "
+                "sign (preset 17). To hold through the show with no room camera or microphone: "
+                "\"box2-stream show hold\". To start the show now: \"box2-stream show start\".")
+
+    def _now_utc(self) -> datetime:
+        return datetime.fromtimestamp(self.clock(), timezone.utc)
+
+    def show_preflight(self, state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Read-only: will the scheduled show start, and is the stage verified on air from this device?"""
+        cfg = self.cfg
+        st = state if state is not None else read_state(self.paths)
+        status, age = read_status_with_age(self.paths, self.clock())
+        return box2_showstart.preflight(
+            st, self._now_utc(), box2_authority.ShowSchedule.from_config(cfg),
+            box2_authority.AuthorityPolicy.from_config(cfg),
+            box2_authority.ticker_privacy_forced(read_json(self.paths.ticker)), status=status, status_age_s=age)
+
+    def show_deadline_s(self) -> float:
+        sec = self.cfg.get("show_start", {})
+        sec = sec if isinstance(sec, dict) else {}
+        try:
+            return min(120.0, max(5.0, float(sec.get("deadline_s", box2_showstart.START_DEADLINE_S))))
+        except (TypeError, ValueError):
+            return box2_showstart.START_DEADLINE_S
+
+    def verify_on_air(self, deadline_s: Optional[float] = None, sleep: Optional[Callable[[float], None]] = None,
+                      want_public: bool = True) -> Dict[str, Any]:
+        """Wait (bounded) until the stream itself reports the requested picture. Never reports success from
+        the requested mode alone. ``want_public=False`` checks that no room picture or sound is on air."""
+        sleep = sleep or time.sleep
+        deadline = self.clock() + (self.show_deadline_s() if deadline_s is None else deadline_s)
+        first_frame: Optional[int] = None
+        result: Dict[str, Any] = {"verified": False, "problems": ["not checked"]}
+        while True:
+            status, age = read_status_with_age(self.paths, self.clock())
+            if want_public:
+                frame = status.get("frame") if isinstance(status.get("frame"), int) else None
+                result = box2_showstart.verify_output(status, age, prev_frame=first_frame)
+                if first_frame is None and frame is not None:
+                    first_frame = frame
+                    if result["verified"]:
+                        result = {"verified": False, "problems": ["waiting for the encoder to advance"]}
+            else:
+                auths = ((status.get("authority") or {}).get("authorities") or {})
+                fresh = age is not None and age <= box2_showstart.STATUS_FRESH_S
+                ok = fresh and status.get("view") == "privacy" and not auths.get("room_video") and not auths.get("room_audio")
+                result = {"verified": bool(ok), "problems": [] if ok else
+                          ["the stream has not yet reported the private house card (or its status is stale)"]}
+            if result["verified"] or self.clock() >= deadline:
+                return result
+            sleep(1.0)
+
+    def _audit_show(self, command: str, **details: Any) -> None:
+        self.audit(command, **details)
+
+    def show_arm(self) -> str:
+        """Before the show: make sure nothing the operator left behind holds the scheduled start. Changes only
+        a leftover standby (gives it an end at the next start) or a stopped stream (turns it on in standby).
+        Never touches private (SAFE HOLD), a private rehearsal, the ticker privacy flag or the config."""
+        cfg = self.cfg
+        st = read_state(self.paths)
+        schedule = box2_authority.ShowSchedule.from_config(cfg)
+        policy = box2_authority.AuthorityPolicy.from_config(cfg)
+        pf = self.show_preflight(st)
+        if pf["phase"] == "open":
+            raise CommandError("The show window is open now: use \"box2-stream show start\". Nothing was changed.")
+        if pf["phase"] == "none":
+            raise CommandError("No scheduled show (nightly_live_stage is off or no window is scheduled). "
+                               "Nothing was changed.")
+        codes = {b["code"] for b in pf["blockers"]}
+        changed = []
+        bound = box2_showstart.standby_bound(schedule, policy, self._now_utc())
+        if "stream_off" in codes:
+            update_state(self.paths, desired="on", view="privacy", view_until=bound, private=None)
+            changed.append("stream turned on in standby (wall sign) until the show")
+        elif codes & {"standby_no_end", "standby_held"} and bound is not None:
+            update_state(self.paths, view_until=bound)
+            changed.append(f"standby now ends at the show start ({box2_showstart.local_hm(schedule, bound)})")
+        pf = self.show_preflight()
+        self._audit_show("show_arm", changed=changed, verdict=pf["verdict"],
+                         blockers=[b["code"] for b in pf["blockers"]])
+        lines = ([f"ARM: {c}." for c in changed] or ["ARM: nothing needed changing."]) + \
+            box2_showstart.preflight_lines(pf)
+        return "\n".join(lines)
+
+    def show_start(self, end_rehearsal: bool = False, verify: bool = True,
+                   sleep: Optional[Callable[[float], None]] = None) -> str:
+        """START SHOW inside the scheduled window: back to the schedule (clears standby or SAFE HOLD), then
+        verify the stage is actually on air. Refuses, changing nothing, when policy does not allow it."""
+        cfg = self.cfg
+        now_utc = self._now_utc()
+        schedule = box2_authority.ShowSchedule.from_config(cfg)
+        policy = box2_authority.AuthorityPolicy.from_config(cfg)
+        tk_forced = box2_authority.ticker_privacy_forced(read_json(self.paths.ticker))
+        st = read_state(self.paths)
+        win = schedule.current_window(now_utc)
+        if not policy.nightly_live_stage:
+            raise CommandError("The nightly live stage is switched off in config.json. Nothing was changed. "
+                               "To put the stage on air by hand: \"box2-stream stage\".")
+        if not win:
+            nxt = box2_showstart.next_start_after(schedule, now_utc)
+            raise CommandError("No show window is open now (next: "
+                               f"{box2_showstart.local_hm(schedule, nxt.timestamp() if nxt else None)}). "
+                               "Nothing was changed. To open the stage early: \"box2-stream stage\".")
+        if tk_forced:
+            raise CommandError("ticker.json has the privacy flag on; it is never overridden. Nothing was changed.")
+        g = st.get("private_rehearsal")
+        if isinstance(g, dict):
+            try:
+                active = now_utc.timestamp() < float(g.get("until_epoch"))
+            except (TypeError, ValueError):
+                active = False
+            if active and not end_rehearsal:
+                raise CommandError(
+                    "A private rehearsal is running until "
+                    f"{box2_showstart.local_hm(schedule, float(g.get('until_epoch')))}. Nothing was changed. "
+                    "To end it (its recording is kept) and start the show: \"box2-stream show start --end-rehearsal\".")
+        before = box2_authority.resolve_mode(st, now_utc, schedule, policy, tk_forced)
+        already = (before.mode in box2_authority.PUBLIC_MODES and before.reason == "nightly_live_window"
+                   and str(st.get("desired")) == "on" and not st.get("private") and g is None)
+        if already:
+            note = "START SHOW: the schedule already has the stage on air (no change)."
+        else:
+            if str(st.get("desired")) == "test":
+                update_state(self.paths, desired="on")
+            self.set_view("auto", audit_as="show_start")
+            note = "START SHOW: back on the nightly schedule; the public stage is requested."
+        after = box2_authority.resolve_mode(read_state(self.paths), now_utc, schedule, policy, tk_forced)
+        if after.mode not in box2_authority.PUBLIC_MODES:
+            self._audit_show("show_start_result", verified=False, reason=after.reason)
+            return f"{note} NOT STARTED: the authority decides {after.mode.value} ({after.reason})."
+        if not verify:
+            return note + " Not verified yet: watch the Show card or run \"box2-stream show status\", and check Twitch."
+        res = self.verify_on_air(sleep=sleep)
+        self._audit_show("show_start_result", verified=res["verified"], problems=res["problems"],
+                         already=already)
+        if res["verified"]:
+            return (f"{note} VERIFIED on this device: stage view on air, stream live, encoder advancing. "
+                    "Confirm on Twitch from a phone that is not on this network.")
+        return (f"{note} NOT VERIFIED within {self.show_deadline_s():.0f} s: " + "; ".join(res["problems"]) +
+                ". The stream keeps trying. For a neutral card with house audio: \"box2-stream show hold\".")
+
+    def show_hold(self, verify: bool = True, sleep: Optional[Callable[[float], None]] = None) -> str:
+        """SAFE HOLD: the private house card with house audio; no room camera or microphone. Never ends on a
+        timer. Ends a private rehearsal first (its recording is kept)."""
+        msg = self.set_view("private", audit_as="show_hold")
+        if not verify:
+            return "SAFE HOLD: " + msg
+        res = self.verify_on_air(sleep=sleep, want_public=False, deadline_s=min(15.0, self.show_deadline_s()))
+        self._audit_show("show_hold_result", verified=res["verified"])
+        return "SAFE HOLD: " + msg + (" VERIFIED: the stream reports the private house card." if res["verified"]
+                                      else " NOT VERIFIED: " + "; ".join(res["problems"]) +
+                                      ". If in doubt, stop the stream: \"box2-stream off\".")
+
+    def show_end(self) -> str:
+        """END the show: standby (wall sign) until the next scheduled show."""
+        return "END: " + self.set_view("standby", audit_as="show_end")
+
     # ----- status --------------------------------------------------------------------------------
     def status(self, create_store: bool = True) -> Dict[str, Any]:
         """Everything the console and ``mode`` show. ``create_store=False`` never creates the sessions
@@ -544,6 +731,7 @@ class Control:
             "disk_free_gb": round(disk_free_gb(sdir), 1), "sessions_dir": str(sdir),
             "now_local": box2_sessions.local_time(now),
             "program": self.program_summary(),
+            "show": self.show_preflight(st),
         }
 
     # ----- programming profiles (Issue #11 Oration) -----------------------------------------------

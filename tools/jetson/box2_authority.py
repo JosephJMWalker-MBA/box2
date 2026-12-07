@@ -374,6 +374,19 @@ def is_private_rehearsal_state(state: Mapping[str, Any]) -> bool:
     return state.get("private_rehearsal") is not None
 
 
+def standby_released(state: Mapping[str, Any], now_utc: datetime) -> bool:
+    """Issue #14: a house standby written with ``view_until`` (the next scheduled start) ends at that instant,
+    and the schedule decides again. A standby without a bound, or with an unreadable one, holds (fail closed).
+    Private, private rehearsal and the ticker privacy flag are checked before this and never end on it."""
+    until = state.get("view_until")
+    if until is None or isinstance(until, bool):
+        return False
+    try:
+        return _as_utc(now_utc).timestamp() >= float(until)
+    except (TypeError, ValueError):
+        return False
+
+
 def is_private_state(state: Mapping[str, Any]) -> bool:
     """True when the operator put the service in PRIVATE.
 
@@ -424,7 +437,7 @@ def resolve_mode(
         return ModeDecision(OperatingMode.PRIVATE, "operator_private", "operator")
     if ticker_privacy_forced:
         return ModeDecision(OperatingMode.STANDBY, "ticker_privacy_mode", "owner_programming")
-    if view in STANDBY_VIEWS:
+    if view in STANDBY_VIEWS and not standby_released(state, now_utc):
         return ModeDecision(OperatingMode.STANDBY, "operator_standby", "owner_programming")
 
     until = state.get("view_until")
