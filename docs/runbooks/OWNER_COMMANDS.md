@@ -65,6 +65,7 @@ echo "alias box2-stream='python3 ~/box2-stream/box2_stream.py'" >> ~/.bashrc && 
 | prepare a reading, talk or news program | `box2-stream profile select scripture` (`PROGRAMMING_PROFILES.md`) |
 | compare a recording with the text you read | `box2-stream reading ID feedback` (`PROGRAMMING_PROFILES.md`) |
 | see or steer what runs between shows (layouts, ChessHeat) | `box2-stream layout status` (`ADAPTIVE_LAYOUTS.md`) |
+| check that tonight's show will start, or start it yourself | `box2-stream show status` (`SHOW_START.md`) |
 
 `ID` is a session id such as `20261205-214501-pr-3f9a`. Instead of the full id you can type any part of
 it that matches only one session (`3f9a`), or `last` for the newest session with something recorded in it.
