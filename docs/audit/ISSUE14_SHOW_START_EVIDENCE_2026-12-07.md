@@ -136,5 +136,6 @@ The fix does **not** need the Issue #11 work. Deploying this branch instead woul
 |---|---|---|
 | Deployed suite + fix (`ab97b31` + hotfix `c74ccbb`) | `python3 tools/ci/run_tests.py` in a worktree of `c74ccbb` | PASS: ran=307 failures=0 errors=0 skipped=0. `GatewayShowTests` has nothing to check there (no gateway at `ab97b31`) and passes without assertions; it runs for real on the branch. |
 | Branch suite + fix (`4d169a8` tree) | `python3 tools/ci/run_tests.py` | PASS: ran=703 failures=0 errors=0 skipped=0 |
+| CI (ubuntu, Python 3.12, PHP 8.3, ffmpeg) on `4d169a8` | GitHub Actions run 47738676610 | PASS: ran=703 failures=0 errors=0 skipped=0 disallowed_skips=0 |
 | Compile and shell syntax | `python3 -m compileall -q tools stage_director`, `bash -n` on every `*.sh` | PASS |
 | Countdown card fits (1280x720 card 382x142) | offline render (image above) | PASS |
