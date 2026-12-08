@@ -223,7 +223,14 @@ class BenchToolTests(unittest.TestCase):
         self.assertGreater(report["speed"], 0.97, report)
         self.assertGreater(report["frame_clock"].get("repeated", 0), 0, report)
         self.assertEqual(report["frame_clock"].get("resets", 0), 0, report)
-        self.assertEqual(report["output"]["gap_runs"], 0, report)
+        # The P1 failure: the backed-up mixer let the microphone queue overflow and threw speech away (the
+        # deployed loop: 181-377 chunks discarded, 11-31 gaps in the output). None may be discarded here.
+        self.assertEqual(report["mic_chunks_dropped"], 0, report)
+        # The bench's synthetic microphone is a Python thread; on a shared 2-CPU runner it was once late by
+        # one 50 ms chunk (GitHub Actions run 48153948574: one underrun, one 40 ms gap in 28 s, nothing
+        # discarded). Allow that single chunk of scheduling jitter, never a second gap or a longer one.
+        self.assertLessEqual(report["output"]["gap_runs"], 1, report)
+        self.assertLessEqual(report["output"]["gap_windows_10ms"], 6, report)
 
 
 if __name__ == "__main__":
