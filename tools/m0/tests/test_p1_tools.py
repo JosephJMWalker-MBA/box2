@@ -117,6 +117,36 @@ class MediaAnalysisTests(unittest.TestCase):
         self.assertEqual(res["video"]["timestamp_gaps"], 1, res["video"])
         self.assertAlmostEqual(res["video"]["longest_gap_s"], 1.0, delta=0.1)
         self.assertEqual(res["decode"]["decode_error_lines"], 0)
+        # A viewer sees the last picture held through the 1 s hole: it counts as a freeze as well.
+        self.assertEqual(res["picture"]["freezes"], 1, res["picture"])
+
+    def test_repeated_and_frozen_pictures_behind_perfect_timestamps(self):
+        tmp = Path(tempfile.mkdtemp(prefix="box2-p1pic-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        # Sensor noise strong enough to survive encoding (an encoder that smooths a still scene's noise away
+        # makes it read as repeated: why the monitor asks for a look rather than failing on these).
+        enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-pix_fmt", "yuv420p", "-f", "mpegts"]
+        cam = "color=c=0x404040:s=320x180:r={r}:d=6,noise=alls=12:allf=t"
+        # Live camera: every frame a new picture.
+        live = tmp / "live.ts"
+        ffmpeg("-f", "lavfi", "-i", cam.format(r=15), *enc, str(live))
+        # The camera delivers 7.5 pictures a second into a 15 fps broadcast: every picture is sent twice.
+        half = tmp / "half.ts"
+        ffmpeg("-f", "lavfi", "-i", cam.format(r=7.5) + ",fps=15", *enc, str(half))
+        # The picture stops for 2 s while frames keep coming at the full rate (what a stalled camera leaves).
+        frozen = tmp / "frozen.ts"
+        ffmpeg("-f", "lavfi", "-i", cam.format(r=15) + ",select='not(between(t\\,2\\,4))',fps=15", *enc, str(frozen))
+        p = cap.picture_changes(live)
+        self.assertLess(p["repeat_fraction"], 0.05, p)
+        self.assertEqual(p["freezes"], 0)
+        p = cap.picture_changes(half)
+        self.assertAlmostEqual(p["repeat_fraction"], 0.5, delta=0.05)
+        self.assertLess(p["worst_window"]["picture_fraction"], 0.6)
+        res = cap.analyse_file(frozen)
+        self.assertEqual(res["video"]["timestamp_gaps"], 0, res["video"])  # timestamps alone see nothing
+        self.assertEqual(res["picture"]["freezes"], 1, res["picture"])
+        self.assertAlmostEqual(res["picture"]["longest_freeze_s"], 2.0, delta=0.3)
+        self.assertAlmostEqual(res["picture"]["first_freezes"][0]["at_s"], 2.0, delta=0.3)
 
 
 class CaptureTests(unittest.TestCase):
@@ -200,21 +230,46 @@ class CaptureTests(unittest.TestCase):
             self.run_capture()
 
 
-def fixed_samples(hours=5.0, every=10.0, speed=0.99995, drops_per_hour=0, since="2026-12-08 21:00:00"):
-    """Status samples as the fixed program writes them. On a fixed clock media keeps pace with the wall
-    exactly, so 0.99995 (about 1 s over five hours) stands for measurement noise."""
-    out, media = [], 0.0
+ON_AIR = {"room_video": True, "room_audio": True, "asr": False, "face_tracking": True, "local_recording": True}
+PRIVATE = {"room_video": False, "room_audio": False, "asr": False, "face_tracking": False, "local_recording": True}
+RENDER = {"fps": 15.0, "size": "1920x1080", "high_res_ingest": True}
+
+
+def fixed_samples(hours=5.0, every=10.0, speed=0.99995, drops_per_hour=0, since="2026-12-08 21:00:00",
+                  repeats_per_s=0.15, spike=None, restart_at_s=None, private_s=0.0, private_flags=None,
+                  room_audio=True):
+    """Status samples as the fixed program writes them: 15 frames a second sent, a few of them repeats. On a
+    fixed clock media keeps pace with the wall exactly, so 0.99995 (about 1 s over five hours) stands for
+    measurement noise. ``spike`` = (from_s, to_s, repeats_per_s) is a stretch where rendering falls behind
+    and the clock fills with repeats; ``restart_at_s`` starts a new encoder run (counters from zero);
+    the first ``private_s`` seconds are in private mode."""
+    out = []
     n = int(hours * 3600 / every) + 1
     for i in range(n):
         t = i * every
-        media = t * speed
-        out.append({"t": 1.8e9 + t, "mono": 100.0 + t, "state": "live", "since": since, "restarts": 0,
+        base, run_since, restarts = 0.0, since, 0
+        if restart_at_s is not None and t >= restart_at_s:
+            base, run_since, restarts = restart_at_s, "2026-12-09 00:30:00", 1
+        rt = t - base
+        media = rt * speed
+        reps = rt * repeats_per_s
+        if spike:
+            a, b, r = spike
+            reps += max(0.0, min(rt, b - base) - max(0.0, a - base)) * (r - repeats_per_s) if rt > a - base else 0.0
+        private = t < private_s
+        flags = (private_flags or PRIVATE) if private else (ON_AIR if room_audio else dict(ON_AIR, room_audio=False))
+        out.append({"t": 1.8e9 + t, "mono": 100.0 + t, "state": "live", "since": run_since, "restarts": restarts,
+                    "mode": "private" if private else "public_stage", "view": "private" if private else "auto",
                     "out_time": f"{int(media // 3600):02d}:{int(media % 3600 // 60):02d}:{media % 60:09.6f}",
-                    "speed_60s": speed, "framed": i % 7 == 0,
-                    "frame_clock": {"rendered": int(t * 15), "repeated": int(t * 0.15), "resets": 0,
-                                    "overruns": int(t * 0.1), "worst_render_ms": 140.0},
-                    "audio_health": {"samples_written": int(t * 48000), "mic_chunks_dropped": int(t / 3600 * drops_per_hour),
-                                     "mic_underruns": 0, "mixer_resyncs": 0, "av_writer_offset_ms": 20 + i % 5}})
+                    "speed_60s": speed, "framed": i % 7 == 0, "render": RENDER, "authorities": flags,
+                    "signal": {"mic_verified": bool(flags["room_audio"]), "av_drift_ms": 50.0},
+                    "bitrate": "4480.1kbits/s",
+                    "frame_clock": {"rendered": int(rt * 15 - reps), "repeated": int(reps), "resets": 0,
+                                    "overruns": int(rt * 0.1), "worst_render_ms": 140.0},
+                    "audio_health": {"samples_written": int(rt * 48000),
+                                     "mic_chunks_dropped": int(rt / 3600 * drops_per_hour),
+                                     "mic_underruns": 0, "mixer_resyncs": 0, "write_stalls": 0, "write_stall_s": 0.0,
+                                     "av_writer_offset_ms": 20 + i % 5}})
     return out
 
 
@@ -222,20 +277,43 @@ def strip_counters(samples):
     return [{k: v for k, v in s.items() if k not in ("frame_clock", "audio_health", "speed_60s")} for s in samples]
 
 
-SYSTEM = [{"temps": {"cpu": 61.0, "gpu": 58.5}}]
-RING = [{"file": "seg_1.ts", "audio": {"dropouts": 0}}]
+def fixed_system(hours=5.0, every=60.0, rss_growth_mb=0.0, hottest=61.0):
+    n = int(hours * 3600 / every) + 1
+    return [{"t": 1.8e9 + i * every, "mono": 100.0 + i * every, "temps": {"cpu": hottest, "gpu": 58.5},
+             "mem_available_mb": 3100.0, "mem_total_mb": 7620.0, "cpu_pct": 55.0, "box2_cpu_pct": 180.0,
+             "ffmpeg_cpu_pct": 120.0, "gpu_pct": 30.0, "cpu_clock_ratio": 1.0,
+             "box2_rss_mb": 900.0 + rss_growth_mb * i / max(1, n - 1), "ffmpeg_rss_mb": 310.0}
+            for i in range(n)]
+
+
+def ring_entry(name="seg_1.ts", room_video=True, repeat_fraction=0.004, freezes=0, dropouts=0):
+    return {"file": name, "room_video": room_video, "audio": {"dropouts": dropouts},
+            "video": {"timestamp_gaps": 0}, "decode": {"decode_error_lines": 0},
+            "picture": {"frames": 225, "pictures": round(225 * (1 - repeat_fraction)),
+                        "repeat_fraction": repeat_fraction, "freezes": freezes,
+                        "longest_freeze_s": 2.5 if freezes else 0.0}}
+
+
+SYSTEM = fixed_system()
+RING = [ring_entry(f"seg_{i}.ts") for i in range(30)]
+WATCHDOG_LINE = ("2026-12-08T23:10:04-0500 jetson box2-stream[812]: problem: no new video for 20 s (encoder input "
+                 "blocked 23 s: FFmpeg is not reading (its output or the encoder stalled)); restarting (retrying in 6 s)")
 
 
 class EnduranceJudgeTests(unittest.TestCase):
     def test_a_clean_five_hours_with_the_fix_passes(self):
         res = mon.judge(fixed_samples(), [], RING, SYSTEM, 5.0)
         self.assertEqual(res["verdict"], "PASS", json.dumps(res["criteria"], indent=1))
+        for key in ("pacing", "audio", "picture", "watchdog", "continuity", "resources"):
+            self.assertEqual(res["sections"][key]["verdict"], "PASS", key)
+        self.assertEqual(res["criteria"]["private_mode_isolated"]["result"], "INFO")  # not exercised; smoke does
+        self.assertEqual(res["criteria"]["worst_minute_pictures"]["value"]["nominal_fps"], 15.0)
 
     def test_the_december_speed_fails(self):
         # 0.985 of real time: about 270 s behind after five hours.
         res = mon.judge(strip_counters(fixed_samples(speed=0.985)), [], RING, SYSTEM, 5.0)
         self.assertEqual(res["verdict"], "FAIL")
-        self.assertEqual(res["criteria"]["speed_every_window"]["result"], "FAIL")
+        self.assertEqual(res["sections"]["pacing"]["verdict"], "FAIL")
         self.assertEqual(res["criteria"]["speed_every_window"]["value"]["window_s"], 600)
         self.assertEqual(res["criteria"]["media_deficit"]["result"], "FAIL")
         self.assertGreater(res["criteria"]["media_deficit"]["value"], 250)
@@ -244,6 +322,7 @@ class EnduranceJudgeTests(unittest.TestCase):
         res = mon.judge(strip_counters(fixed_samples()), [], RING, SYSTEM, 5.0)
         self.assertEqual(res["verdict"], "INCOMPLETE")
         self.assertEqual(res["criteria"]["mic_drops"]["result"], "NOT MEASURED")
+        self.assertEqual(res["criteria"]["repeat_fraction"]["result"], "NOT MEASURED")
 
     def test_a_slow_drift_with_the_fix_still_fails(self):
         # 0.9995 looks like real time in any one minute, yet loses 9 s over five hours.
@@ -251,7 +330,54 @@ class EnduranceJudgeTests(unittest.TestCase):
         self.assertEqual(res["criteria"]["speed_every_window"]["result"], "PASS")
         self.assertEqual(res["criteria"]["media_deficit"]["result"], "FAIL")
 
-    def test_short_runs_restarts_drops_and_watchdog_fail(self):
+    def test_repeats_cannot_hide_a_slow_picture(self):
+        # Real time is held (speed 1.0), but for two minutes a third of the frames sent are repeats: only
+        # 10 new pictures a second. Over five hours repeats stay near 1 %, so only the per-minute check sees it.
+        res = mon.judge(fixed_samples(spike=(3600, 3720, 5.0)), [], RING, SYSTEM, 5.0)
+        self.assertEqual(res["sections"]["pacing"]["verdict"], "PASS")
+        self.assertEqual(res["criteria"]["repeat_fraction"]["result"], "PASS")
+        worst = res["criteria"]["worst_minute_pictures"]
+        self.assertEqual(worst["result"], "FAIL", worst)
+        self.assertAlmostEqual(worst["value"]["pictures_per_s"], 10.0, delta=0.6)
+        self.assertEqual(res["sections"]["picture"]["verdict"], "FAIL")
+        # Sustained: 2 repeats a second all night fails the run-wide limit too.
+        res = mon.judge(fixed_samples(repeats_per_s=2.0), [], RING, SYSTEM, 5.0)
+        self.assertEqual(res["criteria"]["repeat_fraction"]["result"], "FAIL")
+
+    def test_the_recording_flags_a_slow_or_frozen_camera_for_review(self):
+        ring = RING[:-2] + [ring_entry("seg_slow.ts", repeat_fraction=0.5), ring_entry("seg_frz.ts", freezes=1)]
+        res = mon.judge(fixed_samples(), [], ring, SYSTEM, 5.0)
+        self.assertEqual(res["criteria"]["ring_picture_repeats"]["result"], "REVIEW")
+        self.assertEqual(res["criteria"]["ring_picture_repeats"]["value"]["lowest_segment"], "seg_slow.ts")
+        self.assertEqual(res["criteria"]["ring_freezes"]["result"], "REVIEW")
+        self.assertEqual(res["verdict"], "INCOMPLETE")  # a person must look before it can pass
+        # The same segments while house programming is on air (a still slide) are not judged.
+        quiet = RING + [ring_entry("seg_slide.ts", room_video=False, repeat_fraction=0.97, freezes=1)]
+        self.assertEqual(mon.judge(fixed_samples(), [], quiet, SYSTEM, 5.0)["verdict"], "PASS")
+
+    def test_watchdog_stalls_are_judged_apart_from_the_repaired_pacing(self):
+        s = fixed_samples(restart_at_s=7800)
+        res = mon.judge(s, [WATCHDOG_LINE], RING, SYSTEM, 5.0)
+        self.assertEqual(res["sections"]["pacing"]["verdict"], "PASS")
+        self.assertEqual(res["sections"]["audio"]["verdict"], "PASS")  # counters restart with the encoder
+        self.assertEqual(res["sections"]["watchdog"]["verdict"], "FAIL")
+        wd = res["criteria"]["watchdog_stalls"]["value"]
+        self.assertEqual(wd["count"], 1)
+        self.assertIn("encoder input blocked", list(wd["by_cause"])[0])
+        self.assertNotIn("jetson", json.dumps(wd))
+        self.assertEqual(res["criteria"]["no_restarts"]["result"], "FAIL")
+        self.assertIn("not a repair", res["criteria"]["watchdog_stalls"]["required"])
+
+    def test_a_scheduled_vod_rollover_is_not_a_restart(self):
+        s = fixed_samples()
+        for x in s[900:]:
+            x["since"] = "2026-12-09 00:00:07"
+        line = "2026-12-09T00:00:00-0500 jetson box2-stream[812]: Scheduled 3-hour VOD rollover at 12:00 AM"
+        res = mon.judge(s, [line], RING, SYSTEM, 5.0)
+        self.assertEqual(res["criteria"]["no_restarts"]["result"], "PASS")
+        self.assertEqual(res["criteria"]["watchdog_stalls"]["result"], "PASS")
+
+    def test_short_runs_restarts_drops_and_ring_holes_fail(self):
         res = mon.judge(fixed_samples(hours=4.0), [], RING, SYSTEM, 5.0)
         self.assertEqual(res["criteria"]["duration"]["result"], "FAIL")
         s = fixed_samples()
@@ -260,19 +386,74 @@ class EnduranceJudgeTests(unittest.TestCase):
         self.assertEqual(mon.judge(s, [], RING, SYSTEM, 5.0)["criteria"]["no_restarts"]["result"], "FAIL")
         res = mon.judge(fixed_samples(drops_per_hour=200), [], RING, SYSTEM, 5.0)
         self.assertEqual(res["criteria"]["mic_drops"]["result"], "FAIL")
-        res = mon.judge(fixed_samples(), ["... no new video for 20s; restarting"], RING, SYSTEM, 5.0)
-        self.assertEqual(res["criteria"]["no_watchdog"]["result"], "FAIL")
-        res = mon.judge(fixed_samples(), [], [{"audio": {"dropouts": 3}}], SYSTEM, 5.0)
+        self.assertEqual(res["sections"]["audio"]["verdict"], "FAIL")
+        res = mon.judge(fixed_samples(), [], [ring_entry(dropouts=3)], SYSTEM, 5.0)
         self.assertEqual(res["criteria"]["ring_audio_clean"]["result"], "FAIL")
+
+    def test_microphone_is_judged_only_while_room_audio_is_on_air(self):
+        res = mon.judge(fixed_samples(room_audio=False), [], RING, SYSTEM, 5.0)
+        self.assertEqual(res["criteria"]["mic_drops"]["result"], "NOT MEASURED")
+        self.assertIn("never on air", res["criteria"]["mic_drops"]["value"])
+
+    def test_resources(self):
+        res = mon.judge(fixed_samples(), [], RING, fixed_system(rss_growth_mb=600, hottest=86.0), 5.0)
+        self.assertEqual(res["criteria"]["memory_growth"]["result"], "FAIL")
+        self.assertEqual(res["criteria"]["temperature"]["result"], "FAIL")
+        self.assertEqual(res["criteria"]["cpu"]["result"], "INFO")
+        low = fixed_system()
+        low[100]["mem_available_mb"] = 300.0
+        self.assertEqual(mon.judge(fixed_samples(), [], RING, low, 5.0)["criteria"]["memory_headroom"]["result"], "FAIL")
+
+    def test_smoke_private_mode_isolation(self):
+        ok = mon.judge(fixed_samples(hours=0.25, private_s=180), [], RING[:3], fixed_system(0.25, 10), 0.25,
+                       kind="smoke", expect_commit="5e74895", commit="5e748955cfe61cf96d85abe5da11cd3367fa49af")
+        self.assertEqual(ok["verdict"], "PASS", json.dumps(ok["criteria"], indent=1))
+        self.assertEqual(ok["criteria"]["memory_growth"]["result"], "INFO")
+        leak = fixed_samples(hours=0.25, private_s=180, private_flags=dict(PRIVATE, room_audio=True))
+        res = mon.judge(leak, [], RING[:3], fixed_system(0.25, 10), 0.25, kind="smoke")
+        self.assertEqual(res["criteria"]["private_mode_isolated"]["result"], "FAIL")
+        none = mon.judge(fixed_samples(hours=0.25), [], RING[:3], fixed_system(0.25, 10), 0.25, kind="smoke")
+        self.assertEqual(none["criteria"]["private_mode_isolated"]["result"], "NOT MEASURED")
+        wrong = mon.judge(fixed_samples(hours=0.25, private_s=180), [], RING[:3], fixed_system(0.25, 10), 0.25,
+                          kind="smoke", expect_commit="5e74895", commit="ab97b31aaaa")
+        self.assertEqual(wrong["criteria"]["installed_revision"]["result"], "FAIL")
+
+    def test_journal_classification(self):
+        lines = [WATCHDOG_LINE,
+                 "2026-12-08T23:40:00-0500 h box2-stream[1]: problem: no new video for 20 s (renderer wrote no "
+                 "frame for 21 s); restarting (retrying in 6 s)",
+                 "2026-12-08T23:50:00-0500 h box2-stream[1]: problem: no new video for 20 s; restarting",
+                 "2026-12-08T23:55:00-0500 h box2-stream[1]: problem: ffmpeg exited: Conversion failed! (retrying)",
+                 "2026-12-08T23:56:00-0500 h box2-stream[1]: problem: NVR not found at 192.168.1.20"]
+        j = mon.classify_journal(lines)
+        self.assertEqual(len(j["watchdog"]), 3)
+        self.assertEqual(sorted(j["watchdog_classes"].values()), [1, 1, 1])
+        self.assertEqual(len(j["encoder_exits"]), 1)
+        self.assertNotIn("192.168.1.20", json.dumps(j))
 
     def test_report_from_a_saved_folder(self):
         tmp = Path(tempfile.mkdtemp(prefix="box2-p1end-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         (tmp / "samples.jsonl").write_text("".join(json.dumps(s) + "\n" for s in fixed_samples()))
-        (tmp / "ring.jsonl").write_text(json.dumps(RING[0]) + "\n")
-        (tmp / "system.jsonl").write_text(json.dumps(SYSTEM[0]) + "\n")
+        (tmp / "ring.jsonl").write_text("".join(json.dumps(r) + "\n" for r in RING))
+        (tmp / "system.jsonl").write_text("".join(json.dumps(r) + "\n" for r in SYSTEM))
         self.assertEqual(mon.report(tmp, 5.0), 0)
-        self.assertTrue((tmp / "report.md").read_text().startswith("# P1 endurance: PASS"))
+        md = (tmp / "report.md").read_text()
+        self.assertTrue(md.startswith("# P1 endurance: PASS"))
+        self.assertIn("## 20-second watchdog stalls (UNRESOLVED", md)
+        self.assertLess(md.index("## Frame pacing"), md.index("## 20-second watchdog"))
+
+    def test_system_sampler_reads_the_service_and_its_children(self):
+        sampler = mon.SystemSampler(pid_getter=os.getpid)
+        child = subprocess.Popen(["sleep", "5"])
+        self.addCleanup(child.kill)
+        first = sampler()
+        sum(i * i for i in range(300000))
+        second = sampler()
+        self.assertGreater(first["box2_rss_mb"], 1.0)
+        self.assertIn("box2_cpu_pct", second)
+        self.assertIn("cpu_pct", second)
+        self.assertEqual(second["ffmpeg_procs"], 0)  # only FFmpeg children count, and no command line is read
 
     def test_monitor_run_is_read_only_and_redacts_samples(self):
         tmp = Path(tempfile.mkdtemp(prefix="box2-p1run-"))
@@ -281,15 +462,52 @@ class EnduranceJudgeTests(unittest.TestCase):
         home.mkdir()
         (home / "config.json").write_text(json.dumps({"clip_dir": str(tmp / "clips"), "twitch_key": SECRET_KEY}))
         (home / "status.json").write_text(json.dumps({"state": "live", "since": "s", "out_time": "00:00:01.000000",
-                                                      "ptz": {"ip": "192.168.1.30", "preset": 3}}))
+                                                      "ptz": {"ip": "192.168.1.30", "preset": 3},
+                                                      "nvr_ip": "192.168.1.30"}))
+        (home / "INSTALLED_FROM.txt").write_text("# Installed 20261209T150000Z from 5e748955cfe61cf96d85abe5da11cd3367fa49af\n")
         before = tree_digest(home)
         args = argparse.Namespace(box2_home=str(home), out=str(tmp / "out"), hours=0.0006, every_s=0.5,
-                                  ring_every_s=600.0)
+                                  ring_every_s=600.0, expect_commit="5e74895",
+                                  system_sampler=mon.SystemSampler(pid_getter=lambda: None))
         self.assertEqual(mon.run(args), 1)  # far too short: never a PASS
         self.assertEqual(tree_digest(home), before)
         samples = (tmp / "out" / "samples.jsonl").read_text()
         self.assertNotIn("192.168.1.30", samples)
         self.assertIn('"preset": 3', samples)
+        report = json.loads((tmp / "out" / "report.json").read_text())
+        self.assertEqual(report["criteria"]["installed_revision"]["result"], "PASS")
+        self.assertEqual(oct((tmp / "out").stat().st_mode & 0o777), "0o700")
+
+    def test_smoke_and_status_commands(self):
+        tmp = Path(tempfile.mkdtemp(prefix="box2-p1smoke-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home = tmp / "home"
+        home.mkdir()
+        (home / "config.json").write_text(json.dumps({"clip_dir": str(tmp / "clips"), "nvr_password": NVR_PASS}))
+        (home / "status.json").write_text(json.dumps({
+            "state": "live", "since": "s", "out_time": "00:00:01.000000", "nvr_ip": "192.168.1.30",
+            "operating_mode": "standby", "frame_clock": {"rendered": 10, "repeated": 1},
+            "last_error": f"rtmp://live.twitch.tv/app/{SECRET_KEY}"}))
+        before = tree_digest(home)
+        args = argparse.Namespace(box2_home=str(home), out=str(tmp / "smoke"), minutes=0.02, every_s=0.5,
+                                  system_sampler=mon.SystemSampler(pid_getter=lambda: None), expect_commit="")
+        self.assertEqual(mon.smoke(args), 1)
+        self.assertIn("Audio/video sync", (tmp / "smoke" / "manual_checks.md").read_text())
+        self.assertTrue((tmp / "smoke" / "report.md").read_text().startswith("# P1 smoke test (automated part)"))
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(mon.main(["status", "--box2-home", str(home), "--json"]), 0)
+        rec = json.loads(buf.getvalue())
+        self.assertEqual(rec["status"]["mode"], "standby")
+        for secret in (SECRET_KEY, "192.168.1.30", NVR_PASS):
+            self.assertNotIn(secret, buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            mon.main(["status", "--box2-home", str(home)])
+        self.assertIn("repeated 1 (9.09 %)", buf.getvalue())
+        self.assertEqual(tree_digest(home), before)
 
 
 if __name__ == "__main__":

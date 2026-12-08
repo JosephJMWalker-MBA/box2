@@ -36,6 +36,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -230,6 +231,100 @@ def timing_from_pts(pts: List[float]) -> Dict[str, Any]:
             "first_gaps": [{"at_s": round(a, 2), "gap_s": round(g, 3)} for a, g in gaps[:20]]}
 
 
+FREEZE_NOISE = "-60dB"       # freezedetect: a picture that changes by less than this is the same picture
+FREEZE_MIN_S = 1.0
+# mpdecimate drops a frame only when no 8x8 block of it changed by more than about one grey level per pixel:
+# an exact repeat (encoded as skipped blocks) goes, a live camera picture with its sensor noise stays.
+REPEAT_FILTER = "mpdecimate=hi=64:lo=64:frac=0"
+_PTS_TIME = re.compile(r"pts_time:\s*(-?[0-9.]+)")
+_FREEZE = re.compile(r"lavfi\.freezedetect\.freeze_(start|duration|end):\s*(-?[0-9.]+)")
+
+
+def picture_changes(path: Path, max_seconds: Optional[float] = None, window_s: float = 60.0,
+                    timeout_s: float = 4 * 3600.0) -> Dict[str, Any]:
+    """Repeated and frozen pictures in the centre half of the frame, the camera's area (the ticker, clock and
+    logo sit at the edges and keep moving when the camera picture does not).
+
+    * repeats: frames identical to the one before (see REPEAT_FILTER). The P1 frame clock repeats the last
+      picture when rendering falls behind, and a camera that delivers fewer pictures than the broadcast rate
+      leaves repeats too: neither shows in the stream's speed, which stays at real time. A still, heavily
+      denoised scene can read as repeated, so a high value is a reason to look at the recording.
+    * freezes: the picture stays the same for FREEZE_MIN_S or longer.
+    """
+    vf = f"crop=iw/2:ih/2,showinfo,freezedetect=n={FREEZE_NOISE}:d={FREEZE_MIN_S},{REPEAT_FILTER},showinfo"
+    cmd = [_ffmpeg(), "-hide_banner", "-nostdin", "-loglevel", "info", "-i", str(path)]
+    if max_seconds:
+        cmd += ["-t", str(max_seconds)]
+    cmd += ["-map", "0:v:0", "-vf", vf, "-f", "null", "-"]
+    every: Dict[int, int] = {}
+    kept: Dict[int, int] = {}
+    first = last = None
+    freezes: List[Dict[str, float]] = []
+    open_freeze = None
+    deadline = time.monotonic() + timeout_s
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                text=True, errors="replace")
+    except OSError as exc:
+        return {"error": type(exc).__name__}
+    try:
+        for line in proc.stderr:
+            if time.monotonic() > deadline:
+                proc.kill()
+                return {"error": "TimeoutExpired"}
+            if "Parsed_showinfo_" in line:
+                m = _PTS_TIME.search(line)
+                if not m:
+                    continue
+                t = float(m.group(1))
+                first = t if first is None else first
+                last = t
+                bucket = int((t - first) // window_s)
+                into = every if "Parsed_showinfo_1 " in line else kept if "Parsed_showinfo_4 " in line else None
+                if into is not None:
+                    into[bucket] = into.get(bucket, 0) + 1
+                continue
+            m = _FREEZE.search(line)
+            if m:
+                key, value = m.group(1), float(m.group(2))
+                if key == "start":
+                    open_freeze = {"at_s": value}
+                elif key == "duration" and open_freeze is not None:
+                    open_freeze["length_s"] = value
+                elif key == "end" and open_freeze is not None:
+                    open_freeze.setdefault("length_s", value - open_freeze["at_s"])
+                    freezes.append(open_freeze)
+                    open_freeze = None
+        proc.wait(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        proc.stderr.close()
+    if open_freeze is not None and last is not None:  # still frozen when the recording ends
+        open_freeze["length_s"] = max(0.0, last - open_freeze["at_s"])
+        freezes.append(open_freeze)
+    for f in freezes:
+        f["at_s"] = round(f["at_s"] - (first or 0.0), 2)
+        f["length_s"] = round(f["length_s"], 2)
+    return picture_summary(every, kept, freezes, window_s)
+
+
+def picture_summary(every: Dict[int, int], kept: Dict[int, int], freezes: List[Dict[str, float]],
+                    window_s: float = 60.0) -> Dict[str, Any]:
+    frames, pictures = sum(every.values()), sum(kept.values())
+    if not frames:
+        return {"frames": 0}
+    windows = [(b, kept.get(b, 0) / n) for b, n in sorted(every.items()) if n >= 10]
+    worst = min(windows, key=lambda w: w[1]) if windows else None
+    return {"frames": frames, "pictures": pictures, "repeat_fraction": round(1.0 - pictures / frames, 4),
+            "windows": len(windows), "window_s": window_s,
+            "worst_window": {"at_s": worst[0] * window_s, "picture_fraction": round(worst[1], 4)} if worst else None,
+            "freezes": len(freezes), "frozen_s": round(sum(f["length_s"] for f in freezes), 2),
+            "longest_freeze_s": round(max((f["length_s"] for f in freezes), default=0.0), 2),
+            "first_freezes": freezes[:20]}
+
+
 def decode_errors(path: Path) -> Dict[str, Any]:
     try:
         res = subprocess.run([_ffmpeg(), "-hide_banner", "-nostdin", "-v", "error", "-i", str(path), "-f", "null",
@@ -265,6 +360,7 @@ def analyse_file(path: Path, deep: bool = True) -> Dict[str, Any]:
         res["audio"] = audio_dropouts(path)
         res["video"] = video_timing(path)
         res["decode"] = decode_errors(path)
+        res["picture"] = picture_changes(path)
     return res
 
 
