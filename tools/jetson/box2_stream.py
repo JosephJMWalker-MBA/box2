@@ -929,6 +929,9 @@ class BroadcastAudioMixer:
         # M2: room audio and ASR are acquired only while the current authorities grant them.
         self.authority_getter = authority_getter or (lambda: box2_authority.DENY_ALL)
         self.mic_open_count = 0
+        # Delivery health (P1): what a listener would hear as choppy audio.
+        self.audio_health = {"mic_chunks_dropped": 0, "mic_underruns": 0, "mixer_resyncs": 0,
+                             "write_stalls": 0, "write_stall_s": 0.0, "samples_written": 0}
         self._ignored_privacy_keys_logged = False
         # Off switches (default on). A dry run turns both off so it can never touch the production
         # Spotify Connect speaker, MPRIS players, the PipeWire DJ bus or the stage microphone.
@@ -1317,6 +1320,8 @@ class BroadcastAudioMixer:
                     fail_streak = 0
                     self._last_mic_chunk_mono = time.monotonic()
                     with self._mic_lock:
+                        if len(self._mic_queue) >= (self._mic_queue.maxlen or 1 << 30):
+                            self.audio_health["mic_chunks_dropped"] += 1  # the oldest chunk is discarded
                         self._mic_queue.append(buf)
             except Exception as exc:
                 log(f"Audio mixer mic reader warning: {scrub(str(exc), self.secrets)}")
@@ -1615,11 +1620,14 @@ class BroadcastAudioMixer:
                 next_tick += self.CHUNK_SEC
                 if now_mono - next_tick > 0.25:
                     next_tick = now_mono + self.CHUNK_SEC
+                    self.audio_health["mixer_resyncs"] += 1
 
                 self._poll_live_controls()
 
                 with self._mic_lock:
                     mic_raw = self._mic_queue.popleft() if self._mic_queue else None
+                if mic_raw is None and now_mono - self._last_mic_chunk_mono < 1.0:
+                    self.audio_health["mic_underruns"] += 1  # the microphone is live but its queue ran dry
                 if not self._room_audio_allowed():
                     mic_raw = None  # M2 belt and braces: never mix unauthorized room audio
 
@@ -1827,7 +1835,14 @@ class BroadcastAudioMixer:
                 )
 
                 try:
+                    w0 = time.monotonic()
                     os.write(self.write_fd, out_bytes)
+                    waited = time.monotonic() - w0
+                    self.audio_health["samples_written"] += len(out_bytes) // (2 * self.CHANNELS)
+                    if waited > self.CHUNK_SEC:
+                        # The encoder is not taking audio as fast as it is made (it waits for video or output).
+                        self.audio_health["write_stalls"] += 1
+                        self.audio_health["write_stall_s"] = round(self.audio_health["write_stall_s"] + waited, 3)
                 except OSError:
                     break
         finally:
@@ -1862,6 +1877,65 @@ class BroadcastAudioMixer:
 
 
 # ----- non-blocking primary camera capture -----
+class FrameClock:
+    """Absolute frame schedule for the broadcast render loop.
+
+    The loop used to sleep ``interval - elapsed`` after each frame. A frame that took longer than its slot,
+    and every oversleep, was lost for good: the encoder got fewer frames per second than its input rate
+    states, so the broadcast ran slower than real time, Twitch players drained their buffers, and the
+    real-time audio mixer backed up behind the video until the stage-microphone queue overflowed.
+
+    Each frame now has a deadline ``t0 + n * interval``. When the loop is a full slot or more behind, the
+    last picture is repeated (at most ``max_repeats`` at a time) until the schedule is met. A stall longer
+    than ``max_catchup_s`` restarts the schedule instead: the audio mixer skips such a stall as well, so
+    catching the video up would put sound and picture out of step.
+    """
+
+    def __init__(self, interval, max_catchup_s=1.0, max_repeats=4, clock=time.monotonic):
+        self.interval = float(interval)
+        self.max_catchup_s = float(max_catchup_s)
+        self.max_repeats = int(max_repeats)
+        self.clock = clock
+        self.next_due = None
+        self.rendered = 0
+        self.repeated = 0
+        self.resets = 0
+        self.overruns = 0
+        self.worst_render_ms = 0.0
+
+    def after_frame(self, render_s=0.0):
+        """Call after a rendered frame was written. Returns how many repeats of it to write now."""
+        now = self.clock()
+        self.rendered += 1
+        if render_s > self.interval:
+            self.overruns += 1
+        self.worst_render_ms = max(self.worst_render_ms, render_s * 1000.0)
+        if self.next_due is None:
+            self.next_due = now
+        self.next_due += self.interval
+        behind = now - self.next_due
+        if behind > self.max_catchup_s:
+            self.resets += 1
+            self.next_due = now
+            return 0
+        if behind < self.interval:
+            return 0
+        repeats = min(self.max_repeats, int(behind // self.interval))
+        self.next_due += repeats * self.interval
+        self.repeated += repeats
+        return repeats
+
+    def sleep_s(self):
+        """Seconds to wait before rendering the next frame (0 when it is already due)."""
+        if self.next_due is None:
+            return 0.0
+        return max(0.0, self.next_due - self.clock())
+
+    def snapshot(self):
+        return {"rendered": self.rendered, "repeated": self.repeated, "resets": self.resets,
+                "overruns": self.overruns, "worst_render_ms": round(self.worst_render_ms, 1)}
+
+
 class PrimaryCameraReader:
     """Dedicated background reader for NVR Channel 0 so DirectorStream never blocks on TCP stalls."""
 
@@ -3499,6 +3573,9 @@ class DirectorStream:
         self.target = target
         self.started = time.monotonic()
         self.last_progress = self.started
+        # P1: for the watchdog's journal line, which side stopped (see stall_detail).
+        self.write_blocked_since = None
+        self.last_write_done = self.started
         self.stage_preset_id = int(cfg.get("stage_resting_preset_id", 16))
         self.privacy_preset_id = int(cfg.get("privacy_preset_id", 17))
         self.show_start_hour = int(cfg.get("show_start_hour", 21))
@@ -4620,6 +4697,11 @@ class DirectorStream:
 
     def run_worker(self):
         frame_interval = 1.0 / max(1.0, float(self.fps))
+        frame_clock = FrameClock(frame_interval)
+        # P1: the render path decides the per-frame load (high-res ingest: 4K decode, 1080p at 15 fps).
+        self.stats['render'] = {'fps': float(self.fps), 'size': f'{self.out_w}x{self.out_h}',
+                                'high_res_ingest': bool(getattr(self, '_high_res_ingest', False))}
+        self.frame_clock = frame_clock
         proposal = None
 
         try:
@@ -4968,14 +5050,24 @@ class DirectorStream:
                     }
 
                 try:
-                    self.proc.stdin.write(rendered.tobytes())
+                    payload = rendered.tobytes()
+                    self.write_blocked_since = time.monotonic()
+                    self.proc.stdin.write(payload)
+                    # P1: keep the encoder's clock on the wall clock; repeat the picture after a slow frame.
+                    for _ in range(frame_clock.after_frame(time.monotonic() - loop_start)):
+                        self.proc.stdin.write(payload)
                     self.proc.stdin.flush()
-                    self.last_progress = time.monotonic()
+                    self.write_blocked_since = None
+                    self.last_write_done = self.last_progress = time.monotonic()
                 except (BrokenPipeError, OSError, ValueError):
                     break
+                self.stats['frame_clock'] = frame_clock.snapshot()
+                health = dict(self.audio_mixer.audio_health)
+                video_s = (frame_clock.rendered + frame_clock.repeated) * frame_interval
+                health['av_writer_offset_ms'] = round((health['samples_written'] / 48000.0 - video_s) * 1000.0)
+                self.stats['audio_health'] = health
 
-                elapsed = time.monotonic() - loop_start
-                sleep_needed = frame_interval - elapsed
+                sleep_needed = frame_clock.sleep_s()
                 if sleep_needed > 0.002:
                     time.sleep(sleep_needed)
         finally:
@@ -5006,8 +5098,28 @@ class DirectorStream:
                     self.stats['fps'] = float(value or 0)
                 elif key in ('bitrate', 'out_time'):
                     self.stats[key] = value
+                    if key == 'out_time':
+                        self._note_speed(value)
             except Exception:
                 pass
+
+    def _note_speed(self, out_time, now_mono=None):
+        """Encoded media seconds per wall second over the last minute (1.00 = real time)."""
+        try:
+            h, m, s = str(out_time).split(':')
+            media_s = int(h) * 3600 + int(m) * 60 + float(s)
+        except ValueError:
+            return
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        win = getattr(self, '_speed_window', None)
+        if win is None:
+            win = self._speed_window = collections.deque()
+        win.append((now_mono, media_s))
+        while len(win) > 2 and now_mono - win[0][0] > 60.0:
+            win.popleft()
+        span = win[-1][0] - win[0][0]
+        if span >= 10.0:
+            self.stats['speed_60s'] = round((win[-1][1] - win[0][1]) / span, 4)
 
     def read_errors(self):
         while not self._stop_event.is_set():
@@ -5027,6 +5139,15 @@ class DirectorStream:
         if time.monotonic() - self.started < 30.0:
             return False
         return time.monotonic() - self.last_progress > STALL_SECONDS
+
+    def stall_detail(self):
+        """P1: which side stopped. A frame write that never returns means FFmpeg stopped reading (its
+        Twitch output or the encoder is blocked); no write at all means the renderer itself hung."""
+        now = time.monotonic()
+        if self.write_blocked_since is not None:
+            return (f"encoder input blocked {now - self.write_blocked_since:.0f} s: FFmpeg is not reading "
+                    "(its output or the encoder stalled)")
+        return f"renderer wrote no frame for {now - self.last_write_done:.0f} s"
 
     def stop(self):
         self._stop_event.set()
@@ -5147,7 +5268,9 @@ def _run_loop(cfg, secrets, status, backoff, stop, last_refreshed_slot):
                 if isinstance(stream, Stream) and not passthrough_allowed(current_decision(cfg=cfg)[0]):
                     raise RuntimeError('passthrough stopped: no longer in a public stage mode')
                 if stream.stalled():
-                    raise RuntimeError(f'no new video for {STALL_SECONDS} s; restarting')
+                    detail = stream.stall_detail() if hasattr(stream, 'stall_detail') else ''
+                    raise RuntimeError(f'no new video for {STALL_SECONDS} s'
+                                       + (f' ({detail})' if detail else '') + '; restarting')
                 if time.monotonic() - stream.started > 60:
                     backoff = 3
 

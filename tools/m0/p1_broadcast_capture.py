@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""P1 broadcast reliability: read-only evidence for a live set with choppy audio and buffering (owner-run).
+
+Run it on the Jetson. It changes nothing: it starts, stops or restarts no service, moves no camera, and
+writes only into a new folder in your home directory.
+
+    python3 p1_broadcast_capture.py                                  # Dec 7 2026, 21:30-23:30 ET (the set)
+    python3 p1_broadcast_capture.py --date 2026-12-07 --from 21:30 --to 23:30 --set-start 21:46
+    python3 p1_broadcast_capture.py --copy-media --copy-private      # also keep the set's local media/captions
+    python3 p1_broadcast_capture.py analyse ~/Downloads/twitch-vod.mp4   # measure any recording
+    python3 p1_broadcast_capture.py nvr-list                         # the NVR's recordings for the window
+    python3 p1_broadcast_capture.py nvr-download --stream main       # copy them (outside show hours)
+
+The capture folder ``~/box2-p1-evidence-<UTC>/`` holds:
+
+* ``shareable/`` (also packed as ``.tar.gz``): ``summary.md``, the stream-service journal for the window
+  (redacted), the delivery measurements (``speed_probe.json``: encoded media seconds per wall second, from two
+  readings of ``status.json`` a minute apart), status, signal-integrity and audit records for the window,
+  set timings (no names), an inventory and analysis of local recordings that overlap the window, system
+  load and temperatures, the delivery-related settings and the deployed file hashes;
+* ``private/`` (never packed; mode 700): with ``--copy-media`` copies of the ring segments, saved clips and
+  session media that overlap the window; with ``--copy-private`` the live-caption lines for the window.
+  Keep it on a private disk. Recordings and captions can contain a performer's material.
+
+``analyse`` measures a media file (a Twitch VOD download, an NVR export, a ring segment): duration, decode
+errors, digital-silence dropouts inside the audio, and video timestamp gaps. ``nvr-list`` and
+``nvr-download`` use the NVR's own read-only Search and Download commands with the stream service's NVR
+login; they are untested against your NVR, so the Reolink app's Playback > Download remains the reference
+way to export footage.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import hashlib
+import json
+import math
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from m0_capture import run_readonly  # noqa: E402
+from sanitize import sanitize  # noqa: E402
+
+TZ = "America/New_York"
+UNITS = ("box2-stream.service", "box2-console.service")
+JOURNAL_PATTERNS = (
+    "no new video", "restarting", "problem:", "ffmpeg:", "Slave muxer", "tee", "Authority:", "view transition",
+    "streaming", "recovered", "reconnect", "Camera", "camera", "mic", "Mic", "FAIL-CLOSED", "STAGE_MIC",
+    "Traceback", "Error", "error", "onstage set", "P2 shot", "optical", "rollover", "SHOW START", "Show start",
+    "4K", "ingest",
+)
+STATUS_KEYS = ("state", "since", "updated", "restarts", "last_error", "operating_mode", "view", "frame", "fps",
+               "bitrate", "out_time", "speed_60s", "frame_clock", "audio_health", "signal_integrity", "ptz",
+               "mode", "stream_cadence", "mic_authority", "mic_gated", "music_playing", "clip_buffer", "render")
+CONFIG_KEYS = ("stream_mode", "output_width", "output_height", "output_fps", "bitrate", "bitrate_1080p",
+               "nvr_channel", "nvr_stream", "enable_clip_buffer", "clip_segment_seconds", "clip_segment_wrap",
+               "live_captions_enabled", "asr_model", "chessheat_enabled", "radio_control_enabled",
+               "stage_mic_enabled", "enable_live_optical_shot_moves", "gate_mic_offstage", "mic_gain",
+               "scheduled_refresh_hours", "vod_refresh_hours", "show_start", "layouts")
+AUDIT_KEYS = {"ts_utc", "ts_local", "event", "mode", "reason", "previous", "previous_reason", "view", "command",
+              "origin", "kind", "state", "verified", "problems", "latency_s", "changes"}
+SET_KEYS = ("type", "start_epoch", "end_epoch", "duration_s")
+MEDIA_EXTS = (".ts", ".mp4", ".flv", ".mkv", ".m4a", ".wav")
+DROPOUT_DBFS = -75.0      # digital silence: what a mixer underrun or a lost audio packet leaves
+PRESENT_DBFS = -50.0      # audio around a dropout (a real room never sits below this for long)
+
+
+def _zone():
+    from zoneinfo import ZoneInfo
+    return ZoneInfo(TZ)
+
+
+def _ffmpeg() -> str:
+    return shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+
+
+def _ffprobe() -> str:
+    return shutil.which("ffprobe") or "/usr/bin/ffprobe"
+
+
+def read_json(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "twitch_key", "stream_key", "api_key", "apikey",
+                    "credential")
+IDENTITY_KEY_WORDS = {"user", "email", "phone", "ip", "mac", "subject", "performer"}
+
+
+def redact(obj: Any) -> Any:
+    """Redact a JSON-able structure value by value (sanitizing serialized JSON text could break it)."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            key = str(k).lower()
+            hidden = any(p in key for p in SECRET_KEY_PARTS) or bool(IDENTITY_KEY_WORDS & set(key.split("_")))
+            out[k] = "<hidden>" if hidden and v not in (None, "", [], {}) else redact(v)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [redact(v) for v in obj]
+    if isinstance(obj, str):
+        return sanitize(obj)
+    return obj
+
+
+def out_time_s(value: Any) -> Optional[float]:
+    try:
+        h, m, s = str(value).split(":")
+        return int(h) * 3600 + int(m) * 60 + float(s)
+    except (ValueError, AttributeError):
+        return None
+
+
+def speed_between(a: Dict[str, Any], b: Dict[str, Any], wall_s: float) -> Optional[float]:
+    """Encoded media seconds per wall second between two status readings of the same encoder."""
+    oa, ob = out_time_s(a.get("out_time")), out_time_s(b.get("out_time"))
+    if oa is None or ob is None or wall_s <= 0 or ob < oa or a.get("since") != b.get("since"):
+        return None
+    return round((ob - oa) / wall_s, 4)
+
+
+def ring_speed(segments: List[Dict[str, Any]], segment_s: float) -> Optional[float]:
+    """Media per wall second from consecutive ring segments: each holds segment_s of media and is closed
+    when the next one starts, so the spacing of their modification times is the wall time it took."""
+    times = sorted(s["mtime"] for s in segments if s.get("mtime"))
+    if len(times) < 4 or segment_s <= 0:
+        return None
+    spans = [b - a for a, b in zip(times, times[1:]) if 0 < b - a < segment_s * 4]
+    if len(spans) < 3:
+        return None
+    return round(segment_s * len(spans) / sum(spans), 4)
+
+
+# ------------------------------------------------------------------------------------------ media analysis
+
+def audio_dropouts(path: Path, max_seconds: Optional[float] = None) -> Dict[str, Any]:
+    """Runs of digital silence (20 ms to 1 s) with audio on both sides: what choppy delivery leaves behind.
+    Natural pauses in a room keep a noise floor and are not counted."""
+    cmd = [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(path)]
+    if max_seconds:
+        cmd += ["-t", str(max_seconds)]
+    cmd += ["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"]
+    try:
+        pcm = subprocess.run(cmd, capture_output=True, timeout=3600, stdin=subprocess.DEVNULL).stdout
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"error": type(exc).__name__}
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    win = 80  # 10 ms at 8 kHz
+    levels = []
+    for w in range(len(samples) // win):
+        seg = samples[w * win:(w + 1) * win]
+        rms = math.sqrt(sum(s * s for s in seg) / win) / 32768.0
+        levels.append(20.0 * math.log10(max(rms, 1e-7)))
+    return dropouts_from_levels(levels, window_s=0.01) | {"audio_s": round(len(samples) / 8000.0, 2)}
+
+
+def dropouts_from_levels(levels: List[float], window_s: float = 0.01) -> Dict[str, Any]:
+    runs: List[Dict[str, float]] = []
+    i, n = 0, len(levels)
+    while i < n:
+        if levels[i] < DROPOUT_DBFS:
+            j = i
+            while j < n and levels[j] < DROPOUT_DBFS:
+                j += 1
+            length = (j - i) * window_s
+            before = levels[max(0, i - 5):i]
+            after = levels[j:j + 5]
+            if (0.02 <= length <= 1.0 and before and after and max(before) > PRESENT_DBFS
+                    and max(after) > PRESENT_DBFS):
+                runs.append({"at_s": round(i * window_s, 2), "length_s": round(length, 3)})
+            i = j
+        else:
+            i += 1
+    total = n * window_s
+    return {"dropouts": len(runs), "dropout_s": round(sum(r["length_s"] for r in runs), 2),
+            "dropouts_per_min": round(len(runs) / (total / 60.0), 2) if total >= 60 else None,
+            "first_dropouts": runs[:20]}
+
+
+def video_timing(path: Path) -> Dict[str, Any]:
+    """Video packet timestamp gaps (frozen or missing pictures) and the nominal frame interval."""
+    try:
+        out = subprocess.run([_ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "packet=pts_time", "-of", "csv=p=0", str(path)],
+                             capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL).stdout
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"error": type(exc).__name__}
+    pts = sorted(float(x) for x in out.split() if x.replace(".", "", 1).replace("-", "", 1).isdigit())
+    return timing_from_pts(pts)
+
+
+def timing_from_pts(pts: List[float]) -> Dict[str, Any]:
+    if len(pts) < 10:
+        return {"video_packets": len(pts)}
+    deltas = sorted(b - a for a, b in zip(pts, pts[1:]) if b > a)
+    if not deltas:
+        return {"video_packets": len(pts)}
+    nominal = deltas[len(deltas) // 2]
+    gaps = [(a, b - a) for a, b in zip(pts, pts[1:]) if b - a > max(0.25, 3 * nominal)]
+    return {"video_packets": len(pts), "nominal_frame_s": round(nominal, 4),
+            "video_fps": round(1.0 / nominal, 2) if nominal else None,
+            "timestamp_gaps": len(gaps), "longest_gap_s": round(max((g for _, g in gaps), default=0.0), 3),
+            "first_gaps": [{"at_s": round(a, 2), "gap_s": round(g, 3)} for a, g in gaps[:20]]}
+
+
+def decode_errors(path: Path) -> Dict[str, Any]:
+    try:
+        res = subprocess.run([_ffmpeg(), "-hide_banner", "-nostdin", "-v", "error", "-i", str(path), "-f", "null",
+                              "-"], capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"error": type(exc).__name__}
+    lines = [ln for ln in res.stderr.splitlines() if ln.strip()]
+    return {"decode_error_lines": len(lines), "first_errors": [sanitize(ln)[:200] for ln in lines[:10]]}
+
+
+def probe_media(path: Path) -> Dict[str, Any]:
+    try:
+        out = subprocess.run([_ffprobe(), "-v", "error", "-show_entries",
+                              "stream=codec_type,codec_name,width,height,sample_rate,channels,avg_frame_rate,duration",
+                              "-show_entries", "format=duration,bit_rate", "-of", "json", str(path)],
+                             capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL).stdout
+        info = json.loads(out or "{}")
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        return {"error": type(exc).__name__}
+    streams = []
+    for s in info.get("streams", []):
+        streams.append({k: s.get(k) for k in ("codec_type", "codec_name", "width", "height", "sample_rate",
+                                               "channels", "avg_frame_rate", "duration") if s.get(k) is not None})
+    fmt = info.get("format", {})
+    return {"duration_s": round(float(fmt.get("duration") or 0.0), 2), "bit_rate": fmt.get("bit_rate"),
+            "streams": streams}
+
+
+def analyse_file(path: Path, deep: bool = True) -> Dict[str, Any]:
+    res: Dict[str, Any] = {"file": path.name, "bytes": path.stat().st_size}
+    res.update(probe_media(path))
+    if deep:
+        res["audio"] = audio_dropouts(path)
+        res["video"] = video_timing(path)
+        res["decode"] = decode_errors(path)
+    return res
+
+
+# ------------------------------------------------------------------------------------------------ capture
+
+class Capture:
+    def __init__(self, args):
+        self.args = args
+        self.home = Path(args.box2_home).expanduser()
+        cfg = read_json(self.home / "config.json")
+        self.cfg = cfg
+        self.clips = Path(args.clips or cfg.get("clip_dir") or ("/mnt/ssd/box2-clips" if Path("/mnt/ssd").exists()
+                                                                 else str(self.home / "clips"))).expanduser()
+        day = datetime.strptime(args.date, "%Y-%m-%d").date()
+        zone = _zone()
+        def at(hm: str, base=day) -> datetime:
+            h, m = (int(x) for x in hm.split(":"))
+            return datetime(base.year, base.month, base.day, h, m, tzinfo=zone)
+        self.start = at(args.from_)
+        end = at(args.to)
+        if end <= self.start:
+            end = at(args.to, day + timedelta(days=1))
+        self.end = end
+        self.set_start = at(args.set_start) if args.set_start else None
+        if self.set_start and self.set_start < self.start:
+            self.set_start = at(args.set_start, day + timedelta(days=1))
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.out = Path(args.out).expanduser() if args.out else Path.home() / f"box2-p1-evidence-{stamp}"
+        self.share = self.out / "shareable"
+        self.private = self.out / "private"
+        self.facts: Dict[str, Any] = {}
+
+    def in_window(self, epoch: Optional[float]) -> bool:
+        return epoch is not None and self.start.timestamp() <= float(epoch) <= self.end.timestamp()
+
+    def write(self, name: str, data: Any) -> None:
+        path = self.share / name
+        # Everything shareable is redacted, structured records included: status.json's last_error can carry
+        # the RTMP URL with the stream key, integrity records can carry addresses.
+        path.write_text(sanitize(data) if isinstance(data, str) else json.dumps(redact(data), indent=1, default=str))
+        os.chmod(path, 0o600)
+
+    def write_lines(self, name: str, records: List[Any]) -> None:
+        path = self.share / name
+        path.write_text("".join(json.dumps(redact(r), default=str) + "\n" for r in records))
+        os.chmod(path, 0o600)
+
+    # --- sources
+    def journal(self) -> None:
+        since = self.start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        until = self.end.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        parts, events = [], []
+        for unit in UNITS:
+            raw = run_readonly(["journalctl", "--user", "-u", unit, "--since", since, "--until", until,
+                                "--no-pager", "-o", "short-iso"], timeout=120)
+            parts.append(f"===== {unit}\n{raw}")
+            events += [ln for ln in raw.splitlines() if any(p in ln for p in JOURNAL_PATTERNS)]
+        self.write("journal.txt", "\n".join(parts))
+        self.write("journal_events.txt", "\n".join(events))
+        self.facts["journal_event_lines"] = len(events)
+        self.facts["watchdog_restarts"] = sum("no new video" in ln for ln in events)
+        self.facts["ffmpeg_error_lines"] = sum("ffmpeg:" in ln for ln in events)
+        self.facts["tee_slave_failures"] = sum("Slave muxer" in ln for ln in events)
+
+    def status_and_speed(self) -> None:
+        path = self.home / "status.json"
+        first = read_json(path)
+        self.write("status.json", {k: first.get(k) for k in STATUS_KEYS if k in first})
+        probe: Dict[str, Any] = {"method": "two readings of status.json out_time, wall clock between them"}
+        if self.args.speed_probe_s > 0 and first.get("state") == "live":
+            w0 = time.monotonic()
+            time.sleep(self.args.speed_probe_s)
+            second = read_json(path)
+            wall = time.monotonic() - w0
+            probe.update(first_out_time=first.get("out_time"), second_out_time=second.get("out_time"),
+                         wall_s=round(wall, 1), speed=speed_between(first, second, wall),
+                         speed_60s_reported=second.get("speed_60s"), fps=second.get("fps"),
+                         frame_clock=second.get("frame_clock"), audio_health=second.get("audio_health"))
+        else:
+            probe["skipped"] = "stream not live" if first.get("state") != "live" else "--speed-probe-s 0"
+        self.facts["speed_now"] = probe.get("speed")
+        self.write("speed_probe.json", probe)
+
+    def jsonl_window(self, path: Path, keys=None, ts_keys=("epoch", "ts", "ts_epoch", "start_epoch")):
+        out = []
+        if not path.exists():
+            return None
+        with path.open(errors="replace") as fh:
+            for line in fh:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict):
+                    continue
+                ts = next((e.get(k) for k in ts_keys if isinstance(e.get(k), (int, float))), None)
+                if ts is None and isinstance(e.get("ts_utc"), str):
+                    try:
+                        ts = datetime.fromisoformat(e["ts_utc"].replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        ts = None
+                if not self.in_window(ts):
+                    continue
+                out.append({k: v for k, v in e.items() if k in keys} if keys else e)
+        return out
+
+    def records(self) -> None:
+        integ = self.jsonl_window(self.clips / "integrity.jsonl")
+        if integ is None:
+            self.facts["integrity"] = "no integrity.jsonl"
+        else:
+            safe = [{k: v for k, v in e.items() if not isinstance(v, str) or len(v) < 120} for e in integ]
+            self.write_lines("integrity_window.jsonl", safe)
+            drift = [e.get("av_drift_ms") for e in integ if isinstance(e.get("av_drift_ms"), (int, float))]
+            statuses: Dict[str, int] = {}
+            for e in integ:
+                code = str(e.get("status_code") or e.get("status") or "?")
+                statuses[code] = statuses.get(code, 0) + 1
+            self.facts["integrity"] = {
+                "records": len(integ), "status_codes": statuses,
+                # av_drift_ms in the deployed code is (mic queue chunks - 2) * 50: 150 means the 5-chunk queue was
+                # full, i.e. the mixer was not keeping up and microphone audio was being thrown away.
+                "mic_queue_full_fraction": round(sum(1 for d in drift if d >= 150) / len(drift), 3) if drift else None,
+            }
+        audit = self.jsonl_window(self.home / "audit.jsonl", keys=AUDIT_KEYS)
+        if audit is not None:
+            self.write_lines("audit_window.jsonl", audit)
+            self.facts["audit_events"] = len(audit)
+        sets = self.jsonl_window(self.clips / "sets.jsonl", keys=set(SET_KEYS))
+        if sets is not None:
+            self.write("sets_window.json", sets)
+            self.facts["sets_in_window"] = [{"start": datetime.fromtimestamp(s["start_epoch"], _zone()).strftime("%H:%M:%S"),
+                                             "duration_s": s.get("duration_s")} for s in sets if "start_epoch" in s]
+        caps = self.jsonl_window(self.clips / "captions.jsonl", ts_keys=("start_epoch", "end_epoch", "epoch", "ts"))
+        self.facts["caption_lines_in_window"] = None if caps is None else len(caps)
+        if caps and self.args.copy_private:
+            p = self.private / "captions_window.jsonl"
+            p.write_text("\n".join(json.dumps(c) for c in caps) + "\n")
+            os.chmod(p, 0o600)
+
+    def media(self) -> None:
+        found: List[Dict[str, Any]] = []
+        roots = [("ring", self.clips / "ring"), ("saved", self.clips / "saved")]
+        sess_dir = Path((self.cfg.get("sessions") or {}).get("dir") or (self.clips.parent / "box2-sessions"))
+        roots.append(("sessions", sess_dir))
+        seg_s = float(self.cfg.get("clip_segment_seconds", 10) or 10)
+        ring_all = []
+        for kind, root in roots:
+            if not root.is_dir():
+                continue
+            for p in sorted(root.rglob("*")):
+                if not p.is_file() or p.suffix.lower() not in MEDIA_EXTS:
+                    continue
+                st = p.stat()
+                if kind == "ring":
+                    ring_all.append({"mtime": st.st_mtime})
+                # A file overlaps the window if it was written during it (or covers it: long files end later).
+                if not (self.start.timestamp() <= st.st_mtime <= self.end.timestamp() + 4 * 3600):
+                    continue
+                found.append({"kind": kind, "path": p, "mtime": st.st_mtime, "bytes": st.st_size})
+        self.facts["ring_speed_recent"] = ring_speed(ring_all, seg_s)
+        report = []
+        for item in found[: self.args.max_media]:
+            entry = {"kind": item["kind"], "name": item["path"].name, "bytes": item["bytes"],
+                     "written": datetime.fromtimestamp(item["mtime"], _zone()).isoformat(timespec="seconds")}
+            if self.args.analyse_media:
+                entry.update(analyse_file(item["path"]))
+            report.append(entry)
+            if self.args.copy_media:
+                dest = self.private / "media" / item["kind"] / item["path"].name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item["path"], dest)
+                os.chmod(dest, 0o600)
+        self.write("media_in_window.json", report)
+        self.facts["media_files_in_window"] = len(found)
+
+    def system(self) -> None:
+        parts = [run_readonly(["uptime"]), run_readonly(["free", "-m"]), run_readonly(["df", "-h"]),
+                 run_readonly(["timeout", "8", "tegrastats", "--interval", "1000"], timeout=12)]
+        for f in ("/proc/loadavg", "/proc/net/dev", "/proc/net/snmp", "/proc/pressure/cpu", "/proc/pressure/io"):
+            try:
+                parts.append(f"== {f}\n" + Path(f).read_text())
+            except OSError:
+                pass
+        zones = []
+        for z in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+            try:
+                zones.append(f"{(z / 'type').read_text().strip()}={int((z / 'temp').read_text()) / 1000:.1f}C")
+            except (OSError, ValueError):
+                pass
+        parts.append("== thermal " + " ".join(zones))
+        procs = []
+        for d in Path("/proc").glob("[0-9]*"):
+            try:
+                cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                if "box2" in cmd or cmd.startswith(("ffmpeg", "/usr/bin/ffmpeg")):
+                    stat = (d / "stat").read_text().split()
+                    procs.append(f"{d.name} utime={stat[13]} stime={stat[14]} {sanitize(cmd)[:160]}")
+            except (OSError, IndexError):
+                pass
+        parts.append("== processes (cpu ticks)\n" + "\n".join(procs))
+        self.write("system.txt", "\n".join(parts))
+
+    def config_and_hashes(self) -> None:
+        self.write("delivery_config.json", {k: self.cfg.get(k) for k in CONFIG_KEYS if k in self.cfg})
+        lines = []
+        for p in sorted(self.home.glob("*.py")):
+            lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}")
+        self.write("deployed_hashes.txt", "\n".join(lines))
+
+    def summary(self) -> None:
+        f = self.facts
+        lines = [
+            "# P1 broadcast evidence (read-only capture)",
+            "",
+            f"Window: {self.start.isoformat()} to {self.end.isoformat()}"
+            + (f"; set start {self.set_start.isoformat()}" if self.set_start else ""),
+            "",
+            "## Delivery measurements",
+            "",
+            f"- Encoder speed now (media s per wall s, 1.0 = real time): **{f.get('speed_now')}**",
+            f"- Ring-segment speed over the recent ring: {f.get('ring_speed_recent')}",
+            f"- Watchdog restarts (\"no new video\") in the window: {f.get('watchdog_restarts')}",
+            f"- FFmpeg error lines: {f.get('ffmpeg_error_lines')}; tee output failures: {f.get('tee_slave_failures')}",
+            f"- Signal-integrity records: {json.dumps(f.get('integrity'))}",
+            f"- Sets in the window: {json.dumps(f.get('sets_in_window'))}",
+            f"- Local media files written in or after the window: {f.get('media_files_in_window')}"
+            " (`media_in_window.json`)",
+            f"- Caption lines in the window: {f.get('caption_lines_in_window')} (text kept only in private/)",
+            "",
+            "## How to read it",
+            "",
+            "- A speed below 1.000 means the broadcast falls behind real time; Twitch players then run out of",
+            "  buffer. 0.985 (29.5 of 30 fps) loses about 54 s per hour.",
+            "- `mic_queue_full_fraction` is the share of integrity samples with the 5-chunk microphone queue full;",
+            "  then the mixer is behind and microphone audio is being discarded (choppy speech).",
+            "- In `media_in_window.json`, `audio.dropouts` counts short runs of digital silence inside audio,",
+            "  `video.timestamp_gaps` counts frozen or missing pictures. Compare a local recording with the Twitch",
+            "  VOD: problems in both started in the Jetson; problems only in the VOD started after it.",
+            "",
+            "Nothing was changed: no service, camera, NVR, Twitch or BOX 2 file was touched.",
+        ]
+        self.write("summary.md", "\n".join(lines) + "\n")
+        self.write("facts.json", f)
+
+    def run(self) -> Path:
+        self.out.mkdir(parents=True, exist_ok=False)
+        os.chmod(self.out, 0o700)
+        self.share.mkdir()
+        self.private.mkdir()
+        os.chmod(self.private, 0o700)
+        for step in (self.journal, self.status_and_speed, self.records, self.media, self.system,
+                     self.config_and_hashes):
+            try:
+                step()
+            except Exception as exc:  # report the failure, keep the rest
+                self.facts[f"{step.__name__}_error"] = f"{type(exc).__name__}: {sanitize(str(exc))[:200]}"
+        self.summary()
+        archive = self.out.with_suffix(".tar.gz")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(self.share, arcname=self.out.name)
+        os.chmod(archive, 0o600)
+        return archive
+
+
+# --------------------------------------------------------------------------------------------- NVR export
+
+def _tls_opener():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE   # the NVR's self-signed LAN certificate
+    ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
+
+
+def search_body(channel: int, stream: str, start: datetime, end: datetime) -> list:
+    def t(d: datetime) -> dict:
+        return {"year": d.year, "mon": d.month, "day": d.day, "hour": d.hour, "min": d.minute, "sec": d.second}
+    return [{"cmd": "Search", "action": 0, "param": {"Search": {
+        "channel": int(channel), "onlyStatus": 0, "streamType": stream, "StartTime": t(start), "EndTime": t(end)}}}]
+
+
+def nvr_export(args, download: bool) -> int:
+    home = Path(args.box2_home).expanduser()
+    cfg = read_json(home / "config.json")
+    ip = args.nvr_ip or read_json(home / "status.json").get("nvr_ip")
+    if not ip or not cfg.get("nvr_user") or not cfg.get("nvr_password"):
+        print("NVR address or login not found (status.json nvr_ip, config.json nvr_user/nvr_password).")
+        return 2
+    cap = Capture(args)
+    opener = _tls_opener()
+
+    def call(query: str, body: list, timeout: float = 15.0) -> dict:
+        req = urllib.request.Request(f"https://{ip}/api.cgi?{query}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read(4 << 20))[0]
+
+    login = call("cmd=Login", [{"cmd": "Login", "action": 0, "param": {"User": {
+        "Version": "0", "userName": cfg["nvr_user"], "password": cfg["nvr_password"]}}}])
+    if login.get("code") != 0:
+        print("NVR login refused.")
+        return 3
+    token = login["value"]["Token"]["name"]
+    try:
+        # The NVR keeps local (venue) time; the window is given in ET.
+        start, end = cap.start.replace(tzinfo=None), cap.end.replace(tzinfo=None)
+        res = call(f"cmd=Search&token={token}", search_body(args.channel, args.stream, start, end))
+        files = ((res.get("value") or {}).get("SearchResult") or {}).get("File") or []
+        listing = [{"name": f.get("name"), "size": f.get("size"), "start": f.get("StartTime"),
+                    "end": f.get("EndTime")} for f in files]
+        print(json.dumps({"channel": args.channel, "stream": args.stream, "files": listing}, indent=1))
+        if not download:
+            return 0
+        dest = Path(args.out or (Path.home() / "box2-p1-nvr-export")).expanduser()
+        dest.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest, 0o700)
+        for f in listing:
+            name = str(f["name"] or "")
+            if not name:
+                continue
+            safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in name)[-120:]
+            target = dest / safe
+            if target.exists():
+                print(f"kept existing {target.name}")
+                continue
+            q = urllib.parse.urlencode({"cmd": "Download", "source": name, "output": safe, "token": token})
+            with opener.open(urllib.request.Request(f"https://{ip}/api.cgi?{q}"), timeout=60) as resp, \
+                    open(str(target) + ".part", "wb") as out:
+                shutil.copyfileobj(resp, out, 1 << 20)
+            os.replace(str(target) + ".part", target)
+            os.chmod(target, 0o600)
+            print(f"saved {target} ({target.stat().st_size} bytes)")
+        return 0
+    finally:
+        try:
+            call(f"cmd=Logout&token={token}", [{"cmd": "Logout", "action": 0, "param": {}}], timeout=5)
+        except Exception:
+            pass
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="P1 broadcast evidence capture (read-only)")
+    ap.add_argument("command", nargs="?", default="capture", choices=("capture", "analyse", "nvr-list", "nvr-download"))
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("--date", default="2026-12-07")
+    ap.add_argument("--from", dest="from_", default="21:30")
+    ap.add_argument("--to", default="23:30")
+    ap.add_argument("--set-start", default="21:46")
+    ap.add_argument("--box2-home", default="~/box2-stream")
+    ap.add_argument("--clips", default="")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--speed-probe-s", type=float, default=60.0)
+    ap.add_argument("--copy-media", action="store_true")
+    ap.add_argument("--copy-private", action="store_true")
+    ap.add_argument("--no-analyse-media", dest="analyse_media", action="store_false")
+    ap.add_argument("--max-media", type=int, default=400)
+    ap.add_argument("--channel", type=int, default=0)
+    ap.add_argument("--stream", default="main", choices=("main", "sub"))
+    ap.add_argument("--nvr-ip", default="")
+    args = ap.parse_args(argv)
+    if args.command == "analyse":
+        if not args.files:
+            ap.error("analyse needs one or more media files")
+        print(json.dumps([analyse_file(Path(f).expanduser()) for f in args.files], indent=1))
+        return 0
+    if args.command in ("nvr-list", "nvr-download"):
+        return nvr_export(args, download=args.command == "nvr-download")
+    archive = Capture(args).run()
+    print(f"Evidence folder: {archive.with_suffix('').with_suffix('')}\nShareable archive: {archive}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
