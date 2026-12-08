@@ -38,7 +38,8 @@ enough to date the change.
 
 ```bash
 git log --all -i --grep='buffer\|choppy\|audio\|drift\|pacing\|real-time'
-git log -S'sleep_needed' -S'class PrimaryCameraReader'
+git log -S'sleep_needed' -- tools/jetson/box2_stream.py
+git log -S'class PrimaryCameraReader' -- tools/jetson/box2_stream.py
 git show <rev>:tools/jetson/box2_stream.py
 ```
 
