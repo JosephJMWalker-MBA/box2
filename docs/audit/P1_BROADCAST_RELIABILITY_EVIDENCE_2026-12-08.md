@@ -181,7 +181,7 @@ new journal line is the evidence that work needs.
 | K10 | Media analysis finds a 100 ms hole and a 1 s freeze in a real recording | `MediaAnalysisTests` (FFmpeg-made file) | in the suite results below | PASS |
 | K11 | Endurance judge: PASS, FAIL and INCOMPLETE as specified; a slow 0.9995 drift fails | `EnduranceJudgeTests` | in the suite results below | PASS |
 | K12 | Hotfix and branch carry the same change; the bundle installs as the runbook says | `diff` of the changed lines of both diffs; `git bundle verify`; the runbook's fetch and `worktree add` on a fresh clone | identical; `log -3` prints `5e74895`, `c74ccbb`, `ab97b31` | PASS |
-| K13 | Full suites | `python3 tools/ci/run_tests.py` on the branch and on the hotfix commit `5e74895` | branch: 731 tests, 0 failures, 0 errors, 0 skips (6 min 3 s); hotfix: 317 tests, 0 failures, 0 errors, 0 skips (3 min 36 s); the 10 P1 tests also run by name on the hotfix | PASS |
+| K13 | Full suites | `python3 tools/ci/run_tests.py` on the branch and on the hotfix commit `5e74895` | branch: 731 tests, 0 failures, 0 errors, 0 skips (6 min 3 s); hotfix: 317 tests, 0 failures, 0 errors, 0 skips (3 min 36 s); the 10 P1 tests also run by name on the hotfix. GitHub Actions "BOX2 Python tests" on `8fd52c2`: run 48152328749, 731 tests, 0 failures, 0 skips. (The checkpoint `2f39775`, run 48147529586, failed on the two test errors fixed in `8fd52c2`.) | PASS |
 | K14 | Camera direction unchanged | the diff touches no `ShotDirector`, PTZ, preset or calibration code | `git diff --stat`: only the render loop, mixer counters and status fields | PASS (code); on the real camera NOT RUN |
 | K15 | Physical broadcast reliability | five-hour endurance test | — | **BLOCKED** (separate approval) |
 
