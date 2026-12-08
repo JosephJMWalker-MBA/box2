@@ -202,8 +202,18 @@ def video_timing(path: Path) -> Dict[str, Any]:
                              capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL).stdout
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"error": type(exc).__name__}
-    pts = sorted(float(x) for x in out.split() if x.replace(".", "", 1).replace("-", "", 1).isdigit())
-    return timing_from_pts(pts)
+    return timing_from_pts(parse_pts(out))
+
+
+def parse_pts(text: str) -> List[float]:
+    """ffprobe's csv lines (some versions end each with a comma); N/A and blanks are skipped."""
+    pts = []
+    for field in text.replace(",", "\n").split():
+        try:
+            pts.append(float(field))
+        except ValueError:
+            pass
+    return sorted(pts)
 
 
 def timing_from_pts(pts: List[float]) -> Dict[str, Any]:

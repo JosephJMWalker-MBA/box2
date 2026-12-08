@@ -98,7 +98,10 @@ exact:
 | deployed-base | `ab97b31` | none, 225 s | 0.9992 | 29.98 | 0.18 s | 0 | 0 | — |
 | fixed-base | `ab97b31` + P1 | none, 225 s | 0.9988 | 29.96 | 0.27 s | 0 | 0 | 2400 rendered, 0 repeated, 0 resets |
 | deployed-heavy | `ab97b31` | +150 ms every 10th frame, 285 s | **0.9379** | 28.14 | **17.7 s** | **181** | **31** | — |
-| fixed-heavy | `ab97b31` + P1 | same | FIXED_HEAVY_SPEED | FIXED_HEAVY_FPS | FIXED_HEAVY_BEHIND | FIXED_HEAVY_DROPS | FIXED_HEAVY_GAPS | FIXED_HEAVY_FC |
+| fixed-heavy | `ab97b31` + P1 | same | **0.9997** | 29.99 | **0.09 s** | **0** | **0** | 2999 rendered, 299 overruns (worst 190 ms), 0 repeated, 0 resets |
+| fixed-heavy-final | hotfix `5e74895` (with the watchdog and render diagnostics) | +150 ms every 10th frame, 285 s | 0.9994 (`speed_60s` reported 1.0038) | 29.98 | 0.18 s | 0 | 0 | 299 overruns, 0 repeated, 0 resets; `audio_health` all 0, A/V offset 0 → 0 ms |
+| deployed-repeat | `ab97b31` | +250 ms every 5th frame, 110 s | **0.7533** | 22.6 | **27.2 s** | **377** | **11** | — |
+| fixed-repeat | hotfix `5e74895` | same | **0.9997** | 29.99 | **0.03 s** | **0** | **0** | 999 rendered, 199 repeated, 0 resets; `audio_health` all 0 |
 
 **Reading.**
 
@@ -106,7 +109,19 @@ exact:
   0.1 ms; the Jetson's measured 29.54 fps implies about 1 ms.
 - With slow frames, the deployed program falls behind real time and throws microphone audio away. That
   reproduces both reported symptoms from one cause.
-- The fixed program keeps time under the same load, repeating the last picture after a slow frame.
+- The fixed program keeps time under the same load, with no microphone audio lost.
+  - Here every slow frame overran by less than one slot, so the clock caught up by rendering the next
+    frames without sleeping, and no picture had to be repeated.
+  - Repeats start only when a frame overruns by a whole slot or more. The CI bench test
+    (`BenchToolTests`, +250 ms every 5th frame) checks that path.
+- The deployed run's 31 gaps add up to 1.39 s of silence in about 4.7 minutes of audio
+  (`gap_windows_10ms` 139).
+- **The new counters.** They stay at 0 when delivery is healthy (microphone discards, underruns, mixer
+  resyncs, write stalls, A/V offset), so criterion A3 does not fail without cause.
+- **`speed_60s` accuracy.** It is within about 0.5 % of the measured speed (1.0038 against 0.9994). That is
+  enough to tell real time from Dec 6's 0.985. Use the whole-run deficit (criterion A2) for anything finer.
+- **Heavy load.** At +250 ms every 5th frame, 20 % of the pictures are repeats. The broadcast keeps time,
+  but motion is less smooth, and criterion A4 (≤ 5 %) would flag it.
 
 **Command:**
 
@@ -122,10 +137,12 @@ There is one file, `tools/jetson/box2_stream.py`, the same in the hotfix and on 
 
 **What it changes:**
 
-1. **`FrameClock`.** Each frame has an absolute deadline `t0 + n × interval`. After a slow frame it writes
-   the last picture again, at most 4 times per frame, so the encoder stays on the wall clock. If it is
-   more than 1 s behind, it restarts its schedule rather than burst; the audio mixer skips such a stall
-   too.
+1. **`FrameClock`.** Each frame has an absolute deadline `t0 + n × interval`, so the encoder stays on the
+   wall clock:
+   - after a slow frame, the next frames are rendered without waiting until the schedule is met;
+   - if a whole slot or more is owed, the last picture is written again, at most 4 times per frame;
+   - more than 1 s behind, it restarts its schedule rather than burst, because the audio mixer skips such
+     a stall too.
 2. **Delivery counters in `status.json`:**
    - `frame_clock`: rendered, repeated, resets, overruns, worst render time;
    - `audio_health`: microphone chunks discarded, underruns, mixer resyncs, write stalls, samples
@@ -150,7 +167,27 @@ new journal line is the evidence that work needs.
 
 ## 6. Checks
 
-TESTS_TABLE
+| # | Claim | Method | Evidence | Disposition |
+|---|---|---|---|---|
+| K1 | The regression is Antigravity's Nov 26 change (`3bf7146`); the deployed and branch code share it | `git log -S`, `git show <rev>:tools/jetson/box2_stream.py` (section 2) | table in section 2 | PASS (history) |
+| K2 | Encoder command, output order and watchdog are unchanged since the fix | grep of each revision (section 3) | C1–C4 | PASS (code) |
+| K3 | The deployed loop loses time under per-frame load and throws microphone audio away | `p1_av_bench.py`, deployed-heavy and deployed-repeat | 0.9379, 181 chunks, 31 gaps; 0.7533, 377 chunks, 11 gaps | PASS (reproduced offline) |
+| K4 | The fix keeps real time and the audio intact under the same load | `p1_av_bench.py`, fixed-heavy, fixed-heavy-final and fixed-repeat | 0.9997, 0.9994, 0.9997; 0 chunks and 0 gaps in all three | PASS (offline) |
+| K5 | The fix changes nothing without load | deployed-base vs fixed-base | 0.9992 vs 0.9988, both within measurement error | PASS (offline) |
+| K6 | Frame-clock rules: no repeats on time, bounded repeats, reset after 1 s, the 0.985 case | `test_p1_frame_clock.py` (fake clock) | in the suite results below | PASS |
+| K7 | The mixer counts discarded microphone chunks | `MixerCounterTests` (12 chunks into a 5-chunk queue → 7) | in the suite results below | PASS |
+| K8 | The watchdog names the stalled side | `test_watchdog_names_the_stalled_side` | in the suite results below | PASS (unit); the real stall is NOT RUN |
+| K9 | Capture: read-only, redacted, valid JSON, private material never packed | `test_p1_tools.py` `CaptureTests` (file hashes before and after; secrets, address, names, caption text searched in the archive) | in the suite results below | PASS |
+| K10 | Media analysis finds a 100 ms hole and a 1 s freeze in a real recording | `MediaAnalysisTests` (FFmpeg-made file) | in the suite results below | PASS |
+| K11 | Endurance judge: PASS, FAIL and INCOMPLETE as specified; a slow 0.9995 drift fails | `EnduranceJudgeTests` | in the suite results below | PASS |
+| K12 | Hotfix and branch carry the same change; the bundle installs as the runbook says | `diff` of the changed lines of both diffs; `git bundle verify`; the runbook's fetch and `worktree add` on a fresh clone | identical; `log -3` prints `5e74895`, `c74ccbb`, `ab97b31` | PASS |
+| K13 | Full suites | `python3 tools/ci/run_tests.py` on the branch and on the hotfix commit `5e74895` | branch: 731 tests, 0 failures, 0 errors, 0 skips (6 min 3 s); hotfix: 317 tests, 0 failures, 0 errors, 0 skips (3 min 36 s); the 10 P1 tests also run by name on the hotfix | PASS |
+| K14 | Camera direction unchanged | the diff touches no `ShotDirector`, PTZ, preset or calibration code | `git diff --stat`: only the render loop, mixer counters and status fields | PASS (code); on the real camera NOT RUN |
+| K15 | Physical broadcast reliability | five-hour endurance test | — | **BLOCKED** (separate approval) |
+
+**Bug found and fixed while testing.** The capture's video-gap analysis dropped every timestamp, because
+FFmpeg 6's ffprobe ends each csv line with a comma. On the Jetson it would have reported nothing.
+`parse_pts` now accepts both forms, and a test covers it.
 
 ## 7. Production evidence: not run (owner-run, read-only)
 

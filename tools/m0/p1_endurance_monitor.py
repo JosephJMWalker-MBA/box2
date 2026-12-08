@@ -95,7 +95,8 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
 
     # Speed. status.json is rewritten once a second, so a reading of it can be up to ~1.5 s old: short
     # windows built from it are too coarse. The P1 fix reports speed_60s itself (from every FFmpeg progress
-    # line, accurate to a few ms); before the fix, 10-minute windows of out_time are used instead.
+    # line; within about 0.5 % of the true speed in the bench, enough to tell 1.0 from Dec 6's 0.985); before
+    # the fix, 10-minute windows of out_time are used instead.
     deficit = 0.0
     for a, b in zip(live, live[1:]):
         wall = b["mono"] - a["mono"]

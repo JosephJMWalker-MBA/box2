@@ -191,7 +191,7 @@ class MixerCounterTests(unittest.TestCase):
                                            ip=None, cam0_url_getter=lambda: str(home / "mic.flv"))
         try:
             mixer.stage_mic_enabled = True
-            mixer.audio_policy.authorized_nvr_channel = 0
+            self.assertEqual(mixer.audio_policy.authorized_nvr_channel, 0)
             with mock.patch.object(bs, "verify_audio_provenance",
                                    return_value=SimpleNamespace(authorized=True, status_code="AUTHORIZED",
                                                                 source_id="t", reason="t")), \

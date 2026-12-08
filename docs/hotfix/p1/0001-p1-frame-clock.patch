@@ -1,0 +1,824 @@
+From 5e748955cfe61cf96d85abe5da11cd3367fa49af Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 20:06:50 +0000
+Subject: [PATCH] P1 hotfix: keep the broadcast on the wall clock; delivery
+ counters
+
+Since Nov 26 (3bf7146) the render loop has timed itself with
+sleep(interval - elapsed) instead of waiting for camera frames, so every
+slow frame and oversleep was lost: the broadcast ran slower than real
+time (29.54 of 30 fps on Dec 6), Twitch players drained, and the
+wall-clock audio mixer backed up until the stage-microphone queue
+overflowed (choppy audio).
+
+- FrameClock: absolute deadlines; catch up without sleeping after a slow
+  frame, repeat the last picture when a whole slot is owed (max 4 per
+  frame), restart the schedule after a stall over 1 s.
+- status.json: frame_clock, audio_health, speed_60s, render.
+- The watchdog's journal line names the stalled side (FFmpeg not
+  reading vs renderer not writing).
+
+Unchanged: encoder settings and outputs, camera direction, presets,
+calibration, privacy gates, configuration. Tests and the offline bench
+are carried along; install_service.sh does not install them.
+
+Offline bench (x86, not the Jetson), +150 ms every 10th frame:
+deployed 0.9379 of real time, 181 mic chunks lost, 31 audio gaps;
+fixed 0.9997, 0, 0. Full suite on this commit: 317 tests, 0 skips.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JSzVcAehF3nkqknJhTyBZ4
+---
+ tools/jetson/box2_stream.py               | 133 ++++++++-
+ tools/jetson/tests/test_p1_frame_clock.py | 230 ++++++++++++++++
+ tools/m0/p1_av_bench.py                   | 314 ++++++++++++++++++++++
+ 3 files changed, 672 insertions(+), 5 deletions(-)
+ create mode 100644 tools/jetson/tests/test_p1_frame_clock.py
+ create mode 100644 tools/m0/p1_av_bench.py
+
+diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
+index 65edb1e..80dde1c 100644
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -829,6 +829,9 @@ class BroadcastAudioMixer:
+         # M2: room audio and ASR are acquired only while the current authorities grant them.
+         self.authority_getter = authority_getter or (lambda: box2_authority.DENY_ALL)
+         self.mic_open_count = 0
++        # Delivery health (P1): what a listener would hear as choppy audio.
++        self.audio_health = {"mic_chunks_dropped": 0, "mic_underruns": 0, "mixer_resyncs": 0,
++                             "write_stalls": 0, "write_stall_s": 0.0, "samples_written": 0}
+         self._ignored_privacy_keys_logged = False
+         # Off switches (default on). A dry run turns both off so it can never touch the production
+         # Spotify Connect speaker, MPRIS players, the PipeWire DJ bus or the stage microphone.
+@@ -1216,6 +1219,8 @@ class BroadcastAudioMixer:
+                     fail_streak = 0
+                     self._last_mic_chunk_mono = time.monotonic()
+                     with self._mic_lock:
++                        if len(self._mic_queue) >= (self._mic_queue.maxlen or 1 << 30):
++                            self.audio_health["mic_chunks_dropped"] += 1  # the oldest chunk is discarded
+                         self._mic_queue.append(buf)
+             except Exception as exc:
+                 log(f"Audio mixer mic reader warning: {scrub(str(exc), self.secrets)}")
+@@ -1514,11 +1519,14 @@ class BroadcastAudioMixer:
+                 next_tick += self.CHUNK_SEC
+                 if now_mono - next_tick > 0.25:
+                     next_tick = now_mono + self.CHUNK_SEC
++                    self.audio_health["mixer_resyncs"] += 1
+ 
+                 self._poll_live_controls()
+ 
+                 with self._mic_lock:
+                     mic_raw = self._mic_queue.popleft() if self._mic_queue else None
++                if mic_raw is None and now_mono - self._last_mic_chunk_mono < 1.0:
++                    self.audio_health["mic_underruns"] += 1  # the microphone is live but its queue ran dry
+                 if not self._room_audio_allowed():
+                     mic_raw = None  # M2 belt and braces: never mix unauthorized room audio
+ 
+@@ -1716,7 +1724,14 @@ class BroadcastAudioMixer:
+                 )
+ 
+                 try:
++                    w0 = time.monotonic()
+                     os.write(self.write_fd, out_bytes)
++                    waited = time.monotonic() - w0
++                    self.audio_health["samples_written"] += len(out_bytes) // (2 * self.CHANNELS)
++                    if waited > self.CHUNK_SEC:
++                        # The encoder is not taking audio as fast as it is made (it waits for video or output).
++                        self.audio_health["write_stalls"] += 1
++                        self.audio_health["write_stall_s"] = round(self.audio_health["write_stall_s"] + waited, 3)
+                 except OSError:
+                     break
+         finally:
+@@ -1751,6 +1766,65 @@ class BroadcastAudioMixer:
+ 
+ 
+ # ----- non-blocking primary camera capture -----
++class FrameClock:
++    """Absolute frame schedule for the broadcast render loop.
++
++    The loop used to sleep ``interval - elapsed`` after each frame. A frame that took longer than its slot,
++    and every oversleep, was lost for good: the encoder got fewer frames per second than its input rate
++    states, so the broadcast ran slower than real time, Twitch players drained their buffers, and the
++    real-time audio mixer backed up behind the video until the stage-microphone queue overflowed.
++
++    Each frame now has a deadline ``t0 + n * interval``. When the loop is a full slot or more behind, the
++    last picture is repeated (at most ``max_repeats`` at a time) until the schedule is met. A stall longer
++    than ``max_catchup_s`` restarts the schedule instead: the audio mixer skips such a stall as well, so
++    catching the video up would put sound and picture out of step.
++    """
++
++    def __init__(self, interval, max_catchup_s=1.0, max_repeats=4, clock=time.monotonic):
++        self.interval = float(interval)
++        self.max_catchup_s = float(max_catchup_s)
++        self.max_repeats = int(max_repeats)
++        self.clock = clock
++        self.next_due = None
++        self.rendered = 0
++        self.repeated = 0
++        self.resets = 0
++        self.overruns = 0
++        self.worst_render_ms = 0.0
++
++    def after_frame(self, render_s=0.0):
++        """Call after a rendered frame was written. Returns how many repeats of it to write now."""
++        now = self.clock()
++        self.rendered += 1
++        if render_s > self.interval:
++            self.overruns += 1
++        self.worst_render_ms = max(self.worst_render_ms, render_s * 1000.0)
++        if self.next_due is None:
++            self.next_due = now
++        self.next_due += self.interval
++        behind = now - self.next_due
++        if behind > self.max_catchup_s:
++            self.resets += 1
++            self.next_due = now
++            return 0
++        if behind < self.interval:
++            return 0
++        repeats = min(self.max_repeats, int(behind // self.interval))
++        self.next_due += repeats * self.interval
++        self.repeated += repeats
++        return repeats
++
++    def sleep_s(self):
++        """Seconds to wait before rendering the next frame (0 when it is already due)."""
++        if self.next_due is None:
++            return 0.0
++        return max(0.0, self.next_due - self.clock())
++
++    def snapshot(self):
++        return {"rendered": self.rendered, "repeated": self.repeated, "resets": self.resets,
++                "overruns": self.overruns, "worst_render_ms": round(self.worst_render_ms, 1)}
++
++
+ class PrimaryCameraReader:
+     """Dedicated background reader for NVR Channel 0 so DirectorStream never blocks on TCP stalls."""
+ 
+@@ -3340,6 +3414,9 @@ class DirectorStream:
+         self.target = target
+         self.started = time.monotonic()
+         self.last_progress = self.started
++        # P1: for the watchdog's journal line, which side stopped (see stall_detail).
++        self.write_blocked_since = None
++        self.last_write_done = self.started
+         self.stage_preset_id = int(cfg.get("stage_resting_preset_id", 16))
+         self.privacy_preset_id = int(cfg.get("privacy_preset_id", 17))
+         self.show_start_hour = int(cfg.get("show_start_hour", 21))
+@@ -4051,6 +4128,11 @@ class DirectorStream:
+ 
+     def run_worker(self):
+         frame_interval = 1.0 / max(1.0, float(self.fps))
++        frame_clock = FrameClock(frame_interval)
++        # P1: the render path decides the per-frame load (high-res ingest: 4K decode, 1080p at 15 fps).
++        self.stats['render'] = {'fps': float(self.fps), 'size': f'{self.out_w}x{self.out_h}',
++                                'high_res_ingest': bool(getattr(self, '_high_res_ingest', False))}
++        self.frame_clock = frame_clock
+         proposal = None
+ 
+         try:
+@@ -4367,14 +4449,24 @@ class DirectorStream:
+                     }
+ 
+                 try:
+-                    self.proc.stdin.write(rendered.tobytes())
++                    payload = rendered.tobytes()
++                    self.write_blocked_since = time.monotonic()
++                    self.proc.stdin.write(payload)
++                    # P1: keep the encoder's clock on the wall clock; repeat the picture after a slow frame.
++                    for _ in range(frame_clock.after_frame(time.monotonic() - loop_start)):
++                        self.proc.stdin.write(payload)
+                     self.proc.stdin.flush()
+-                    self.last_progress = time.monotonic()
++                    self.write_blocked_since = None
++                    self.last_write_done = self.last_progress = time.monotonic()
+                 except (BrokenPipeError, OSError, ValueError):
+                     break
++                self.stats['frame_clock'] = frame_clock.snapshot()
++                health = dict(self.audio_mixer.audio_health)
++                video_s = (frame_clock.rendered + frame_clock.repeated) * frame_interval
++                health['av_writer_offset_ms'] = round((health['samples_written'] / 48000.0 - video_s) * 1000.0)
++                self.stats['audio_health'] = health
+ 
+-                elapsed = time.monotonic() - loop_start
+-                sleep_needed = frame_interval - elapsed
++                sleep_needed = frame_clock.sleep_s()
+                 if sleep_needed > 0.002:
+                     time.sleep(sleep_needed)
+         finally:
+@@ -4404,9 +4496,29 @@ class DirectorStream:
+                     self.stats['fps'] = float(value or 0)
+                 elif key in ('bitrate', 'out_time'):
+                     self.stats[key] = value
++                    if key == 'out_time':
++                        self._note_speed(value)
+             except Exception:
+                 pass
+ 
++    def _note_speed(self, out_time, now_mono=None):
++        """Encoded media seconds per wall second over the last minute (1.00 = real time)."""
++        try:
++            h, m, s = str(out_time).split(':')
++            media_s = int(h) * 3600 + int(m) * 60 + float(s)
++        except ValueError:
++            return
++        now_mono = time.monotonic() if now_mono is None else now_mono
++        win = getattr(self, '_speed_window', None)
++        if win is None:
++            win = self._speed_window = collections.deque()
++        win.append((now_mono, media_s))
++        while len(win) > 2 and now_mono - win[0][0] > 60.0:
++            win.popleft()
++        span = win[-1][0] - win[0][0]
++        if span >= 10.0:
++            self.stats['speed_60s'] = round((win[-1][1] - win[0][1]) / span, 4)
++
+     def read_errors(self):
+         while not self._stop_event.is_set():
+             try:
+@@ -4426,6 +4538,15 @@ class DirectorStream:
+             return False
+         return time.monotonic() - self.last_progress > STALL_SECONDS
+ 
++    def stall_detail(self):
++        """P1: which side stopped. A frame write that never returns means FFmpeg stopped reading (its
++        Twitch output or the encoder is blocked); no write at all means the renderer itself hung."""
++        now = time.monotonic()
++        if self.write_blocked_since is not None:
++            return (f"encoder input blocked {now - self.write_blocked_since:.0f} s: FFmpeg is not reading "
++                    "(its output or the encoder stalled)")
++        return f"renderer wrote no frame for {now - self.last_write_done:.0f} s"
++
+     def stop(self):
+         self._stop_event.set()
+         self.cam_reader.stop()
+@@ -4544,7 +4665,9 @@ def _run_loop(cfg, secrets, status, backoff, stop, last_refreshed_slot):
+                 if isinstance(stream, Stream) and not passthrough_allowed(current_decision(cfg=cfg)[0]):
+                     raise RuntimeError('passthrough stopped: no longer in a public stage mode')
+                 if stream.stalled():
+-                    raise RuntimeError(f'no new video for {STALL_SECONDS} s; restarting')
++                    detail = stream.stall_detail() if hasattr(stream, 'stall_detail') else ''
++                    raise RuntimeError(f'no new video for {STALL_SECONDS} s'
++                                       + (f' ({detail})' if detail else '') + '; restarting')
+                 if time.monotonic() - stream.started > 60:
+                     backoff = 3
+ 
+diff --git a/tools/jetson/tests/test_p1_frame_clock.py b/tools/jetson/tests/test_p1_frame_clock.py
+new file mode 100644
+index 0000000..61b98e9
+--- /dev/null
++++ b/tools/jetson/tests/test_p1_frame_clock.py
+@@ -0,0 +1,230 @@
++"""P1 broadcast reliability: the render loop keeps the encoder on the wall clock.
++
++Production reported 29.54 of 30 fps on Dec 6 (the broadcast losing about 54 s per hour) and choppy audio
++and Twitch buffering during the Dec 7 set. The render loop slept ``interval - elapsed`` after each frame, so
++every slow frame was lost for good; the real-time audio mixer then backed up behind the video until the
++stage-microphone queue overflowed. These tests pin the replacement: an absolute frame schedule that repeats
++the last picture after a slow frame (bounded) and restarts after a long stall, plus the delivery counters
++that make the problem visible in ``status.json``.
++"""
++import importlib.util
++import os
++import random
++import shutil
++import tempfile
++import time
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest import mock
++
++REPO = Path(__file__).resolve().parents[3]
++STREAM = REPO / "tools" / "jetson" / "box2_stream.py"
++
++
++def load_stream_module(home):
++    os.environ["BOX2_HOME"] = str(home)
++    try:
++        spec = importlib.util.spec_from_file_location(f"box2_stream_p1_{int(time.monotonic() * 1e6)}", STREAM)
++        mod = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(mod)
++        return mod
++    finally:
++        os.environ.pop("BOX2_HOME", None)
++
++
++class FakeClock:
++    def __init__(self):
++        self.t = 1000.0
++
++    def __call__(self):
++        return self.t
++
++
++def simulate(clock_factory, render_costs, interval):
++    """Run a render loop on a fake clock. Returns (wall seconds, frames handed to the encoder)."""
++    clock = FakeClock()
++    fc = clock_factory(clock)
++    start = clock.t
++    written = 0
++    for cost in render_costs:
++        loop_start = clock.t
++        clock.t += cost
++        written += 1 + fc.after_frame(clock.t - loop_start)
++        clock.t += fc.sleep_s()
++    return clock.t - start, written
++
++
++def simulate_old(render_costs, interval, oversleep=0.0):
++    """The deployed loop: sleep(interval - elapsed) after each frame."""
++    t, written = 0.0, 0
++    for cost in render_costs:
++        t += cost
++        written += 1
++        need = interval - cost
++        if need > 0.002:
++            t += need + oversleep
++    return t, written
++
++
++class FrameClockTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.home = Path(tempfile.mkdtemp(prefix="box2-p1fc-"))
++        cls.bs = load_stream_module(cls.home)
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.home, True)
++
++    def make(self, interval, **kw):
++        return lambda clock: self.bs.FrameClock(interval, clock=clock, **kw)
++
++    def test_on_time_frames_are_never_repeated(self):
++        interval = 0.1
++        wall, written = simulate(self.make(interval), [0.03] * 1000, interval)
++        self.assertAlmostEqual(wall, 100.0, delta=interval)
++        self.assertEqual(written, 1000)
++
++    def test_slow_frames_are_made_up_and_the_old_loop_falls_behind(self):
++        # Every tenth frame takes 2.5 slots (a heavy detection or overlay frame); the rest 0.4 of a slot.
++        interval = 1.0 / 15
++        costs = [interval * (2.5 if i % 10 == 9 else 0.4) for i in range(3000)]
++        wall, written = simulate(self.make(interval), costs, interval)
++        media = written * interval
++        self.assertLess(abs(wall - media), 2 * interval, (wall, media))  # on the wall clock
++        old_wall, old_written = simulate_old(costs, interval)
++        old_speed = old_written * interval / old_wall
++        self.assertLess(old_speed, 0.9)  # the deployed loop: 13% behind real time under the same load
++
++    def test_the_deployed_loop_loses_time_even_without_slow_frames(self):
++        # A 1 ms oversleep per frame at 15 fps is 1.5% slow: the 29.54-of-30 fps seen in production.
++        interval = 1.0 / 15
++        t, n = simulate_old([0.02] * 900, interval, oversleep=0.001)
++        self.assertAlmostEqual(n * interval / t, 0.985, delta=0.002)
++
++    def test_random_overruns_stay_on_the_wall_clock(self):
++        rng = random.Random(7)
++        interval = 0.1
++        costs = [rng.choice((0.02, 0.05, 0.09, 0.14, 0.31)) for _ in range(5000)]
++        wall, written = simulate(self.make(interval), costs, interval)
++        self.assertLess(abs(wall - written * interval), 2 * interval)
++
++    def test_a_long_stall_restarts_the_schedule_instead_of_a_burst(self):
++        clock = FakeClock()
++        fc = self.bs.FrameClock(0.1, clock=clock)
++        fc.after_frame(0.01)
++        clock.t += 3.0  # the whole process stalled; the audio mixer skipped this time too
++        self.assertEqual(fc.after_frame(3.0), 0)
++        self.assertEqual(fc.resets, 1)
++        clock.t += fc.sleep_s()
++        self.assertEqual(fc.after_frame(0.01), 0)
++
++    def test_repeats_are_bounded_per_frame(self):
++        clock = FakeClock()
++        fc = self.bs.FrameClock(0.1, clock=clock, max_repeats=4)
++        fc.after_frame(0.0)
++        clock.t += 0.95  # one frame took 9.5 slots, under the 1 s catch-up limit
++        self.assertEqual(fc.after_frame(0.95), 4)  # at most 4 repeats at once
++        self.assertEqual(fc.after_frame(0.0), 2)  # the rest follows with the next frame
++        self.assertEqual(fc.after_frame(0.0), 0)  # back on schedule
++        snap = fc.snapshot()
++        self.assertEqual((snap["rendered"], snap["repeated"], snap["overruns"], snap["resets"]), (4, 6, 1, 0))
++        self.assertGreater(fc.sleep_s(), 0.0)
++
++    def test_watchdog_names_the_stalled_side(self):
++        # Dec 6: three "no new video for 20 s" restarts, and the journal could not say which side stopped.
++        now = time.monotonic()
++        detail = self.bs.DirectorStream.stall_detail
++        blocked = detail(SimpleNamespace(write_blocked_since=now - 25.0, last_write_done=now - 25.0))
++        self.assertIn("encoder input blocked 25 s", blocked)
++        hung = detail(SimpleNamespace(write_blocked_since=None, last_write_done=now - 21.0))
++        self.assertIn("renderer wrote no frame for 21 s", hung)
++
++    def test_speed_window_from_progress_lines(self):
++        obj = SimpleNamespace(stats={})
++        note = self.bs.DirectorStream._note_speed
++        for i in range(70):
++            media = i * 0.985
++            note(obj, f"00:{int(media // 60):02d}:{media % 60:09.6f}", now_mono=500.0 + i)
++        self.assertAlmostEqual(obj.stats["speed_60s"], 0.985, delta=0.001)
++
++
++class MixerCounterTests(unittest.TestCase):
++    """The mixer counts what a listener hears as choppy audio."""
++
++    def test_overflowing_microphone_queue_is_counted(self):
++        home = Path(tempfile.mkdtemp(prefix="box2-p1mx-"))
++        self.addCleanup(shutil.rmtree, home, True)
++        bs = load_stream_module(home)
++        chunk = b"\x01\x00" * (bs.BroadcastAudioMixer.CHUNK_FRAMES * 2)
++
++        class FakeProc:
++            def __init__(self):
++                self.left = 12
++                self.stdout = self
++
++            def read(self, n):
++                if self.left <= 0:
++                    mixer._stop_event.set()
++                    return b""
++                self.left -= 1
++                return chunk
++
++            def poll(self):
++                return 0
++
++            def terminate(self):
++                pass
++
++            def kill(self):
++                pass
++
++            def wait(self, timeout=None):
++                return 0
++
++        with mock.patch.object(bs.subprocess, "Popen", side_effect=OSError("blocked")):
++            mixer = bs.BroadcastAudioMixer(cfg={"radio_control_enabled": False, "stage_mic_enabled": False,
++                                                "music_dir": str(home / "m"), "ads_dir": str(home / "a"),
++                                                "stage_beds_dir": str(home / "b")},
++                                           authority_getter=lambda: SimpleNamespace(room_audio=True, asr=False),
++                                           ip=None, cam0_url_getter=lambda: str(home / "mic.flv"))
++        try:
++            mixer.stage_mic_enabled = True
++            self.assertEqual(mixer.audio_policy.authorized_nvr_channel, 0)
++            with mock.patch.object(bs, "verify_audio_provenance",
++                                   return_value=SimpleNamespace(authorized=True, status_code="AUTHORIZED",
++                                                                source_id="t", reason="t")), \
++                    mock.patch.object(bs.subprocess, "Popen", return_value=FakeProc()), \
++                    mock.patch.object(bs.time, "sleep"):
++                mixer._stop_event.clear()
++                mixer._mic_reader_worker()
++            # 12 chunks into a 5-chunk queue that nobody drains: 7 discarded, and counted.
++            self.assertEqual(mixer.audio_health["mic_chunks_dropped"], 7)
++        finally:
++            mixer.stop()
++
++
++class BenchToolTests(unittest.TestCase):
++    """The offline bench runs the real stream: slow frames no longer slow the broadcast down."""
++
++    def test_real_stream_keeps_real_time_with_slow_frames(self):
++        import json
++        import subprocess
++        import sys
++        bench = REPO / "tools" / "m0" / "p1_av_bench.py"
++        res = subprocess.run([sys.executable, str(bench), "--checkout", str(REPO), "--seconds", "28", "--warmup", "8",
++                              "--heavy-every", "5", "--heavy-ms", "250", "--label", "ci"],
++                             capture_output=True, text=True, timeout=600)
++        self.assertEqual(res.returncode, 0, res.stdout[-1500:] + res.stderr[-1500:])
++        report = json.loads(res.stdout[res.stdout.index("{"):])
++        # Every fifth frame overruns its 100 ms slot by ~200 ms. The deployed loop ran at ~0.7 of real time
++        # under this load; the frame clock repeats pictures and stays on time.
++        self.assertGreater(report["speed"], 0.97, report)
++        self.assertGreater(report["frame_clock"].get("repeated", 0), 0, report)
++        self.assertEqual(report["frame_clock"].get("resets", 0), 0, report)
++        self.assertEqual(report["output"]["gap_runs"], 0, report)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/m0/p1_av_bench.py b/tools/m0/p1_av_bench.py
+new file mode 100644
+index 0000000..f19b1a9
+--- /dev/null
++++ b/tools/m0/p1_av_bench.py
+@@ -0,0 +1,314 @@
++#!/usr/bin/env python3
++"""Offline A/V timing bench for the BOX 2 broadcast pipeline (local files only; no camera, NVR or Twitch).
++
++It runs the real ``DirectorStream`` of a given checkout, with its real audio mixer and its real FFmpeg encoder
++command, on a synthetic camera file. The only stand-in is the stage microphone: a synthetic real-time 1 kHz
++tone that is pushed into the mixer's microphone queue on a wall-clock schedule, exactly as a live microphone
++delivers it. The tone generator counts the chunks the queue throws away when it is full.
++
++It measures what a viewer would notice:
++
++* ``speed``: encoded media seconds per wall-clock second, after the warm-up. Below 1.0 the broadcast falls
++  behind real time, so a Twitch player drains its buffer and stalls.
++* ``mic_chunks_dropped``: 50 ms pieces of the stage microphone discarded before mixing (choppy speech).
++* ``audio_gaps``: silent 10 ms windows inside the tone in the encoded output (audio underruns).
++
++It proves nothing about the Jetson, the network or Twitch: it compares code under the same local conditions.
++``--frame-cost-ms`` and ``--heavy-*`` add a fixed render cost per frame (a sleep in the overlay step) so a
++fast development machine can stand in for a slower one; say so whenever you quote a result.
++
++    python3 tools/m0/p1_av_bench.py --checkout . --seconds 90 --label branch
++    python3 tools/m0/p1_av_bench.py --checkout /path/to/ab97b31 --frame-cost-ms 40 --label deployed-40ms
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import math
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++from pathlib import Path
++
++TONE_HZ = 1000.0
++TONE_DBFS = -12.0
++GAP_DBFS = -45.0
++
++
++def _ffmpeg() -> str:
++    return shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
++
++
++def _ffprobe() -> str:
++    return shutil.which("ffprobe") or "/usr/bin/ffprobe"
++
++
++# ----------------------------------------------------------------------------------------------- parent side
++
++def prepare(work: Path, args) -> None:
++    jetson = Path(args.checkout).resolve() / "tools" / "jetson"
++    example = json.loads((jetson / "config.json.example").read_text())
++    cfg = {k: v for k, v in example.items()
++           if k not in ("nvr_mac", "nvr_user", "nvr_password", "twitch_key", "twitch_server")}
++    cfg.update({
++        "stream_mode": "director",
++        "clip_dir": str(work / "clips"), "clip_segment_wrap": 64,
++        "source_pace_fps": args.src_fps,
++        "output_width": args.out_w, "output_height": args.out_h,
++        # Nothing reaches a device or the network; no ASR model, no chess engine.
++        "radio_control_enabled": False, "chessheat_enabled": False, "live_captions_enabled": False,
++        "stage_mic_enabled": True,        # the bench replaces the reader with its synthetic tone
++        "gate_mic_offstage": False,       # the synthetic camera never frames a performer
++        "music_dir": str(work / "media" / "music"), "ads_dir": str(work / "media" / "ads"),
++        "stage_beds_dir": str(work / "media" / "beds"),
++        "sessions": {"dir": str(work / "sessions"), "asr_engine": "none"},
++    })
++    if args.output_fps:
++        cfg["output_fps"] = args.output_fps
++    for d in ("media/music", "media/ads", "media/beds"):
++        (work / d).mkdir(parents=True, exist_ok=True)
++    (work / "config.json").write_text(json.dumps(cfg, indent=1))
++    (work / "state.json").write_text(json.dumps({"desired": "on", "view": "stage", "captions": {"enabled": False}}))
++    (work / "ticker.json").write_text(json.dumps({"live_captions": {"enabled": False}}))
++    gen = subprocess.run(
++        [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin",
++         "-f", "lavfi", "-i", f"testsrc2=size={args.src_w}x{args.src_h}:rate={args.src_fps}:duration={args.seconds + 30:.0f}",
++         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", str(int(args.src_fps * 2)),
++         "-y", str(work / "synthetic_source.mp4")], capture_output=True, text=True, timeout=300)
++    if gen.returncode != 0:
++        raise SystemExit("could not make the synthetic source: " + gen.stderr[-300:])
++
++
++def analyse_audio(path: Path, skip_s: float) -> dict:
++    """Silent 10 ms windows inside the tone, after skip_s of output media time."""
++    pcm = subprocess.run([_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(path),
++                          "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"],
++                         capture_output=True, timeout=600).stdout
++    import array
++    samples = array.array("h")
++    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
++    win = 480
++    first = int(skip_s * 48000) // win
++    gaps = runs = 0
++    in_gap = False
++    rms_sum = n = 0
++    for w in range(first, len(samples) // win):
++        seg = samples[w * win:(w + 1) * win]
++        rms = math.sqrt(sum(s * s for s in seg) / win) / 32768.0
++        dbfs = 20.0 * math.log10(max(rms, 1e-7))
++        if dbfs < GAP_DBFS:
++            gaps += 1
++            if not in_gap:
++                runs += 1
++            in_gap = True
++        else:
++            in_gap = False
++            rms_sum += dbfs
++            n += 1
++    return {"audio_s": round(len(samples) / 48000.0, 2), "gap_windows_10ms": gaps, "gap_runs": runs,
++            "tone_level_dbfs": round(rms_sum / n, 1) if n else None}
++
++
++def probe(path: Path) -> dict:
++    out = subprocess.run([_ffprobe(), "-v", "error", "-show_entries", "stream=codec_type,nb_read_frames,duration",
++                          "-count_frames", "-show_entries", "format=duration", "-of", "json", str(path)],
++                         capture_output=True, text=True, timeout=600)
++    try:
++        info = json.loads(out.stdout or "{}")
++    except ValueError:
++        info = {}
++    res = {"duration_s": round(float(info.get("format", {}).get("duration") or 0.0), 2)}
++    for s in info.get("streams", []):
++        if s.get("codec_type") == "video":
++            res["video_frames"] = int(s.get("nb_read_frames") or 0)
++    return res
++
++
++def run_parent(args) -> dict:
++    work = Path(tempfile.mkdtemp(prefix="box2-p1bench-"))
++    try:
++        prepare(work, args)
++        cmd = [sys.executable, str(Path(__file__).resolve()), "--child", "--work", str(work)] + args.passthrough
++        if args.cpus:
++            cmd = ["taskset", "-c", args.cpus] + cmd
++        env = dict(os.environ, BOX2_HOME=str(work), BOX2_DRY_RUN="1", PYTHONDONTWRITEBYTECODE="1")
++        child = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.seconds + 300)
++        report_path = work / "bench_report.json"
++        if not report_path.exists():
++            raise SystemExit("bench child failed:\n" + child.stdout[-2000:] + child.stderr[-3000:])
++        report = json.loads(report_path.read_text())
++        out = work / "out.flv"
++        if out.exists():
++            report["output"] = probe(out)
++            report["output"].update(analyse_audio(out, skip_s=report.get("warmup_media_s", 0.0) + 1.0))
++        report["label"] = args.label
++        report["conditions"] = {
++            "checkout": str(Path(args.checkout).resolve()), "seconds": args.seconds, "warmup_s": args.warmup,
++            "source": f"{args.src_w}x{args.src_h}@{args.src_fps}", "output": f"{args.out_w}x{args.out_h}",
++            "frame_cost_ms": args.frame_cost_ms, "heavy_every": args.heavy_every, "heavy_ms": args.heavy_ms,
++            "cpus": args.cpus or "all", "machine": os.uname().machine,
++            "note": "offline bench on a development machine; not the Jetson, not the network, not Twitch",
++        }
++        return report
++    finally:
++        if not args.keep:
++            shutil.rmtree(work, ignore_errors=True)
++        else:
++            print(f"kept: {work}", file=sys.stderr)
++
++
++# ------------------------------------------------------------------------------------------------ child side
++
++def run_child(args) -> None:
++    work = Path(args.work)
++    checkout = Path(args.checkout).resolve()
++    sys.path[:0] = [str(checkout / "tools" / "jetson"), str(checkout)]
++    import numpy as np
++    import box2_stream as b2s
++
++    stats = {"mic_chunks_pushed": 0, "mic_chunks_dropped": 0}
++    amp = 10 ** (TONE_DBFS / 20.0)
++
++    def synthetic_mic(self):
++        """Real-time stage microphone: one 50 ms chunk per 50 ms of wall clock, phase-continuous."""
++        self._active_mic_kind = "usb_stage_mic"
++        self._active_mic_id = "alsa:hw:9,0 (bench synthetic tone)"
++        n = self.CHUNK_FRAMES
++        t_index = 0
++        next_t = time.monotonic()
++        while not self._stop_event.is_set():
++            now = time.monotonic()
++            if now < next_t:
++                time.sleep(min(0.01, next_t - now))
++                continue
++            next_t += self.CHUNK_SEC
++            if not self._room_audio_allowed():
++                continue
++            idx = np.arange(t_index, t_index + n)
++            t_index += n
++            mono = (amp * np.sin(2.0 * math.pi * TONE_HZ * idx / self.SAMPLE_RATE) * 32767.0).astype(np.int16)
++            chunk = np.repeat(mono[:, None], 2, axis=1).tobytes()
++            with self._mic_lock:
++                if self._mic_queue.maxlen is not None and len(self._mic_queue) >= self._mic_queue.maxlen:
++                    stats["mic_chunks_dropped"] += 1
++                self._mic_queue.append(chunk)
++                self._last_mic_chunk_mono = time.monotonic()
++            stats["mic_chunks_pushed"] += 1
++
++    b2s.BroadcastAudioMixer._mic_reader_worker = synthetic_mic
++
++    frame_no = [0]
++    if args.frame_cost_ms or args.heavy_ms:
++        original_draw = b2s.TickerOverlay.draw
++
++        def costly_draw(self, *a, **k):
++            frame_no[0] += 1
++            cost = args.frame_cost_ms
++            if args.heavy_every and frame_no[0] % args.heavy_every == 0:
++                cost += args.heavy_ms
++            if cost:
++                time.sleep(cost / 1000.0)
++            return original_draw(self, *a, **k)
++
++        b2s.TickerOverlay.draw = costly_draw
++
++    cfg = json.loads((work / "config.json").read_text())
++    report = {"result": "FAIL"}
++    stream = None
++    try:
++        stream = b2s.DirectorStream(str(work / "synthetic_source.mp4"), str(work / "out.flv"), [], cfg,
++                                    cam2_url=None, ip=None, token=None)
++        report["stream_fps_setting"] = stream.fps
++        t_start = time.monotonic()
++        time.sleep(args.warmup)
++        def out_s():
++            v = str(stream.stats.get("out_time") or "00:00:00")
++            try:
++                h, m, s = v.split(":")
++                return int(h) * 3600 + int(m) * 60 + float(s)
++            except ValueError:
++                return 0.0
++        o1, w1, f1 = out_s(), time.monotonic(), stream.stats.get("frame", 0)
++        d1, p1 = stats["mic_chunks_dropped"], stats["mic_chunks_pushed"]
++        ah1 = dict(stream.stats.get("audio_health") or {})
++        while time.monotonic() - t_start < args.seconds:
++            if stream.proc.poll() is not None:
++                report["reason"] = "encoder exited early"
++                break
++            time.sleep(0.5)
++        o2, w2, f2 = out_s(), time.monotonic(), stream.stats.get("frame", 0)
++        wall = w2 - w1
++        report.update({
++            "warmup_media_s": round(o1, 2),
++            "measured_wall_s": round(wall, 1),
++            "media_advanced_s": round(o2 - o1, 2),
++            "speed": round((o2 - o1) / wall, 4) if wall > 0 else None,
++            "output_fps": round((f2 - f1) / wall, 2) if wall > 0 else None,
++            "media_behind_wall_s": round(wall - (o2 - o1), 2),
++            "mic_chunks_pushed": stats["mic_chunks_pushed"] - p1,
++            "mic_chunks_dropped": stats["mic_chunks_dropped"] - d1,
++            "frame_clock": dict(stream.stats.get("frame_clock") or {}),
++            # The P1 counters, over the measured interval (absent in code before the fix).
++            "speed_60s_reported": stream.stats.get("speed_60s"),
++            "render": stream.stats.get("render"),
++            "audio_health": audio_health_delta(ah1, dict(stream.stats.get("audio_health") or {})),
++        })
++        report["result"] = "DONE"
++    except Exception as exc:  # report, never hide
++        report["reason"] = f"{type(exc).__name__}: {exc}"
++    finally:
++        if stream is not None:
++            stream.stop()
++            time.sleep(1.0)
++    (work / "bench_report.json").write_text(json.dumps(report, indent=1))
++
++
++def audio_health_delta(first: dict, last: dict) -> dict:
++    if not last:
++        return {}
++    out = {k: round(v - first.get(k, 0), 3) for k, v in last.items()
++           if isinstance(v, (int, float)) and k != "av_writer_offset_ms"}
++    out["av_writer_offset_ms"] = [first.get("av_writer_offset_ms"), last.get("av_writer_offset_ms")]
++    return out
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--checkout", default=str(Path(__file__).resolve().parents[2]))
++    ap.add_argument("--seconds", type=float, default=90.0)
++    ap.add_argument("--warmup", type=float, default=15.0)
++    ap.add_argument("--src-w", type=int, default=640)
++    ap.add_argument("--src-h", type=int, default=360)
++    ap.add_argument("--src-fps", type=float, default=10.0)
++    ap.add_argument("--out-w", type=int, default=1280)
++    ap.add_argument("--out-h", type=int, default=720)
++    ap.add_argument("--output-fps", type=float, default=None, help="config output_fps (the render rate)")
++    ap.add_argument("--frame-cost-ms", type=float, default=0.0)
++    ap.add_argument("--heavy-every", type=int, default=0)
++    ap.add_argument("--heavy-ms", type=float, default=0.0)
++    ap.add_argument("--cpus", default="", help="taskset CPU list, e.g. 0,1")
++    ap.add_argument("--label", default="")
++    ap.add_argument("--keep", action="store_true")
++    ap.add_argument("--json", default="", help="also write the report here")
++    ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
++    ap.add_argument("--work", default="", help=argparse.SUPPRESS)
++    args = ap.parse_args(argv)
++    if args.child:
++        run_child(args)
++        return 0
++    args.passthrough = ["--checkout", args.checkout, "--seconds", str(args.seconds), "--warmup", str(args.warmup),
++                        "--frame-cost-ms", str(args.frame_cost_ms), "--heavy-every", str(args.heavy_every),
++                        "--heavy-ms", str(args.heavy_ms)]
++    report = run_parent(args)
++    text = json.dumps(report, indent=1)
++    print(text)
++    if args.json:
++        Path(args.json).write_text(text + "\n")
++    return 0 if report.get("result") == "DONE" else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.43.0
+

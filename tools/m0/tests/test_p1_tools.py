@@ -78,6 +78,10 @@ class HelperTests(unittest.TestCase):
         self.assertAlmostEqual(res["longest_gap_s"], 1.033, delta=0.001)
         self.assertEqual(cap.timing_from_pts([i / 30 for i in range(600)])["timestamp_gaps"], 0)
 
+    def test_ffprobe_timestamp_lines_with_and_without_commas(self):
+        self.assertEqual(cap.parse_pts("1.421333,\n1.454667,\nN/A,\n"), [1.421333, 1.454667])
+        self.assertEqual(cap.parse_pts("0.100000\n0.000000\n"), [0.0, 0.1])
+
     def test_redaction_of_structured_records(self):
         rec = {"last_error": f"rtmp://live.twitch.tv/app/{SECRET_KEY}", "nvr_ip": "192.168.1.20",
                "nested": [{"twitch_key": SECRET_KEY, "note": "cam at 192.168.1.21", "subject": "Jane Performer"}],

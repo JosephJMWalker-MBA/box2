@@ -210,21 +210,29 @@ It comes in two forms:
 
 The procedure is the same as for Issue #14 (`SHOW_START.md` §3), outside 9 PM–2 AM, with nobody on stage:
 
+The hotfix goes in its own folder, `~/box2-p1-hotfix`. `~/box2-p1` stays on the development branch,
+because the capture and the endurance monitor live there, not in the hotfix.
+
 ```bash
-cd ~/box2-p1 && git fetch docs/hotfix/p1/p1-hotfix.bundle p1-hotfix && git checkout --detach FETCH_HEAD && git log -3 --format='%H %s'
+cd ~/box2-p1 && git fetch docs/hotfix/p1/p1-hotfix.bundle p1-hotfix && git worktree add --detach ~/box2-p1-hotfix FETCH_HEAD && git -C ~/box2-p1-hotfix log -3 --format='%H %s'
 ```
 
-The third line printed must start with `ab97b31`, the second with `c74ccbb`, and the first must be the P1
-commit named in the README. Then stage it (no production change: drift check, backup, staged dry run):
+Check the three lines printed:
+
+- the first must be the P1 commit named in the README;
+- the second must start with `c74ccbb`;
+- the third must start with `ab97b31`.
+
+Then stage it. This is not a production change: it runs a drift check, a backup and a staged dry run.
 
 ```bash
-python3 ~/box2-p1/tools/deploy/owner_stage_and_collect.py
+python3 ~/box2-p1-hotfix/tools/deploy/owner_stage_and_collect.py
 ```
 
 Install it (production change):
 
 ```bash
-cd ~/box2-p1 && ./tools/jetson/install_service.sh --restart
+cd ~/box2-p1-hotfix && ./tools/jetson/install_service.sh --restart
 ```
 
 Write down the `ROLLBACK.sh` line it prints. Then verify that the new counters appear:
