@@ -67,6 +67,7 @@ echo "alias box2-stream='python3 ~/box2-stream/box2_stream.py'" >> ~/.bashrc && 
 | see or steer what runs between shows (layouts, ChessHeat) | `box2-stream layout status` (`ADAPTIVE_LAYOUTS.md`) |
 | check that tonight's show will start, or start it yourself | `box2-stream show status` (`SHOW_START.md`) |
 | the broadcast buffers or the sound is choppy | preserve and measure first: `BROADCAST_RELIABILITY.md` §1 |
+| install, check or roll back the P1 broadcast hotfix | `P1_INSTALL_DAY.md` (status at any time: `python3 ~/box2-p1/tools/m0/p1_endurance_monitor.py status`) |
 
 `ID` is a session id such as `20261205-214501-pr-3f9a`. Instead of the full id you can type any part of
 it that matches only one session (`3f9a`), or `last` for the newest session with something recorded in it.

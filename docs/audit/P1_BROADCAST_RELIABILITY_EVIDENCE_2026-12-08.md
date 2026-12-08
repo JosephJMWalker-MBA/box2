@@ -199,8 +199,8 @@ FFmpeg 6's ffprobe ends each csv line with a comma. On the Jetson it would have 
 | P3 | NVR recording 9:40–10:15 PM (`nvr-list`/`nvr-download` or the Reolink app) | preservation of the set; the room's own audio for comparison | **NOT RUN** (owner; the NVR commands are untested against this NVR) |
 | P4 | Local ring for Dec 7 | — | **BLOCKED**: the ring holds 12 h (2880 × 15 s); the set has very likely been overwritten. Only clips saved from it survive (`box2-stream clips`). |
 | P5 | Baseline: `p1_endurance_monitor.py --hours 1` on today's code | the deployed program's real speed on the Jetson | **NOT RUN** (owner, read-only) |
-| P6 | Fix install (`docs/hotfix/p1/`) | — | **BLOCKED**: production change; separate approval |
-| P7 | Five-hour endurance test, all criteria A1–A6 and B1–B4 | production acceptance | **BLOCKED**: physical, live; separate approval |
+| P6 | Fix install (`docs/hotfix/p1/`) | — | **NOT RUN**: approved by the owner on 2026-12-08 (exactly `5e74895`, outside 9 PM–2 AM); owner-run with `docs/runbooks/P1_INSTALL_DAY.md`; no device access here |
+| P7 | Five-hour endurance test, all criteria (`BROADCAST_RELIABILITY.md` §3) | production acceptance | **NOT RUN**: owner-run after the install and the smoke test (section 9) |
 
 **What would refute the diagnosis for Dec 7:** a speed of 0.99 or more during the set with no microphone
 queue overflow. Then look downstream: dropouts in the VOD but not in local media point to the uplink or
@@ -216,3 +216,75 @@ Twitch ingest, and Twitch Inspector shows it.
 - Repeated frames make motion less smooth when the renderer is slow. The fix keeps the broadcast on time
   and the audio intact. It does not make the Jetson faster. If repeats exceed 5 % on the Jetson, lowering
   the per-frame load is an owner decision.
+
+## 9. Install-day preparation (owner approval of 2026-12-08)
+
+The owner approved installing exactly `5e74895`, which carries the Issue #14 fix, outside the 9 PM–2 AM
+window. The approval comes with these requirements:
+
+- preserve the evidence first;
+- verify the deployed hashes;
+- run a pre-show smoke test, then the five-hour endurance test;
+- track repeated frames as well as the other measures;
+- keep the repaired pacing apart from the unresolved watchdog stalls.
+
+No computer folder is attached to this session (`list_computer_folders` returned none), so nothing here ran
+on the Jetson. The hotfix itself is unchanged: same bundle, same commit, same file hashes.
+
+What was added on the branch, all owner-run and read-only:
+
+- `docs/runbooks/P1_INSTALL_DAY.md`: exact commands for these steps:
+  - the time guard;
+  - preservation;
+  - staging;
+  - install without `--restart`;
+  - verifying the files;
+  - the restart;
+  - status;
+  - the smoke test;
+  - the endurance test;
+  - acceptance;
+  - rollback.
+- `docs/hotfix/p1/expected-before-ab97b31.sha256` (34 files) and `expected-after-5e74895.sha256` (35
+  files, `box2_showstart.py` added).
+- `p1_endurance_monitor.py`:
+  - `status` and `smoke` commands;
+  - per-minute new-picture fraction;
+  - repeated and frozen pictures in the recording's camera area;
+  - CPU, memory, GPU and clock of the service and its FFmpeg children;
+  - watchdog stalls classified by cause, in their own section;
+  - counters followed across encoder restarts;
+  - scheduled VOD rollovers allowed;
+  - device-reported private-mode isolation;
+  - an installed-revision check.
+- `p1_broadcast_capture.py`: `picture_changes()` (centre-half crop, `mpdecimate` with strict thresholds,
+  `freezedetect` 1 s), also in `analyse`, which the owner runs on the VOD.
+
+| # | Check | Command or method | Evidence | Disposition |
+|---|---|---|---|---|
+| K16 | The manifests describe real installs | sandbox home: `install_service.sh` from `ab97b31`, then from `5e74895` (systemctl and loginctl stubbed, `USER=owner`), `sha256sum -c` each manifest | before: 34/34 OK on the `ab97b31` install; after: 35/35 OK; `INSTALLED_FROM.txt` line 1 names `5e748955…` | PASS (sandbox) |
+| K17 | The runbook's commands work as written | the section 0, 2.3, 4 and 9 lines run verbatim in the sandbox (the restart goes to the stub) | guard: `OK: 1736` (17:36 New York) and 9 boundary values (0229 STOP, 0230 OK, 2029 OK, 2030 STOP …); archive of 48 entries; `config.json`, `ticker.json` and `jokes.json` OK after the install (owner edits kept); rollback: "ROLLED BACK: ALL OK", `box2_showstart.py` removed | PASS (sandbox); on the Jetson NOT RUN |
+| K18 | Rollback restores the install record | the sandbox after `ROLLBACK.sh` | **Finding:** `ROLLBACK.sh` leaves `INSTALLED_FROM.txt` naming `5e74895`. The runbook now restores it from the 2.3 archive, and the sandbox then prints `ab97b31…`. The installer is unchanged: the hotfix is not modified | PASS (with the added step) |
+| K19 | No other page undoes the fix | review of the runbooks | **Finding:** `SHOW_START.md` §3 installs `c74ccbb` on its own with `--restart`. Run after this install, it would remove the P1 fix. It is marked superseded | PASS |
+| K20 | The preset record before and after is read-only | `BOX2_HOME=<sandbox> python3 tools/jetson/box2_stream.py camera-probe --json --out …`, with the production folder's file list, sizes and times compared before and after | unchanged; the probe then stopped because this container has no `ip` command (the Jetson does) | PASS (read-only); against the real NVR NOT RUN |
+| K21 | The picture measurement on real FFmpeg files | `MediaAnalysisTests` and a 1080p bench in the scratch area | noisy live camera: 0.4 % repeats; camera at half the broadcast rate: 50 % repeats; a 2 s stop with perfect timestamps: 1 freeze of 2 s found while the timestamp check sees 0 gaps; a 1 s timestamp hole also counts as a 1 s freeze | PASS |
+| K22 | **Limit found:** a still scene the encoder smooths reads as repeated | faint noise (`noise=alls=3`) at 320×180, x264 `ultrafast` at its default quality | 94 % "repeats" in a clip that had none | recorded: the recording-based checks are REVIEW, never FAIL, and the device counters decide |
+| K23 | The judge keeps the problems apart | `EnduranceJudgeTests` (17 tests) | repeats at 10 pictures/s for 2 minutes: pacing PASS, repeats over the run PASS, worst minute **FAIL**; a watchdog restart: pacing and audio PASS, watchdog **FAIL** ("encoder input blocked"), continuity FAIL; a VOD rollover is not a restart; the microphone is judged only with room audio on air; memory growth, temperature and memory floor; the smoke test's private-mode isolation; a wrong revision fails | PASS (unit) |
+| K24 | `status` and `smoke` are read-only and redacted | `test_smoke_and_status_commands`, `test_monitor_run_is_read_only_and_redacts_samples` | file hashes of the fake production folder unchanged; stream key, address and NVR password absent from the output; folder mode 700 | PASS (unit) |
+| P8 | Install of `5e74895`, files verified | `P1_INSTALL_DAY.md` §1–5 | — | **NOT RUN** (owner; approved) |
+| P9 | Pre-show smoke test (automated and seven manual checks) | `P1_INSTALL_DAY.md` §6 | — | **NOT RUN** (owner) |
+| P10 | Five-hour endurance test | `P1_INSTALL_DAY.md` §7–8 | — | **NOT RUN** (owner) |
+| P11 | Issue #11 next work (terminal controls, continuous stage light, private overtime) | — | — | **BLOCKED**: it starts only after physical acceptance |
+
+**Limits that remain:**
+
+- **The 20-second watchdog class is unresolved.** The hotfix names the stalled side (renderer or FFmpeg
+  input). Independent output recovery (M3) is the fix, and it is not in the hotfix.
+- **The device does not report the camera's own picture rate.** A camera that delivers fewer pictures than
+  the broadcast rate shows only in the recording and VOD measurements, which are heuristic (K22).
+- **The monitor is the device's view.** Viewer experience needs the phone checks, the VOD analysis and Twitch
+  Inspector.
+- **The NVR export commands and `camera-probe` have not run against this NVR.** The Reolink app is the
+  fallback for both.
+- **Passing tests and sandbox rehearsals are not evidence of physical broadcast operation.**
+
