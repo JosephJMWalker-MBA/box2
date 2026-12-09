@@ -87,10 +87,50 @@ python3 ~/box2-p1/tools/deploy/p1_install.py checkpoints
 python3 ~/box2-p1/tools/m0/p1_endurance_monitor.py status
 ```
 
-Plan the day so that CP4 to CP7 all finish by **8:15 PM**. Start them in the early afternoon. The five-hour
-test (CP8) needs a show night: `diagnose` says whether tonight is one by the default schedule. **Tuesday is
-reserved**, so a Tuesday install is tested on Wednesday night. The hotfix then runs through a day of
-standby first.
+## First, before the install day: the Dec 7 evidence
+
+The Dec 7 evidence is perishable; the install is not. Preserve it as soon as you can, in this order. All of
+it is read-only and changes nothing on the Jetson.
+
+1. **The Twitch VOD.** Use your own computer: Creator Dashboard → Content → Video Producer → the past
+   broadcast that covers Dec 7, 9:40–10:15 PM → Download. Keep the file private.
+
+   Twitch keeps past broadcasts 7 days by default (14 for Affiliates, 60 for Partners). Because the stream
+   runs around the clock, the broadcast holding the set may have begun before Dec 7. If Twitch counts the
+   days from that start, it expires earlier than Dec 14. **Do not count on Dec 14.**
+2. **The NVR footage.** In the Reolink app: Playback → Dec 7, 9:40–10:15 PM, the stage channel →
+   download.
+   - On the venue's own Wi-Fi, the download stays on the local network.
+   - From outside the venue, it goes up the venue's internet connection, which the broadcast uses. Do that
+     only outside 8:30 PM–2:30 AM.
+3. **On the Jetson, outside 8:30 PM–2:30 AM:**
+   - CP0 below (get the tools, `diagnose`);
+   - then **CP2a** only (the Dec 7 capture).
+
+   The capture reads Dec 7's journal, which the system eventually rotates away, and keeps anything of the
+   set that survived. The 12-hour local ring has almost certainly overwritten the set itself.
+
+   **The capture has no time guard of its own: check the clock before you start it.** It decodes
+   recordings, at the lowest priority.
+
+CP3 accepts an evidence folder captured on an earlier day.
+
+## Then the install day
+
+Plan the install day so that CP4 to CP7 all finish by **8:15 PM**. Start them in the early afternoon. If a
+deadline in the table above has passed, the tool refuses that step: pick another day. Do not compress the
+steps.
+
+The five-hour test (CP8) needs a show night. `diagnose` says whether tonight is one by the default
+schedule. **Tuesday is reserved**, so a Tuesday install is tested on Wednesday night; the hotfix then runs
+through a day of standby first.
+
+On the install day:
+
+- run CP0 again;
+- then CP1;
+- skip CP2a if it is already done;
+- then CP2b, CP3 and the rest.
 
 ---
 
@@ -166,7 +206,9 @@ If the folder exists already, it only checks it.
 
 ## CP2. The Dec 7 evidence and the camera presets (read-only)
 
-**CP2a: the Dec 7 set** (read-only; analyses at the lowest priority, one FFmpeg thread):
+**CP2a: the Dec 7 set.** Skip this if you already ran it (see "First, before the install day"). It is
+read-only, outside 8:30 PM–2:30 AM only; check the clock, because the capture does not. It analyses at the
+lowest priority, with one FFmpeg thread.
 
 ```bash
 if python3 ~/box2-p1/tools/m0/p1_broadcast_capture.py --copy-media --copy-private; then echo "CP2a PASS"; else echo "CP2a FAIL (exit $?): stop"; fi
@@ -177,11 +219,8 @@ It prints `Evidence folder: ~/box2-p1-evidence-<UTC>`:
 - `shareable/` inside it is redacted;
 - `private/` holds media and captions. Keep it on the Jetson or a private disk.
 
-Two more Dec 7 sources are kept elsewhere:
-
-- **The Twitch VOD.** Download it on your own computer: Creator Dashboard → Content → Video Producer → Dec 7
-  → Download. Twitch keeps it until about **Dec 14**.
-- **The NVR footage.** In the Reolink app: Playback → Dec 7, 9:40–10:15 PM → download.
+The Twitch VOD and the NVR footage of Dec 7 are kept elsewhere. They should already be downloaded (see
+"First, before the install day").
 
 **CP2b: the camera presets, before.** First **screenshot** the preset list in the Reolink app, with presets
 16, 17, 18 and the others. Then record the camera's own list. This sends only read (`Get…`) commands to the
@@ -547,8 +586,14 @@ python3 ~/box2-p1/tools/m0/p1_endurance_monitor.py status
 **Expect** the earlier revision under `installed from`, and dashes for the counters: the old code reports
 none.
 
-The installer's own `ROLLBACK.sh` stays in its backup folder. It restores the program files but not
-`INSTALLED_FROM.txt`, and it has no time guard. Do not use it unless you are told to.
+**Residual hazard, kept on purpose: the installer's own `ROLLBACK.sh`.** It stays in the installer's
+backup folder, because the hotfix is not modified. Compared with `p1_install.py rollback`:
+
+- it has **no time guard**;
+- it does not verify its source first;
+- it does not restore `INSTALLED_FROM.txt`.
+
+**Never use it.** The only rollback is `p1_install.py rollback`.
 
 ## What stays limited after a successful test
 
@@ -563,5 +608,8 @@ The installer's own `ROLLBACK.sh` stays in its backup folder. It restores the pr
   morning, not during the show.
 - **The install tool was rehearsed in a sandbox, not on the Jetson.** The real ab97b31 install, hotfix bundle,
   staging script and 5e74895 installer were used, with stand-ins for systemd and the broadcast service
-  (evidence record, K28). The Jetson run is the first real one.
+  (evidence record, K32). The Jetson run is the first real one.
+- **The installer's own `ROLLBACK.sh` is a residual hazard.** It is unguarded and stays in the backup
+  folder. Use only `p1_install.py rollback` (section R).
+- **The Dec 7 capture (CP2a) has no time guard of its own.** Its time limit is in this runbook only.
 - **One night is one sample.** A pass shows the repair held under that night's load.

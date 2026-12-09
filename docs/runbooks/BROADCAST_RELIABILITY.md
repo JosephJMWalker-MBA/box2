@@ -28,11 +28,12 @@ expire.
 | Source | Kept for | What it shows | How |
 |---|---|---|---|
 | Local broadcast ring (`clips/ring`) | **12 hours** (2880 × 15 s segments). The set has very likely been overwritten already. | exactly what the Jetson sent | `box2-stream clips` lists detected sets and saved clips. A clip saved from the set is kept in `clips/saved/`. The capture below copies anything that survived. |
-| Twitch VOD (past broadcast) | 7 days by default, so until about **Dec 14**. Longer for Affiliates and Partners. | exactly what viewers received | Creator Dashboard → Content → Video Producer → the Dec 7 broadcast → **Download**. Keep the file on your own computer. |
-| NVR recording of the stage camera | until the NVR disk wraps (days to weeks) | the room itself, independent of the stream | Reolink app or client: Playback → Dec 7, 9:40–10:15 PM, the stage channel → download. Alternatively use `nvr-list` and then `nvr-download` below. |
+| Twitch VOD (past broadcast) | 7 days by default (14 for Affiliates, 60 for Partners). The stream runs around the clock, so the past broadcast holding the set may have begun before Dec 7; if the days count from its start, it expires earlier than Dec 14. **Do not count on Dec 14.** Download it first. | exactly what viewers received | Creator Dashboard → Content → Video Producer → the Dec 7 broadcast → **Download**. Keep the file on your own computer. |
+| NVR recording of the stage camera | until the NVR disk wraps (days to weeks) | the room itself, independent of the stream | Reolink app or client: Playback → Dec 7, 9:40–10:15 PM, the stage channel → download (on the venue's own network; from outside, only outside 8:30 PM–2:30 AM, since it shares the uplink with the broadcast). Alternatively use `nvr-list` and then `nvr-download` below. |
 | Journal, status, integrity, audit, set and caption records | journal until rotation; the others are kept | what the Jetson logged and measured | the capture below |
 
-On the Jetson, outside show hours or during one (it changes nothing):
+On the Jetson, outside 8:30 PM–2:30 AM only. It changes nothing, but it decodes recordings, and it has no
+time guard of its own: check the clock. (`P1_INSTALL_DAY.md`, "First, before the install day".)
 
 ```bash
 git clone https://github.com/JosephJMWalker-MBA/box2.git ~/box2-p1 && cd ~/box2-p1 && git checkout claude/practical-gates-mq8k03

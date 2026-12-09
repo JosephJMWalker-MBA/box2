@@ -422,3 +422,45 @@ threads, competing with the renderer and the encoder.
 | P21 | Issue #11 | **BLOCKED**: it starts only after the owner reports physical acceptance |
 
 P12–P20 replace P8–P10 (section 9), which pointed at the earlier runbook's sections.
+
+## 11. Owner decision of 2026-12-09, and the state before physical validation
+
+**The decision.** The owner accepted commit `9aee1cd` as the completed *software* deployment-assurance
+checkpoint, on the validation evidence reported in section 10. That acceptance covers the software and
+the procedure only. It is not physical acceptance: no row of section 10d has run.
+
+**What the decision keeps:**
+
+- **The hotfix.** `5e74895`, its bundle and its manifests are preserved unchanged, and so is all earlier
+  evidence.
+- **The schedule.** The Dec 8 deadlines (install by 7:30 PM New York) had passed when the decision was
+  made, at about 8:10 PM. No install on Dec 8. The checkpoint schedule is not compressed, and no safeguard
+  is bypassed.
+- **What comes next.** Preparation for owner-executed CP0–CP9 in the next suitable operational window,
+  which the owner chooses.
+- **Priority one** is preserving the Dec 7 broadcast evidence before it expires or is overwritten.
+- **The criteria stay strict.**
+  - Physical acceptance uses the production criteria (`BROADCAST_RELIABILITY.md` §3; section 10a here).
+  - The CI test's allowance of one microphone gap of 60 ms or less **does not transfer** to production
+    acceptance.
+- **Rollback.** Only the guarded `p1_install.py rollback` is used.
+- **Issue #11** stays blocked. No new features and no broad refactoring.
+
+**Residual hazards, kept and documented:**
+
+| # | Hazard | Why it stays | Control |
+|---|---|---|---|
+| H1 | The 5e74895 installer's own `ROLLBACK.sh` in its backup folder has no time guard, does not verify its source and does not restore `INSTALLED_FROM.txt` | removing or changing it would modify the approved hotfix | `P1_INSTALL_DAY.md` R and "What stays limited": never use it; `SHOW_START.md`'s legacy line points to the guarded tool |
+| H2 | The Dec 7 capture (`p1_broadcast_capture.py`, CP2a) has no time guard of its own; it decodes recordings at the lowest priority with one thread | no new features; it changes nothing in production | the runbooks limit it to outside 8:30 PM–2:30 AM and tell the owner to check the clock |
+| H3 | The Twitch VOD of Dec 7 may expire before Dec 14: Twitch keeps past broadcasts 7 days by default (14 for Affiliates, 60 for Partners). The stream runs around the clock, so the past broadcast holding the set may have begun before Dec 7. Public descriptions of the policy do not say whether the days count from its start | outside this system | download it first (`P1_INSTALL_DAY.md`, "First, before the install day") |
+| H4 | A remote NVR download goes up the venue's internet connection, which the broadcast shares | — | download on the venue's own network, or remotely only outside 8:30 PM–2:30 AM |
+
+**The order of the next evidence.** Every item comes from the real Jetson, NVR and broadcast. Until then,
+each stays **NOT RUN**.
+
+1. Dec 7 Twitch VOD downloaded, privately: P2.
+2. Dec 7 NVR footage downloaded: P3.
+3. CP0 `diagnose` and CP2a capture on the Jetson, outside the window: P12, P14 and P1.
+4. On a chosen install day: CP1, CP2b, CP3 and CP4 to CP7, then CP8 on a show night and CP9 the morning
+   after: P13 and P15 to P20.
+5. Physical acceptance reported by the owner. Only then is Issue #11 (P21) unblocked.
