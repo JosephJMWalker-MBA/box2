@@ -83,6 +83,25 @@ def _zone():
     return ZoneInfo(TZ)
 
 
+# None: FFmpeg's default, which decodes on every core. low_impact() sets 1 for analysis on the Jetson, so a
+# measurement never competes with the broadcast's encoder and renderer for more than a fraction of one core.
+FFMPEG_THREADS: Optional[int] = None
+
+
+def low_impact() -> None:
+    """One FFmpeg decoding/filter thread and the lowest CPU priority for everything this process runs."""
+    global FFMPEG_THREADS
+    FFMPEG_THREADS = 1
+    try:
+        os.nice(19 - os.nice(0))
+    except OSError:
+        pass
+
+
+def _limit() -> List[str]:
+    return ["-threads", str(FFMPEG_THREADS), "-filter_threads", str(FFMPEG_THREADS)] if FFMPEG_THREADS else []
+
+
 def _ffmpeg() -> str:
     return shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
 
@@ -153,7 +172,7 @@ def ring_speed(segments: List[Dict[str, Any]], segment_s: float) -> Optional[flo
 def audio_dropouts(path: Path, max_seconds: Optional[float] = None) -> Dict[str, Any]:
     """Runs of digital silence (20 ms to 1 s) with audio on both sides: what choppy delivery leaves behind.
     Natural pauses in a room keep a noise floor and are not counted."""
-    cmd = [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(path)]
+    cmd = [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", *_limit(), "-i", str(path)]
     if max_seconds:
         cmd += ["-t", str(max_seconds)]
     cmd += ["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"]
@@ -252,7 +271,7 @@ def picture_changes(path: Path, max_seconds: Optional[float] = None, window_s: f
     * freezes: the picture stays the same for FREEZE_MIN_S or longer.
     """
     vf = f"crop=iw/2:ih/2,showinfo,freezedetect=n={FREEZE_NOISE}:d={FREEZE_MIN_S},{REPEAT_FILTER},showinfo"
-    cmd = [_ffmpeg(), "-hide_banner", "-nostdin", "-loglevel", "info", "-i", str(path)]
+    cmd = [_ffmpeg(), "-hide_banner", "-nostdin", "-loglevel", "info", *_limit(), "-i", str(path)]
     if max_seconds:
         cmd += ["-t", str(max_seconds)]
     cmd += ["-map", "0:v:0", "-vf", vf, "-f", "null", "-"]
@@ -327,8 +346,9 @@ def picture_summary(every: Dict[int, int], kept: Dict[int, int], freezes: List[D
 
 def decode_errors(path: Path) -> Dict[str, Any]:
     try:
-        res = subprocess.run([_ffmpeg(), "-hide_banner", "-nostdin", "-v", "error", "-i", str(path), "-f", "null",
-                              "-"], capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
+        res = subprocess.run([_ffmpeg(), "-hide_banner", "-nostdin", "-v", "error", *_limit(), "-i", str(path),
+                              "-f", "null", "-"], capture_output=True, text=True, timeout=3600,
+                             stdin=subprocess.DEVNULL)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"error": type(exc).__name__}
     lines = [ln for ln in res.stderr.splitlines() if ln.strip()]
@@ -720,8 +740,12 @@ def main(argv=None) -> int:
     ap.add_argument("--max-media", type=int, default=400)
     ap.add_argument("--channel", type=int, default=0)
     ap.add_argument("--stream", default="main", choices=("main", "sub"))
+    ap.add_argument("--low-impact", action="store_true",
+                    help="analyse: one FFmpeg thread at the lowest priority (always on for capture)")
     ap.add_argument("--nvr-ip", default="")
     args = ap.parse_args(argv)
+    if args.command == "capture" or args.low_impact:
+        low_impact()  # on the Jetson the broadcast is running: one thread, lowest priority
     if args.command == "analyse":
         if not args.files:
             ap.error("analyse needs one or more media files")

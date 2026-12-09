@@ -6,7 +6,9 @@ evidence that a physical broadcast works: they are the instruments the owner run
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -18,6 +20,7 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 M0_DIR = Path(__file__).resolve().parents[1]
@@ -237,12 +240,13 @@ RENDER = {"fps": 15.0, "size": "1920x1080", "high_res_ingest": True}
 
 def fixed_samples(hours=5.0, every=10.0, speed=0.99995, drops_per_hour=0, since="2026-12-08 21:00:00",
                   repeats_per_s=0.15, spike=None, restart_at_s=None, private_s=0.0, private_flags=None,
-                  room_audio=True):
+                  room_audio=True, drop_at_s=None, underrun_at_s=None, interruption_at_s=None):
     """Status samples as the fixed program writes them: 15 frames a second sent, a few of them repeats. On a
     fixed clock media keeps pace with the wall exactly, so 0.99995 (about 1 s over five hours) stands for
     measurement noise. ``spike`` = (from_s, to_s, repeats_per_s) is a stretch where rendering falls behind
     and the clock fills with repeats; ``restart_at_s`` starts a new encoder run (counters from zero);
-    the first ``private_s`` seconds are in private mode."""
+    the first ``private_s`` seconds are in private mode. A performer is framed for 10 minutes in every 30;
+    ``drop_at_s``, ``underrun_at_s`` and ``interruption_at_s`` add one microphone event at that time."""
     out = []
     n = int(hours * 3600 / every) + 1
     for i in range(n):
@@ -261,14 +265,16 @@ def fixed_samples(hours=5.0, every=10.0, speed=0.99995, drops_per_hour=0, since=
         out.append({"t": 1.8e9 + t, "mono": 100.0 + t, "state": "live", "since": run_since, "restarts": restarts,
                     "mode": "private" if private else "public_stage", "view": "private" if private else "auto",
                     "out_time": f"{int(media // 3600):02d}:{int(media % 3600 // 60):02d}:{media % 60:09.6f}",
-                    "speed_60s": speed, "framed": i % 7 == 0, "render": RENDER, "authorities": flags,
-                    "signal": {"mic_verified": bool(flags["room_audio"]), "av_drift_ms": 50.0},
+                    "speed_60s": speed, "framed": (t // 600) % 3 == 1, "render": RENDER, "authorities": flags,
+                    "signal": {"mic_verified": bool(flags["room_audio"]), "av_drift_ms": 50.0,
+                               "mic_interruptions": int(interruption_at_s is not None and t >= interruption_at_s)},
                     "bitrate": "4480.1kbits/s",
                     "frame_clock": {"rendered": int(rt * 15 - reps), "repeated": int(reps), "resets": 0,
                                     "overruns": int(rt * 0.1), "worst_render_ms": 140.0},
                     "audio_health": {"samples_written": int(rt * 48000),
-                                     "mic_chunks_dropped": int(rt / 3600 * drops_per_hour),
-                                     "mic_underruns": 0, "mixer_resyncs": 0, "write_stalls": 0, "write_stall_s": 0.0,
+                                     "mic_chunks_dropped": int(rt / 3600 * drops_per_hour)
+                                     + int(drop_at_s is not None and t >= drop_at_s),
+                                     "mic_underruns": int(underrun_at_s is not None and t >= underrun_at_s), "mixer_resyncs": 0, "write_stalls": 0, "write_stall_s": 0.0,
                                      "av_writer_offset_ms": 20 + i % 5}})
     return out
 
@@ -508,6 +514,123 @@ class EnduranceJudgeTests(unittest.TestCase):
             mon.main(["status", "--box2-home", str(home)])
         self.assertIn("repeated 1 (9.09 %)", buf.getvalue())
         self.assertEqual(tree_digest(home), before)
+
+
+def ny(day: str, hhmm: str):
+    from datetime import timezone
+    return datetime.strptime(f"{day} {hhmm}", "%Y-%m-%d %H:%M").replace(
+        tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+
+
+class ProductionStandardAndOverheadTests(unittest.TestCase):
+    """Production acceptance is stricter than the CI bench, and the measurement must not load the broadcast."""
+
+    def test_no_microphone_event_is_accepted_during_a_set(self):
+        clean = mon.judge(fixed_samples(), [], RING, SYSTEM, 5.0)
+        self.assertEqual(clean["criteria"]["mic_in_sets"]["result"], "PASS")
+        self.assertGreater(clean["criteria"]["mic_in_sets"]["value"]["set_minutes"], 90)
+        # One 50 ms gap during a set (minute 12): far under 0.1 %, so the old criteria pass, the production one fails.
+        gap = mon.judge(fixed_samples(underrun_at_s=720), [], RING, SYSTEM, 5.0)
+        self.assertEqual(gap["criteria"]["mic_underruns"]["result"], "PASS")
+        self.assertEqual(gap["criteria"]["mic_in_sets"]["result"], "FAIL")
+        self.assertEqual(gap["criteria"]["mic_in_sets"]["value"]["events"][0]["underruns"], 1)
+        self.assertEqual(gap["verdict"], "FAIL")
+        for kw in ({"drop_at_s": 1000}, {"interruption_at_s": 650}):
+            with self.subTest(**kw):
+                self.assertEqual(mon.judge(fixed_samples(**kw), [], RING, SYSTEM, 5.0)["criteria"]["mic_in_sets"]
+                                 ["result"], "FAIL")
+        # The same gap between sets (minute 25) is listed with its time but is not a set failure.
+        between = mon.judge(fixed_samples(underrun_at_s=1500), [], RING, SYSTEM, 5.0)
+        self.assertEqual(between["criteria"]["mic_in_sets"]["result"], "PASS")
+        self.assertEqual(between["criteria"]["mic_events"]["value"]["count"], 1)
+        self.assertFalse(between["criteria"]["mic_events"]["value"]["first"][0]["in_set"])
+        # No set at all: not measured on the night; the smoke test leaves it to the night.
+        none = fixed_samples()
+        for x in none:
+            x["framed"] = False
+        self.assertEqual(mon.judge(none, [], RING, SYSTEM, 5.0)["criteria"]["mic_in_sets"]["result"], "NOT MEASURED")
+        smoke = mon.judge(none[:100], [], [], fixed_system(0.25, 10), 0.25, kind="smoke")
+        self.assertEqual(smoke["criteria"]["mic_in_sets"]["result"], "INFO")
+
+    def test_sampler_asks_systemd_rarely_and_measures_itself(self):
+        calls = []
+        sampler = mon.SystemSampler(pid_getter=lambda: calls.append(1) or os.getpid())
+        for _ in range(4):
+            rec = sampler()
+        self.assertEqual(len(calls), 1, "the service PID is cached while the process lives")
+        self.assertIn("monitor_cpu_pct", rec)
+        self.assertGreaterEqual(rec["monitor_cpu_pct"], 0.0)
+        res = mon.judge(fixed_samples(hours=0.25), [], [], [dict(r, monitor_cpu_pct=0.4) for r in fixed_system(0.25, 10)],
+                        0.25, kind="smoke")
+        self.assertEqual(res["criteria"]["monitor_overhead"]["value"]["pct_of_one_core"]["median"], 0.4)
+
+    def test_smoke_refuses_when_it_would_leave_no_time_to_roll_back(self):
+        with mock.patch.object(mon, "smoke", return_value=0) as started:
+            for day, hhmm, code in (("2026-12-09", "19:54", 0), ("2026-12-09", "19:55", 2),
+                                    ("2026-12-09", "20:40", 2), ("2026-12-10", "01:00", 2),
+                                    ("2026-12-10", "02:30", 0)):
+                with self.subTest(at=hhmm), mock.patch.object(mon, "_now", lambda d=day, h=hhmm: ny(d, h)), \
+                        contextlib.redirect_stdout(io.StringIO()), mock.patch.object(mon.os, "nice"):
+                    self.assertEqual(mon.main(["smoke", "--minutes", "20"]), code)
+            self.assertEqual(started.call_count, 2)
+
+    def test_the_live_run_decodes_nothing_and_analyse_ring_runs_after_the_show(self):
+        tmp = Path(tempfile.mkdtemp(prefix="box2-p1ring-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(setattr, cap, "FFMPEG_THREADS", None)
+        home, ring = tmp / "home", tmp / "clips" / "ring"
+        home.mkdir()
+        ring.mkdir(parents=True)
+        for i in range(3):
+            ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15,noise=alls=12:allf=t", "-f", "lavfi",
+                   "-i", "sine=frequency=300:sample_rate=48000", "-t", "2", "-c:v", "libx264", "-preset",
+                   "ultrafast", "-c:a", "aac", "-f", "mpegts", str(ring / f"seg_000{i}.ts"))
+            os.utime(ring / f"seg_000{i}.ts", (1.8e9 + i * 15, 1.8e9 + i * 15))
+        (home / "config.json").write_text(json.dumps({"clip_dir": str(tmp / "clips")}))
+        (home / "status.json").write_text(json.dumps({"state": "live", "since": "s", "out_time": "00:00:01.000000",
+                                                      "operating_mode": "public_stage",
+                                                      "authority": {"authorities": {"room_video": True}}}))
+        args = argparse.Namespace(box2_home=str(home), out=str(tmp / "out"), hours=0.0004, every_s=0.3,
+                                  ring_every_s=0.1, expect_commit="",
+                                  system_sampler=mon.SystemSampler(pid_getter=lambda: None))
+        with mock.patch.object(cap, "analyse_file", side_effect=AssertionError("decoded during the broadcast")):
+            mon.run(args)
+        listed = mon.load_jsonl(tmp / "out" / "ring.jsonl")
+        self.assertTrue(listed)
+        self.assertEqual({r["file"] for r in listed}, {"seg_0001.ts"})  # the newest closed segment, by time
+        self.assertTrue(all("mtime" in r and "picture" not in r for r in listed))
+        rep = json.loads((tmp / "out" / "report.json").read_text())
+        self.assertIn("not analysed yet", json.dumps(rep["criteria"]["ring_audio_clean"]["value"]))
+        out = io.StringIO()
+        with mock.patch.object(mon, "_now", lambda: ny("2026-12-09", "21:00")), contextlib.redirect_stdout(out):
+            self.assertEqual(mon.main(["analyse-ring", str(tmp / "out")]), 2)
+        self.assertIn("REFUSED", out.getvalue())
+        self.assertFalse((tmp / "out" / "ring-analysis.jsonl").exists())
+        with mock.patch.object(mon, "_now", lambda: ny("2026-12-10", "03:00")), mock.patch.object(cap.os, "nice"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            mon.main(["analyse-ring", str(tmp / "out")])
+        self.assertEqual(cap.FFMPEG_THREADS, 1)
+        done = mon.load_jsonl(tmp / "out" / "ring-analysis.jsonl")
+        self.assertEqual(len(done), len(listed))
+        self.assertTrue(all(r["picture"]["frames"] > 0 for r in done))
+        rep = json.loads((tmp / "out" / "report.json").read_text())
+        self.assertEqual(rep["criteria"]["ring_audio_clean"]["result"], "PASS")
+        # A segment the ring rewrote before analysis is reported, not analysed.
+        (tmp / "out" / "ring-analysis.jsonl").unlink()
+        os.utime(ring / "seg_0001.ts", (1.8e9 + 999, 1.8e9 + 999))
+        with mock.patch.object(mon, "_now", lambda: ny("2026-12-10", "03:00")), mock.patch.object(cap.os, "nice"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            mon.main(["analyse-ring", str(tmp / "out")])
+        rep = json.loads((tmp / "out" / "report.json").read_text())
+        self.assertEqual(rep["criteria"]["ring_overwritten"]["value"], len(listed))
+
+    def test_one_ffmpeg_thread_when_low_impact(self):
+        self.addCleanup(setattr, cap, "FFMPEG_THREADS", None)
+        self.assertEqual(cap._limit(), [])
+        with mock.patch.object(cap.os, "nice", return_value=0) as nice:
+            cap.low_impact()
+        self.assertEqual(cap._limit(), ["-threads", "1", "-filter_threads", "1"])
+        nice.assert_called()
 
 
 if __name__ == "__main__":

@@ -2,14 +2,24 @@
 """P1 broadcast acceptance on the Jetson: status, a pre-show smoke test and the five-hour endurance test.
 
 Owner-run and read-only. It never starts, stops or restarts a service, changes a mode, moves a camera or
-writes a BOX 2 file. It reads ``status.json``, the stream service's journal, the newest closed segment of
-the local recording ring, the board's temperatures and the CPU and memory use of the stream service, and
-writes only its own new folder ``~/box2-p1-<smoke|endurance>-<UTC>/`` (mode 700).
+writes a BOX 2 file. It writes only its own new folder ``~/box2-p1-<smoke|endurance>-<UTC>/`` (mode 700).
 
     python3 p1_endurance_monitor.py status                       # one look at the broadcast now
-    python3 p1_endurance_monitor.py smoke --minutes 15           # pre-show smoke test, automated half
+    python3 p1_endurance_monitor.py smoke --minutes 20           # pre-show smoke test, automated half
     nohup python3 p1_endurance_monitor.py run --hours 5.3 > ~/p1-endurance.log 2>&1 &
+    python3 p1_endurance_monitor.py analyse-ring ~/box2-p1-endurance-<UTC>   # after 2:30 AM: the recording
     python3 p1_endurance_monitor.py report ~/box2-p1-endurance-<UTC>   # judge a saved folder again
+
+Two kinds of work, kept apart so the measurement does not load the broadcast it measures:
+
+* **Continuous and light** (``smoke`` and ``run``, during the broadcast): read ``status.json``, a system record
+  from ``/proc`` and ``/sys``, and the name, time and size of the newest closed recording segment. Nothing is
+  decoded. On a 4-core x86 test machine that was 0.26 % of one core at ten times the real sampling rate; on the
+  Jetson the monitor reports its own CPU use (``monitor_overhead``).
+* **Expensive** (``analyse-ring``, after the show): decoding the listed recording segments for silence holes,
+  timestamp gaps, decode errors and repeated or frozen pictures. It refuses to start between 8:30 PM and
+  2:30 AM New York, stops itself if that window opens, and runs one FFmpeg thread at the lowest priority.
+  The ring keeps about 12 hours, so run it the same night or early morning; overwritten segments are listed.
 
 Each criterion is PASS, FAIL, REVIEW (the instrument flagged something a person must look at), NOT MEASURED
 (the running version does not report it, or the condition never occurred, e.g. room audio was never on
@@ -30,8 +40,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
+import resource
 import statistics
 import sys
 import time
@@ -40,6 +52,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 sys.dont_write_bytecode = True
+_now = lambda: datetime.now(timezone.utc)  # noqa: E731  (a seam for the tests)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from m0_capture import run_readonly  # noqa: E402
 import p1_broadcast_capture as cap  # noqa: E402
@@ -60,6 +73,9 @@ CHUNK_SAMPLES = 2400             # the mixer's 50 ms chunk at 48 kHz
 PRIVATE_MODES = ("private", "private_rehearsal")
 ROOM_FLAGS = ("room_video", "room_audio", "asr", "face_tracking")
 EXTRA_JOURNAL_PATTERNS = ("VOD rollover",)
+WINDOW_START, WINDOW_END = 20 * 60 + 30, 2 * 60 + 30  # New York minutes: decoding is refused in between
+SMOKE_END_BY = 20 * 60 + 15  # the smoke test ends by 8:15 PM, so a rollback can still start by 8:20 PM
+SEGMENT_MTIME_TOLERANCE_S = 1.0
 GPU_LOAD_PATHS = ("/sys/devices/gpu.0/load", "/sys/devices/platform/gpu.0/load",
                   "/sys/devices/platform/17000000.ga10b/load", "/sys/devices/platform/17000000.gpu/load",
                   "/sys/devices/platform/bus@0/17000000.gpu/load")
@@ -180,15 +196,31 @@ def cpu_clock_ratio() -> Optional[float]:
 class SystemSampler:
     """One system record per call; CPU percentages are over the time since the previous call."""
 
-    def __init__(self, pid_getter=service_pid):
+    def __init__(self, pid_getter=service_pid, pid_refresh_s: float = 300.0):
         self.pid_getter = pid_getter
+        self.pid_refresh_s = pid_refresh_s
+        self.pid: Optional[int] = None
+        self.pid_checked = -math.inf
         self.prev: Optional[Dict[str, Any]] = None
         self.ticks_per_s = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+    def service(self, now: float) -> Optional[int]:
+        """The service's main PID, asked of systemd again only when the process is gone or every 5 minutes."""
+        if self.pid and now - self.pid_checked < self.pid_refresh_s and os.path.exists(f"/proc/{self.pid}"):
+            return self.pid
+        self.pid, self.pid_checked = self.pid_getter(), now
+        return self.pid
+
+    @staticmethod
+    def own_cpu_s() -> float:
+        me, kids = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+        return me.ru_utime + me.ru_stime + kids.ru_utime + kids.ru_stime
 
     def __call__(self) -> Dict[str, Any]:
         now = time.monotonic()
         jiff = cpu_jiffies()
-        pid = self.pid_getter()
+        pid = self.service(now)
+        own = self.own_cpu_s()
         procs = stream_processes(pid)
         mem = meminfo()
         rec: Dict[str, Any] = {"t": round(time.time(), 1), "mono": round(now, 2), "temps": temps(),
@@ -203,6 +235,8 @@ class SystemSampler:
             if k in procs:
                 rec[k] = procs[k]
         prev = self.prev
+        if prev and now > prev["mono"]:  # the monitor itself, its commands included (100 = one core)
+            rec["monitor_cpu_pct"] = round(100.0 * (own - prev["own"]) / (now - prev["mono"]), 3)
         if prev and jiff and prev.get("jiff"):
             busy, total = jiff[0] - prev["jiff"][0], jiff[1] - prev["jiff"][1]
             rec["cpu_pct"] = round(100.0 * busy / total, 1) if total > 0 else None
@@ -212,7 +246,7 @@ class SystemSampler:
                 d = procs[f"{k}_ticks"] - prev["procs"][f"{k}_ticks"]
                 if wall > 0 and d >= 0:
                     rec[f"{k}_cpu_pct"] = round(100.0 * d / self.ticks_per_s / wall, 1)  # 100 = one core
-        self.prev = {"mono": now, "jiff": jiff, "pid": pid, "procs": procs}
+        self.prev = {"mono": now, "jiff": jiff, "pid": pid, "procs": procs, "own": own}
         return rec
 
 
@@ -354,9 +388,14 @@ def _p95(xs: List[float]) -> Optional[float]:
 
 def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[Dict[str, Any]],
           system: List[Dict[str, Any]], hours: float, kind: str = "endurance",
-          expect_commit: Optional[str] = None, commit: Optional[str] = None) -> Dict[str, Any]:
+          expect_commit: Optional[str] = None, commit: Optional[str] = None,
+          ring_pending: int = 0, ring_missing: int = 0) -> Dict[str, Any]:
+    """`ring` holds analysed recording segments (analyse-ring); `ring_pending` counts segments listed during the
+    run and not analysed yet, `ring_missing` those the ring overwrote before they could be analysed."""
     res: Dict[str, Dict[str, Any]] = {}
     smoke = kind == "smoke"
+    pending_note = (f"{ring_pending} recording segments listed, not analysed yet: run `p1_endurance_monitor.py "
+                    "analyse-ring <folder>` after 2:30 AM (decoding during the broadcast would load it)")
 
     def put(section, name, ok, value, need, result=None):
         if result is None:
@@ -434,15 +473,55 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
             f"<= {MAX_DROP_FRACTION:.1%} of microphone chunks discarded")
         put("audio", "mic_underruns", under / chunks <= MAX_UNDERRUN_FRACTION, int(under),
             f"<= {MAX_UNDERRUN_FRACTION:.1%} (each is a 50 ms gap in live speech)")
+    # The production standard while a performer is on stage: no discarded chunk, no gap, no microphone outage.
+    # (The CI bench test tolerates one 50 ms gap on shared GitHub runners; that tolerance is test-only.)
+    set_pairs = [(a, b) for a, b in room_pairs if a.get("framed") and b.get("framed") and a.get("mode") == b.get("mode")]
+    events = []
+    for a, b in room_pairs:
+        d = delta(a, b, "audio_health", "mic_chunks_dropped") or 0
+        u = delta(a, b, "audio_health", "mic_underruns") or 0
+        i = delta(a, b, "signal", "mic_interruptions") or 0
+        if d or u or i:
+            events.append({"utc": datetime.fromtimestamp(b["t"], timezone.utc).strftime("%H:%M:%S"),
+                           "dropped": int(d), "underruns": int(u), "interruptions": int(i),
+                           "in_set": bool(a.get("framed") and b.get("framed"))})
+    need_sets = ("0 discarded microphone chunks, 0 underruns (50 ms gaps) and 0 microphone interruptions while a "
+                 "performer is framed: the production standard; the CI bench's one-gap tolerance does not apply")
+    if not ah_pairs:
+        put("audio", "mic_in_sets", None, "not reported by this version", need_sets)
+    elif not set_pairs:
+        if smoke:
+            info("audio", "mic_in_sets", "no performer framed", "judged on the show night, during real sets")
+        else:
+            put("audio", "mic_in_sets", None, "no performer was framed while room audio was on air", need_sets)
+    else:
+        sd = sum(delta(a, b, "audio_health", "mic_chunks_dropped") or 0 for a, b in set_pairs)
+        su = sum(delta(a, b, "audio_health", "mic_underruns") or 0 for a, b in set_pairs)
+        si = sum(delta(a, b, "signal", "mic_interruptions") or 0 for a, b in set_pairs)
+        put("audio", "mic_in_sets", sd == 0 and su == 0 and si == 0,
+            {"set_minutes": round(sum(b["mono"] - a["mono"] for a, b in set_pairs) / 60.0, 1), "dropped": int(sd),
+             "underruns": int(su), "mic_interruptions": int(si),
+             "events": [e for e in events if e["in_set"]][:20]}, need_sets)
+    info("audio", "mic_events", {"count": len(events), "first": events[:20]},
+         "every sample interval in which microphone audio was discarded, ran dry or lost its source (UTC)")
     resync = sum(delta(a, b, "audio_health", "mixer_resyncs") or 0 for a, b in ah_pairs)
     put("audio", "mixer_resyncs", (resync == 0) if ah_pairs else None,
         int(resync) if ah_pairs else "not reported by this version", "0 (each skips 250 ms or more of sound)")
+    def ring_put(section, name, ok, value, need, result=None):
+        """A recording criterion: INFO in the smoke test until analysed; NOT MEASURED with the reason otherwise."""
+        if ok is None and result is None and ring_pending:
+            value = pending_note
+        if ok is None and result is None and smoke:
+            info(section, name, value, need + " (not part of the pre-show decision)")
+        else:
+            put(section, name, ok, value, need, result=result)
+
     rings = [r for r in ring if isinstance(r.get("audio"), dict) and "dropouts" in r["audio"]]
     holes = [r for r in rings if r["audio"].get("dropouts")]
-    put("audio", "ring_audio_clean", (not holes) if rings else None,
-        {"segments_checked": len(rings), "segments_with_dropouts": len(holes),
-         "dropouts": sum(r["audio"]["dropouts"] for r in holes)},
-        "0 digital-silence holes in the sampled recording segments")
+    ring_put("audio", "ring_audio_clean", (not holes) if rings else None,
+             {"segments_checked": len(rings), "segments_with_dropouts": len(holes),
+              "dropouts": sum(r["audio"]["dropouts"] for r in holes)},
+             "0 digital-silence holes in the sampled recording segments")
     lat = [_num(s.get("signal"), "av_drift_ms") for s in live if room_audio(s)]
     lat = [x for x in lat if x is not None]
     info("audio", "mic_queue_latency_ms", {"median": _median(lat), "max": max(lat) if lat else None},
@@ -477,7 +556,7 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
     if on_air:
         worst_r = max(on_air, key=lambda r: r["picture"].get("repeat_fraction", 0.0))
         low = [r for r in on_air if 1.0 - r["picture"].get("repeat_fraction", 0.0) < MIN_RING_PICTURE_FRACTION]
-        put("picture", "ring_picture_repeats", None,
+        ring_put("picture", "ring_picture_repeats", None,
             {"segments": len(on_air), "segments_below": len(low),
              "lowest_picture_fraction": round(1.0 - worst_r["picture"]["repeat_fraction"], 4),
              "lowest_segment": worst_r.get("file")},
@@ -486,7 +565,7 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
             "scene can read as repeated, so a low segment needs a look)",
             result="PASS" if not low else "REVIEW")
         frozen = [r for r in on_air if r["picture"].get("freezes")]
-        put("picture", "ring_freezes", None,
+        ring_put("picture", "ring_freezes", None,
             {"segments_with_freezes": len(frozen),
              "longest_s": max((r["picture"].get("longest_freeze_s", 0.0) for r in frozen), default=0.0),
              "files": [r.get("file") for r in frozen][:10]},
@@ -495,16 +574,19 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
             result="PASS" if not frozen else "REVIEW")
     else:
         for name in ("ring_picture_repeats", "ring_freezes"):
-            put("picture", name, None, "no recording segment sampled while the room camera was on air",
-                "sampled from the local recording ring while the room is on air")
+            ring_put("picture", name, None, "no recording segment sampled while the room camera was on air",
+                     "sampled from the local recording ring while the room is on air")
     vid = [r for r in ring if isinstance(r.get("video"), dict) and "timestamp_gaps" in r["video"]]
     gaps = [r for r in vid if r["video"].get("timestamp_gaps")]
-    put("picture", "ring_video_gaps", (not gaps) if vid else None,
-        {"segments_checked": len(vid), "segments_with_gaps": len(gaps)}, "0 timestamp gaps in sampled segments")
+    ring_put("picture", "ring_video_gaps", (not gaps) if vid else None,
+             {"segments_checked": len(vid), "segments_with_gaps": len(gaps)}, "0 timestamp gaps in sampled segments")
     dec = [r for r in ring if isinstance(r.get("decode"), dict) and "decode_error_lines" in r["decode"]]
     bad = [r for r in dec if r["decode"].get("decode_error_lines")]
-    put("picture", "ring_decode_errors", (not bad) if dec else None,
-        {"segments_checked": len(dec), "segments_with_errors": len(bad)}, "0 decode errors in sampled segments")
+    ring_put("picture", "ring_decode_errors", (not bad) if dec else None,
+             {"segments_checked": len(dec), "segments_with_errors": len(bad)}, "0 decode errors in sampled segments")
+    if ring_missing:
+        info("picture", "ring_overwritten", ring_missing,
+             "segments the 12-hour ring overwrote before analyse-ring reached them (not measured)")
 
     # ---- watchdog (unresolved) ---------------------------------------------------------------------
     put("watchdog", "watchdog_stalls", not journal["watchdog"],
@@ -573,6 +655,9 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
                               "stream_service_pct_of_one_core": {"median": _median(box2), "p95": _p95(box2)},
                               "ffmpeg_pct_of_one_core": {"median": _median(ff), "p95": _p95(ff)}},
          "recorded; the pacing and picture criteria decide whether the load is too high")
+    own = [s["monitor_cpu_pct"] for s in system if isinstance(s.get("monitor_cpu_pct"), (int, float))]
+    info("resources", "monitor_overhead", {"pct_of_one_core": {"median": _median(own), "max": max(own, default=None)}},
+         "this monitor's own CPU use, its commands included (it decodes nothing during the broadcast)")
     info("resources", "gpu_and_clock", {"gpu_pct": {"median": _median(gpu), "max": max(gpu, default=None)},
                                         "lowest_cpu_clock_ratio": min(clk, default=None)},
          "a clock ratio well below 1 under load with high temperatures suggests thermal throttling")
@@ -665,7 +750,8 @@ def monitor(args, kind: str, hours: float, every_s: float, ring_every_s: float, 
     clips = Path(cap.read_json(home / "config.json").get("clip_dir") or "/mnt/ssd/box2-clips").expanduser()
     started = datetime.now(timezone.utc)
     meta = {"kind": kind, "hours": hours, "started_utc": started.isoformat(timespec="seconds"),
-            "installed_from": installed_from(home), "expect_commit": getattr(args, "expect_commit", None) or None}
+            "installed_from": installed_from(home), "expect_commit": getattr(args, "expect_commit", None) or None,
+            "ring_dir": str(clips / "ring")}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     system = getattr(args, "system_sampler", None) or SystemSampler()
     end_mono = time.monotonic() + hours * 3600.0
@@ -683,13 +769,12 @@ def monitor(args, kind: str, hours: float, every_s: float, ring_every_s: float, 
                 fy.flush()
                 next_sys = now + sys_every_s
             if now >= next_ring and (clips / "ring").is_dir():
-                segs = sorted((clips / "ring").glob("seg_*.ts"), key=lambda p: p.stat().st_mtime)
-                if len(segs) >= 2:
-                    seg = segs[-2]  # the newest closed segment
+                seg = newest_closed_segment(clips / "ring")
+                if seg is not None:  # listed only: decoding waits for analyse-ring, after the show
                     flags = [s.get("authorities") or {} for s in (prev, last)]
-                    entry = {"t": round(time.time(), 1), "file": seg.name, "mode": last.get("mode"),
+                    entry = {"t": round(time.time(), 1), "file": seg[0], "mtime": seg[1], "bytes": seg[2],
+                             "mode": last.get("mode"), "framed": bool(last.get("framed")),
                              "room_video": all(f.get("room_video") for f in flags)}
-                    entry.update(cap.analyse_file(seg))
                     fr.write(json.dumps(cap.redact(entry)) + "\n")
                     fr.flush()
                 next_ring = now + ring_every_s
@@ -701,6 +786,86 @@ def monitor(args, kind: str, hours: float, every_s: float, ring_every_s: float, 
     (out / "journal_events.txt").write_text(cap.sanitize(
         "\n".join(ln for ln in raw.splitlines() if any(p in ln for p in patterns))))
     return out
+
+
+def newest_closed_segment(ring: Path) -> Optional[Tuple[str, float, int]]:
+    """(name, mtime, bytes) of the second-newest segment (the newest is still being written); one scandir."""
+    found = []
+    try:
+        with os.scandir(ring) as it:
+            for e in it:
+                if e.name.startswith("seg_") and e.name.endswith(".ts"):
+                    st = e.stat()
+                    found.append((st.st_mtime, e.name, st.st_size))
+    except OSError:
+        return None
+    if len(found) < 2:
+        return None
+    found.sort()
+    mtime, name, size = found[-2]
+    return name, round(mtime, 3), size
+
+
+def ny_minute() -> int:
+    t = _now().astimezone(cap._zone())
+    return t.hour * 60 + t.minute
+
+
+def in_window(minute: Optional[int] = None) -> bool:
+    m = ny_minute() if minute is None else minute
+    return m >= WINDOW_START or m < WINDOW_END
+
+
+def analyse_ring(out: Path) -> int:
+    """After the show: decode the segments listed during the run, one at a time, at the lowest priority."""
+    if in_window():
+        print("REFUSED: decoding recordings loads the Jetson; it is not started between 8:30 PM and 2:30 AM "
+              "New York. Run it after 2:30 AM (the ring keeps about 12 hours).")
+        return 2
+    meta = cap.read_json(out / "meta.json")
+    ring_dir = Path(meta.get("ring_dir") or "")
+    listed = load_jsonl(out / "ring.jsonl")
+    done_path = out / "ring-analysis.jsonl"
+    done = {(r.get("file"), r.get("mtime")) for r in load_jsonl(done_path)}
+    todo = [e for e in listed if (e.get("file"), e.get("mtime")) not in done and "mtime" in e]
+    if not meta.get("ring_dir") or not ring_dir.is_dir():
+        print(f"FAIL: the recording ring folder of this run is not available ({meta.get('ring_dir')})")
+        return 1
+    cap.low_impact()
+    analysed = missing = 0
+    started = time.monotonic()
+    with done_path.open("a") as f:
+        for n, e in enumerate(todo, 1):
+            if in_window():
+                print(f"STOPPED at 8:30 PM New York with {len(todo) - n + 1} segments left; run it again after "
+                      "2:30 AM (finished ones are kept).")
+                break
+            seg = ring_dir / str(e["file"])
+            rec = dict(e)
+            try:
+                before = seg.stat().st_mtime
+            except OSError:
+                before = None
+            if before is None or abs(before - float(e["mtime"])) > SEGMENT_MTIME_TOLERANCE_S:
+                rec["missing"] = "overwritten by the ring" if before is not None else "deleted"
+                missing += 1
+            else:
+                rec.update(cap.analyse_file(seg))
+                try:
+                    after = seg.stat().st_mtime
+                except OSError:
+                    after = None
+                if after != before:  # rewritten while it was being read
+                    rec = dict(e, missing="overwritten while analysed")
+                    missing += 1
+                else:
+                    analysed += 1
+            f.write(json.dumps(cap.redact(rec)) + "\n")
+            f.flush()
+            print(f"  {n}/{len(todo)} {e['file']}: {rec.get('missing') or 'analysed'}", flush=True)
+    print(f"analysed {analysed}, not available {missing}, in {time.monotonic() - started:.0f} s "
+          "(one FFmpeg thread, lowest priority)\n")
+    return report(out, float(meta.get("hours") or 0.0))
 
 
 def run(args) -> int:
@@ -809,9 +974,17 @@ def report(out: Path, hours: float) -> int:
     kind = meta.get("kind") or "endurance"
     hours = float(meta.get("hours") or hours)
     events = (out / "journal_events.txt").read_text().splitlines() if (out / "journal_events.txt").exists() else []
-    result = judge(load_jsonl(out / "samples.jsonl"), events, load_jsonl(out / "ring.jsonl"),
+    listed = load_jsonl(out / "ring.jsonl")
+    done = load_jsonl(out / "ring-analysis.jsonl")
+    analysed = [r for r in done if "missing" not in r]
+    seen = {(r.get("file"), r.get("mtime")) for r in done}
+    # Folders from before the light/expensive split hold their analyses in ring.jsonl itself.
+    analysed += [r for r in listed if "mtime" not in r and isinstance(r.get("audio"), dict)]
+    pending = sum(1 for r in listed if "mtime" in r and (r.get("file"), r.get("mtime")) not in seen)
+    result = judge(load_jsonl(out / "samples.jsonl"), events, analysed,
                    load_jsonl(out / "system.jsonl"), hours, kind=kind, expect_commit=meta.get("expect_commit"),
-                   commit=meta.get("installed_from"))
+                   commit=meta.get("installed_from"), ring_pending=pending,
+                   ring_missing=sum(1 for r in done if "missing" in r))
     (out / "report.json").write_text(json.dumps(result, indent=1))
     title = "P1 smoke test (automated part)" if kind == "smoke" else "P1 endurance"
     lines = [f"# {title}: {result['verdict']}", ""]
@@ -829,7 +1002,8 @@ def report(out: Path, hours: float) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="P1 broadcast status, smoke test and five-hour endurance (read-only)")
-    ap.add_argument("command", nargs="?", default="run", choices=("run", "smoke", "status", "report"))
+    ap.add_argument("command", nargs="?", default="run", choices=("run", "smoke", "status", "report",
+                                                                  "analyse-ring"))
     ap.add_argument("folder", nargs="?")
     ap.add_argument("--hours", type=float, default=5.0)
     ap.add_argument("--minutes", type=float, default=15.0, help="smoke test length")
@@ -846,11 +1020,20 @@ def main(argv=None) -> int:
         return report(Path(args.folder).expanduser(), args.hours)
     if args.command == "status":
         return status(args)
+    if args.command == "analyse-ring":
+        if not args.folder:
+            ap.error("analyse-ring needs the folder")
+        return analyse_ring(Path(args.folder).expanduser())
     try:
-        os.nice(10)  # the monitor and its FFmpeg analyses yield to the broadcast
+        os.nice(10)  # the monitor yields to the broadcast
     except OSError:
         pass
     if args.command == "smoke":
+        m = ny_minute()
+        if in_window(m) or m + args.minutes + 1 > SMOKE_END_BY:
+            print(f"REFUSED: a {args.minutes:g}-minute smoke test started now would not end by 8:15 PM New York, "
+                  "which leaves a rollback (it must start by 8:20 PM) no time. Run it on another afternoon.")
+            return 2
         return smoke(args)
     return run(args)
 
