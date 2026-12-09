@@ -10,8 +10,8 @@ This page is for the owner. It covers the choppy audio and buffering during the 
 6. how to read the results.
 
 **Install day (approved 2026-12-08):** the exact commands for preserving, installing, verifying, the
-smoke test, the endurance test and rollback are in `docs/runbooks/P1_INSTALL_DAY.md`. Use that page; sections
-3 to 5 below give the reasons and the criteria.
+smoke test, the endurance test and rollback are in `docs/runbooks/P1_INSTALL_DAY.md`, as checkpoints CP0 to
+CP9 and R. Use that page, one checkpoint at a time; sections 3 to 5 below give the reasons and the criteria.
 
 Nothing on this page has been run on the Jetson. Each step marked **separate approval** changes production
 or the physical room. Passing unit tests and an offline bench are **not** evidence that the real broadcast
@@ -149,8 +149,8 @@ All of these must pass on the real system, under a real show load, over one cont
 |---|---|---|---|
 | A1 | Continuous | live in every 10 s sample; one encoder run (a scheduled VOD rollover is allowed); 0 FFmpeg error lines | endurance monitor, *continuity* |
 | A2 | Real time | every 60 s window ≥ 0.99 media s per wall s; ≤ 5 s behind over the whole run; 0 frame-clock schedule resets (no stall over 1 s); A/V writer offset spread ≤ 100 ms | endurance monitor, *pacing* |
-| A3 | Clean microphone | while room audio is on air: discarded microphone chunks ≤ 0.1 %; underruns ≤ 0.1 %; mixer resyncs 0; 0 digital-silence holes in the ring segments sampled every 5 minutes | endurance monitor, *audio* |
-| A4 | Repeats do not hide a slow picture | repeated frames ≤ 5 % of frames sent over the run; **every minute** ≥ 80 % new pictures; in the recording's camera area while the room is on air, no segment below 80 % new pictures and no freeze of 1 s or more (REVIEW: look at a flagged segment); 0 timestamp gaps and decode errors | endurance monitor, *picture* |
+| A3 | Clean microphone | **during sets** (a performer framed, room audio on air): 0 discarded microphone chunks, 0 underruns, 0 microphone interruptions, each event listed with its time. Over the whole run, while room audio is on air: discarded chunks ≤ 0.1 %; underruns ≤ 0.1 %; mixer resyncs 0; 0 digital-silence holes in the recorded ring segments (analysed after the show) | endurance monitor, *audio*; `analyse-ring` |
+| A4 | Repeats do not hide a slow picture | repeated frames ≤ 5 % of frames sent over the run; **every minute** ≥ 80 % new pictures; in the recording's camera area while the room is on air, no segment below 80 % new pictures and no freeze of 1 s or more (REVIEW: look at a flagged segment); 0 timestamp gaps and decode errors | endurance monitor, *picture*; `analyse-ring` for the recording |
 | A5 | Watchdog (separate, unresolved) | 0 "no new video for 20 s" restarts, each listed with its cause; 0 encoder exits | endurance monitor, *watchdog* |
 | A6 | Resources | every thermal zone < 85 °C; memory available ≥ 10 % throughout; service and FFmpeg memory grow ≤ 256 MB; CPU, GPU and clock recorded | endurance monitor, *resources* |
 | A7 | Installed revision | `INSTALLED_FROM.txt` names `5e74895` | endurance monitor (`--expect-commit`) |
@@ -158,11 +158,18 @@ All of these must pass on the real system, under a real show load, over one cont
 | B2 | Viewers: the VOD | the five-hour Twitch VOD through `analyse`: 0 video timestamp gaps; no audio dropout during a performer's set; at most 2 per hour elsewhere, each one listened to and explained; repeated and frozen pictures in the camera area looked at | `p1_broadcast_capture.py analyse` |
 | B3 | Ingest health | Twitch Inspector (inspector.twitch.tv) for the session: no disconnects; bitrate steady at the configured value | you |
 | B4 | Camera direction preserved | during at least one live set, automated framing follows the performer as it did on Dec 7; presets 16, 17, 18 and the others unchanged | you, watching; `camera-probe --compare` and the Reolink app before the install and after the test |
-| C1 | Smoke test before the show | the automated smoke verdict and the seven manual checks (`P1_INSTALL_DAY.md` §6) | `p1_endurance_monitor.py smoke` and you |
+| C1 | Smoke test before the show | the automated smoke verdict and the seven manual checks (`P1_INSTALL_DAY.md`, CP7) | `p1_endurance_monitor.py smoke` and you |
 
 The test fails if any criterion fails. It is **incomplete** if a criterion could not be measured, or if
 a REVIEW item has not been looked at. For example, the code before the P1 fix does not report the A2 to
 A4 counters.
+
+**These are the venue's criteria, not the automated tests'.** The CI bench test of the frame clock
+(`tools/jetson/tests/test_p1_frame_clock.py` on the development branch) tolerates one microphone gap of up
+to 60 ms, because shared cloud test machines pause processes at random. That tolerance applies to the test
+only. The original bench criterion, 0 gaps and 0 discarded chunks, is kept in the evidence record (K4, K27),
+and the hotfix's own copy of the test still asserts it. A3 during sets is that original standard, applied
+to the real microphone on the real Jetson.
 
 A5 is kept apart on purpose. The hotfix repairs A2 to A4 (the slow-motion broadcast and the choppy
 microphone). It does not repair the 20-second watchdog stalls. It only makes each one name its cause. A
@@ -174,20 +181,25 @@ stall is not evidence that the stalls are fixed.
 Run it across a real show window (9 PM–2 AM) after the fix is installed (section 5). That way it includes
 the midnight crossing, show-time transitions and at least one live set.
 
-1. **8:50 PM.** Start the monitor (`P1_INSTALL_DAY.md` §7). It is read-only. It reads `status.json`, the
-   journal, the newest ring segment every 5 minutes, the temperatures, and the CPU and memory of the
-   stream service. It writes `~/box2-p1-endurance-<UTC time>/`.
+1. **8:50 PM.** Start the monitor (`P1_INSTALL_DAY.md`, CP8). It is read-only and light. It reads
+   `status.json`, the journal, the name, size and time of the newest ring segment every 5 minutes, the
+   temperatures, and the CPU and memory of the stream service. It decodes nothing during the show, and it
+   reports its own CPU use (`monitor_overhead`). It writes `~/box2-p1-endurance-<UTC time>/`.
 
    ```bash
-   cd ~ && nohup python3 ~/box2-p1/tools/m0/p1_endurance_monitor.py run --hours 5.3 --expect-commit 5e74895 > ~/p1-endurance.log 2>&1 &
+   cd ~ && nohup sh -c 'python3 ~/box2-p1/tools/m0/p1_endurance_monitor.py run --hours 5.3 --expect-commit 5e74895; echo "endurance exit status $?"' > ~/p1-endurance.log 2>&1 &
    ```
 
 2. **9:05 PM, about 11:30 PM and about 1:50 AM.** Do criterion B1 on a phone off the venue network. Write
    down the three latency readings.
 3. **During a set.** Do criterion B4: watch the automated framing.
-4. **After 2 AM.** The monitor writes `report.md` and `report.json` and prints the verdict. Then download the
-   VOD, run `analyse` on it (B2) and look at Twitch Inspector (B3).
-5. Send `report.md`, the `analyse` JSON and your notes for B1, B3 and B4. Do not send media.
+4. **After 2 AM.** The monitor writes `report.md` and `report.json` and prints the verdict. The recording
+   checks stay pending until step 5.
+5. **From 2:30 AM, before about 8:30 AM.** Run `analyse-ring` on the folder (`P1_INSTALL_DAY.md`, CP9a). It
+   decodes the recorded segments at the lowest priority with one FFmpeg thread, refuses during the show
+   window, and re-writes the report with the recording checks. The ring keeps about 12 hours. Then download
+   the VOD, run `analyse` on it (B2) and look at Twitch Inspector (B3).
+6. Send `report.md`, the `analyse` JSON and your notes for B1, B3 and B4. Do not send media.
 
 To judge again from the saved samples:
 
@@ -221,9 +233,14 @@ It comes in two forms:
   recommended form, since that fix is also undeployed.
 - `0001-p1-frame-clock.patch` applies to `ab97b31` alone or on top of `c74ccbb`.
 
-**Use `docs/runbooks/P1_INSTALL_DAY.md`.** It has the exact, guarded commands. In brief:
+**Use `docs/runbooks/P1_INSTALL_DAY.md`.** It has the exact commands, as checkpoints. They are run by
+`tools/deploy/p1_install.py`, which fails closed: it checks every exit status, every manifest (pinned
+SHA-256, exact file count) and every file, and it changes nothing when a check is missing or fails. In
+brief:
 
-- **Install on a quiet afternoon.** A time guard refuses between 8:30 PM and 2:30 AM, New York time.
+- **Diagnose first.** `p1_install.py diagnose` is read-only and says whether everything is ready.
+- **Install on a quiet afternoon.** A time guard refuses between 8:30 PM and 2:30 AM, New York time, and
+  after each step's last safe start (install by 7:30 PM, rollback by 8:20 PM). There is no override.
 - **Preserve first:**
   - the Dec 7 capture;
   - the full journal;
@@ -238,11 +255,11 @@ It comes in two forms:
   - against `INSTALLED_FROM.txt`;
   - the owner files must be unchanged.
 - **Only then restart.** Check `p1_endurance_monitor.py status`, then run the smoke test.
-- **Rollback** is `ROLLBACK.sh` from the installer's backup. Then:
-  - restore `INSTALLED_FROM.txt`;
-  - run a daemon-reload and a restart;
-  - check against the before-manifest;
-  - run `box2-stream auto`.
+- **Rollback** is `p1_install.py rollback`, outside the window only. It restores the program files, the
+  unit and `INSTALLED_FROM.txt` from a source it has verified first (the CP3 archive, or else the
+  installer's backup), checks all 34 files, and only then reloads and restarts. It tells you whether to run
+  `box2-stream auto`; it never runs it. The installer's own `ROLLBACK.sh` does not restore
+  `INSTALLED_FROM.txt` and has no time guard: do not use it unless told to.
 
 The fix writes no new state and needs no new configuration. Rolling back needs no clean-up beyond those
 steps.

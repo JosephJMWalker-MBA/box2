@@ -881,7 +881,7 @@ def smoke(args) -> int:
     return code
 
 
-MANUAL_CHECKS = """# P1 smoke test: manual checks (docs/runbooks/P1_INSTALL_DAY.md, section 6)
+MANUAL_CHECKS = """# P1 smoke test: manual checks (docs/runbooks/P1_INSTALL_DAY.md, CP7)
 
 Write PASS, FAIL or NOT RUN after each, with what you saw. Watch on a phone OFF the venue Wi-Fi, on the
 Twitch channel, at Source quality. Only people who agreed to be on air may be in the room while the

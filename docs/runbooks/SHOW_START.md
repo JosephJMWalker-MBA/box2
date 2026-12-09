@@ -144,6 +144,12 @@ The fix needs no new key in `config.json`. Optional: `"show_start": {"deadline_s
 
 ### Rollback
 
+> **Do not use this line after the P1 install.** Roll back with
+> `python3 ~/box2-p1/tools/deploy/p1_install.py rollback` (`P1_INSTALL_DAY.md`, section R). That command
+> refuses between 8:20 PM and 2:30 AM, verifies its source first and restores `INSTALLED_FROM.txt`. The
+> line below has no time guard and leaves `INSTALLED_FROM.txt` naming the removed version. It is kept as
+> the record of the original plan.
+
 ```bash
 bash ~/box2-stream/.backup/<UTC time>/ROLLBACK.sh && systemctl --user daemon-reload && systemctl --user restart box2-stream.service
 ```

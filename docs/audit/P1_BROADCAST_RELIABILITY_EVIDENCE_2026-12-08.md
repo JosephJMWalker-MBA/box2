@@ -290,3 +290,135 @@ What was added on the branch, all owner-run and read-only:
   fallback for both.
 - **Passing tests and sandbox rehearsals are not evidence of physical broadcast operation.**
 
+
+## 10. Deployment-assurance review before the physical install (2026-12-09)
+
+The owner asked for one more review before the install:
+
+- every install, verification and rollback command must fail closed;
+- CI test tolerances must be kept apart from the venue's acceptance criteria, with the original stricter
+  criteria kept here;
+- the cost of the endurance instrumentation on the Jetson must be measured, with light monitoring kept
+  apart from expensive recording analysis;
+- every rollback must respect the operational window, the installation record included;
+- there must be a read-only diagnostic to run first;
+- the install must be a sequence of checkpoints.
+
+**What is unchanged:**
+
+- the hotfix: commit `5e748955…`, bundle SHA-256 `200b10de…`, and both manifests;
+- camera direction, presets and calibration;
+- production configuration;
+- the authorization boundaries.
+
+No computer folder is attached, so nothing here ran on the Jetson. Section 9's shell lines (K17, K18) are
+replaced by `tools/deploy/p1_install.py` and the checkpoint runbook. Its rows stay as the record of what
+was checked then.
+
+### 10a. The original strict criteria, kept
+
+These are the criteria the fix was first held to. Nothing below relaxes them for the venue:
+
+- **The original bench criterion (K4, 2026-12-08).** Under the per-frame load that broke the deployed loop,
+  the fix keeps speed ≥ 0.999 with **0 discarded microphone chunks and 0 output gaps**, in all three runs.
+  The hotfix's own copy of the bench test still asserts `gap_runs == 0`
+  (`git show 5e74895:tools/jetson/tests/test_p1_frame_clock.py`, line 226).
+- **The CI tolerance (branch only, `a63a17f`; K26).** The branch's copy of that test allows one gap run of
+  at most 6 × 10 ms windows, and still 0 discarded chunks. It exists because the shared GitHub runner
+  delays the *synthetic* microphone thread by one chunk at random. It is a test allowance and is not a
+  venue criterion.
+- **The production criterion (`BROADCAST_RELIABILITY.md` §3, A3; `p1_endurance_monitor.py`
+  `mic_in_sets`).** During sets (a performer framed, room audio on air), the device must report:
+  - 0 discarded microphone chunks;
+  - 0 underruns;
+  - 0 microphone interruptions.
+
+  Every event is listed with its UTC time. Over the whole night the 0.1 % limits apply. In the VOD (B2)
+  there may be no dropout during a set. When no set was sampled, the check reads NOT MEASURED, never PASS.
+
+### 10b. Checks
+
+| # | Check | Command or method | Evidence | Disposition |
+|---|---|---|---|---|
+| K27 | CI tolerance and production criteria are separate, and the strict ones are kept | the branch test (lines 231–233) against the `5e74895` copy (line 226); `BROADCAST_RELIABILITY.md` §3; `ProductionStandardAndOverheadTests.test_no_microphone_event_is_accepted_during_a_set` | **Branch test:** at most 1 gap, at most 60 ms, and 0 discarded chunks. **Hotfix copy:** 0 gaps. **Venue standard:** 0 discarded chunks, 0 underruns and 0 interruptions during sets. **Unit test:** one dropped chunk, one underrun or one interruption during a set each gives FAIL. Outside sets the same events stay within 0.1 %; with no set sampled the night reads NOT MEASURED | PASS (documents and unit); on the venue microphone NOT RUN |
+| K28 | **Findings: the earlier runbook's shell lines could pass when they should fail** | the section 9 lines re-run on scratch files (`sha256sum`, `tee`, `tar`) | See the list below this table (F1–F7) | FOUND; closed by K29–K32 |
+| K29 | The install tool fails closed | `tools/deploy/tests/test_p1_install.py`, 15 tests. Each test uses a real git repository, a real bundle and a real installer, built from the branch's `install_service.sh` with the file lists replaced. systemd, the clock and the broadcast are stand-ins | **Manifest:** a wrong hash, a malformed line, an empty file, a duplicate or a short list each gives FAIL. **Stage:** exit 1 or 2, or no `No FAIL.`, gives FAIL. **Install:** a preflight failure undoes the install, restores the metadata and restarts nothing. **Order and settings:** steps out of order are refused, and so is a step after the settings changed since preserve. **Restart:** a failed restart is reported, not rolled back. **Rollback:** it uses only a verified source; without one it touches nothing. **Constants:** they equal the real manifests and the 5e74895 installer's file lists | PASS (unit) |
+| K30 | The read-only diagnostic writes nothing | `test_diagnose_is_read_only_and_reports_readiness`: type, mode, modification time and hash of every path under the fake home, the tools clone and the product repository, before and after. `status.json` is left out, since the stand-in broadcast writes it | **Files:** unchanged. **Checkpoint record:** not created. **Results:** READY gives exit 0; NOT READY gives exit 1 and names its FAIL lines. It runs both preflights with `PYTHONDONTWRITEBYTECODE` | PASS (unit); on the Jetson NOT RUN |
+| K31 | Every rollback respects the window, the install record included | **Unit:** `test_rollback_respects_the_window_including_metadata`, with the clock at 20:21, 21:00, 01:59, 02:29 and 02:30 New York. **Code:** the argument parser. **Docs:** a search of the runbooks for rollback lines | **Refused times:** 20:21 through 02:29, each with exit 2, the files and `INSTALLED_FROM.txt` unchanged, and nothing restarted. **02:30:** rollback PASS, production `ab97b31` again. `test_full_procedure_then_rollback_restores_files_and_metadata` checks that `INSTALLED_FROM.txt` is then byte-identical to the pre-install copy. **Override:** none exists; the only options are `--json` and `--presets-screenshot`. **Docs:** the earlier runbook's "run it without the guard" is gone; during the window the controls are `box2-stream private` or `off`. `SHOW_START.md`'s superseded `ROLLBACK.sh` line now points to the tool. **Not covered:** the installer's own `ROLLBACK.sh` stays in its backup folder without a guard, because the hotfix is not modified. The runbook says not to use it | PASS (unit, documents) |
+| K32 | Install-day rehearsal with the real code (sandbox) | user `reh` (not root) in this container. **Real:** the `ab97b31` install, the hotfix bundle, `owner_stage_and_collect.py` and the `5e74895` installer. **Stand-ins:** systemctl, the broadcast and the clock (14:00 New York). **Dummy settings:** a sandbox-only `config.json` | **Setup:** diagnose READY (34/34; both preflights PASS); fetch-hotfix PASS (35/35, installer lists equal). **Preserve:** PASS, 45 files archived and read back. **Stage:** "No FAIL.", about 1 min 37 s. **Install:** every row of the table PASS: backup 34/34; installer preflight PASS (27 checks); owner files identical; not restarted. **Restart:** PASS, speed 1.000. **Rollback at 21:00:** refused, with files and `INSTALLED_FROM.txt` still `5e74895`. **Rollback at 14:00:** PASS: 34/34 OK; `box2_showstart.py` absent; `INSTALLED_FROM.txt` equal to the pre-install copy (`cmp`); replaced files kept. **Problems seen and their outcome, all correct:** the staging script refused to run as root; the leak scan FAILed on a dummy credential that matched an unrelated system word (dummy values changed); preserve FAILed without a preset record, and stage was then refused | PASS (sandbox); on the Jetson NOT RUN |
+| K33 | Cost of the instrumentation, and where the expensive part runs | `ProductionStandardAndOverheadTests` and timings on this container (x86, 4 cores). The Jetson's cost is reported by the monitor itself (`monitor_overhead`) | See 10c | PASS (measured here); on the Jetson NOT RUN |
+| K34 | Full suite | `python3 tools/ci/run_tests.py` on the branch with these changes | 762 tests, 0 failures, 0 errors, 0 skips (6 min 4 s); the GitHub Actions run for the commit is reported on Issue #10 | PASS |
+
+**K28 findings in the section 9 shell lines.** These were the lines of the earlier runbook. None was run
+on the Jetson.
+
+- **F1.** The pattern ``sha256sum -c LIST | grep -v ': OK$' || echo "ALL OK"`` printed `ALL OK` for a
+  **shortened** list: a list of 1 of 2 files passed. The list's own hash was never checked.
+- **F2.** `owner_stage_and_collect.py … | tee stage.log` and `install_service.sh … | tee install.log` give
+  `tee`'s exit status, 0, whatever the script returned. A refusal (exit 2) or a FAIL (exit 1) was visible
+  only to a reader.
+- **F3.** At `5e74895` the installer runs its preflight as `preflight || echo "preflight reported
+  problems"` (`install_service.sh` line 221), so it exits 0 when its own preflight fails.
+- **F4.** After the install line, `; grep …` ran even when the time guard had refused. It then read a log
+  that this run had not written.
+- **F5.** The metadata step had **no time guard**. It also had a fallback,
+  `tar -xzf ARCHIVE … 2>/dev/null || mv INSTALLED_FROM.txt …`, which hid errors. With the archive missing,
+  this left production **without** `INSTALLED_FROM.txt`, and nothing was reported.
+- **F6.** The earlier runbook said to run the rollback line *without* the guard if the broadcast failed
+  during the show.
+- **F7.** The restart check was `sleep 90 && is-active`. That proves the unit is active, not that it is
+  live, on the new code, and in real time.
+
+### 10c. Instrumentation cost (item 3)
+
+**Before this review, the monitor decoded during the broadcast.** It decoded the newest 15-second ring
+segment every 60 s in the smoke test and every 5 minutes in the endurance test. It used FFmpeg's default
+threads, competing with the renderer and the encoder.
+
+**What each part costs here (x86, 4 cores):**
+
+| Work | Cost here | When it runs now |
+|---|---|---|
+| decoding one 15 s 1080p segment, FFmpeg default threads | 5.0 CPU-s in 2.3 s, about 2.1 cores busy | never during the show |
+| the same with one thread (`-threads 1 -filter_threads 1`, `nice 19`) | 4.5 CPU-s in 4.5 s, about 1 core; same results | `analyse-ring`, from 2:30 AM; refused 8:30 PM–2:30 AM, and stops by itself when that window opens. Also the CP2a capture (`--low-impact` is the capture default) |
+| one `status.json` sample | 0.021 ms | every 10 s |
+| one system sample (`/proc`, thermal zones, the service's process tree) | about 3.4 ms | every 10 s; the systemd query for the service PID only every 5 minutes |
+| ring listing (name, size, time of the newest closed segment; `scandir`, 2,880 files) | included in the line below | every 5 minutes |
+| the whole live monitor, sampling 10 to 50 times denser than its defaults | 0.154 CPU-s in 60 s, about 0.26 % of one core | — (stress case) |
+
+**Light monitoring and the expensive part are now separate:**
+
+- **During the show (`run`, `smoke`):**
+  - the device's own counters;
+  - the journal;
+  - `/proc`;
+  - the ring listing.
+
+  No decoding.
+- **After the show (`analyse-ring`):** decoding of the recorded segments, at the lowest priority with one
+  thread, while only the standby broadcast is running. It resumes where it stopped. It lists any segment
+  the 12-hour ring has already overwritten as not analysed, never as passed.
+
+**Limits of these figures:**
+
+- They were measured on x86. The Orin Nano's cores are slower, so each figure will be larger there.
+- The monitor reports its own CPU use on the Jetson as `monitor_overhead`. That is the figure to read.
+- The recording checks are delayed until the morning, so a problem visible only in the recording is found
+  after the show, not during it.
+
+### 10d. Production evidence: still not run
+
+| # | Step | Disposition |
+|---|---|---|
+| P12 | CP0 `p1_install.py diagnose` on the Jetson | **NOT RUN** (owner; read-only) |
+| P13 | CP1 `fetch-hotfix` | **NOT RUN** (owner; no production change) |
+| P14 | CP2 Dec 7 capture and the camera preset record | **NOT RUN** (owner; read-only; the VOD expires about Dec 14) |
+| P15 | CP3 `preserve` | **NOT RUN** (owner; read-only for production) |
+| P16 | CP4 `stage` | **NOT RUN** (owner; no production change) |
+| P17 | CP5 `install` and CP6 `restart` | **NOT RUN** (owner; approved 2026-12-08, exactly `5e74895`, outside the window) |
+| P18 | CP7 smoke test | **NOT RUN** (owner) |
+| P19 | CP8 five-hour endurance test, with `monitor_overhead` on the Jetson | **NOT RUN** (owner; show night) |
+| P20 | CP9 `analyse-ring`, presets after, VOD, Twitch Inspector | **NOT RUN** (owner) |
+| P21 | Issue #11 | **BLOCKED**: it starts only after the owner reports physical acceptance |
+
+P12–P20 replace P8–P10 (section 9), which pointed at the earlier runbook's sections.

@@ -20,9 +20,12 @@ deployed revision). It contains none of the Issue #11 work.
 | `expected-after-5e74895.sha256` | the 35 files it must hold after the install, the unit included | `944e994cf72df4c0446827aa0f84145ac906b1568807d014265c07fd69bcc889` |
 | `0001-p1-frame-clock.patch` | the P1 change alone as a readable patch; `git apply --check` passes on `ab97b31`, and it is exactly the bundle's last commit | `76a0d29c3e73a6f769a91e61354ffdf621929898992c43bdbfb0884b6122c1bf` |
 
-How to install it, verify it and undo it: `docs/runbooks/P1_INSTALL_DAY.md`, which has the exact, guarded
-commands, a smoke test and the endurance test. The reasons and criteria are in
-`docs/runbooks/BROADCAST_RELIABILITY.md`. Capture the Dec 7 evidence first (`P1_INSTALL_DAY.md` §2). What it changes, why, and the evidence: `docs/audit/P1_BROADCAST_RELIABILITY_EVIDENCE_2026-12-08.md`.
+How to install it, verify it and undo it: `docs/runbooks/P1_INSTALL_DAY.md`, as checkpoints CP0 to CP9 and
+R. Each step is run by `tools/deploy/p1_install.py`, which checks this folder's files against the SHA-256
+values above (built into the tool), refuses during the show window, and changes nothing when a check fails.
+Start with its read-only `diagnose`. The reasons and criteria are in
+`docs/runbooks/BROADCAST_RELIABILITY.md`. Capture the Dec 7 evidence first (`P1_INSTALL_DAY.md`, CP2). What
+it changes, why, and the evidence: `docs/audit/P1_BROADCAST_RELIABILITY_EVIDENCE_2026-12-08.md`.
 
 The same change is also on `claude/practical-gates-mq8k03`, merged with the Issue #11 work. That version is
 not the one to deploy for this incident.
