@@ -21,6 +21,7 @@ SUITES = (
     ("tools/m0/tests", "."),
     ("tools/deploy/tests", "."),
     ("tools/obs_friday/tests", "."),
+    ("tools/program_engine/tests", "."),
 )
 ALLOWED_SKIPS: dict[str, str] = {
     # "module.Class.test_name": "reason a skip is acceptable",
