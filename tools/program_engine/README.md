@@ -89,3 +89,14 @@ python3 -m tools.program_engine.cli preview <output folder>
 
 Each needs its own approval. Renderer integration comes after P1 acceptance, and is measured with the
 P1 frame clock on the Jetson.
+
+## Stage-display endpoints: desk research (Dec 11, nothing tested on a device)
+
+| Option | What is known | What is needed first |
+|---|---|---|
+| **Direct image push to the Apple TV** (AirPlay `PUT /photo`, JPEG) | Described in the unofficial AirPlay specification and used by old senders (`airimg`, the Ruby `airplay` gem). Current Apple TVs (4 and later) require AirPlay pairing; one current sender describes a one-time PIN pairing whose saved identity is reused. Whether `/photo` still works on current tvOS is not confirmed by any source found. `pyatv` lists video streaming, mirroring and image sharing as parts of the protocol, but offers no image push. | A bench test from a laptop on the venue network, **outside show hours**: pair once, push a numbered test card, then measure the delay with a 60 fps phone. No Jetson change. |
+| **iPad (or iPhone) client** in Guided Access, showing a read-only stage page served by the Jetson | Mirroring adds noticeable delay (screen capture, re-encoding, buffering). Apple recommends Ethernet for the Apple TV and onscreen codes for a public Apple TV. | The Director Console's network mode with TLS and a read-only stage permission: a **production configuration change, with its own approval**. |
+| **A plain screen on HDMI** | No AirPlay at all, and the smallest delay. | A spare input or screen at the stage. The adapter would sit in `display.py`. |
+
+The engine does not depend on any of these. Each would be one adapter behind `StageDisplay`, driven by
+`StageDisplayDriver` from the same state, clock and gate as the broadcast.
