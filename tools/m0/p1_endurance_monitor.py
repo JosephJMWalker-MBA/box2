@@ -892,8 +892,8 @@ public rehearsal is on.
 2. Real-time pacing: the phone stays at the live edge for 10 minutes: no loading spinner, and a clock
    held up to the camera matches a real clock within the stream delay.                        Result:
 3. Audio/video sync: clap three times in view of the camera. On the phone, sound and picture of each
-   clap line up. Then `box2-stream clip 60 smoke-clap` and check the clip on the Jetson (it stays
-   private).                                                                                  Result:
+   clap line up. Then `box2-stream clip 60s smoke-clap` (with the `s`: a bare 60 means 60 minutes)
+   and check the clip on the Jetson (it stays private).                                       Result:
 4. Automated camera direction and optical presets: walk onto the stage, move, walk off. The camera
    frames you, follows, and goes back to its resting view. The Reolink app's preset list (16, 17, 18
    and the others) is the same as in your screenshot from before the install.                Result:

@@ -386,7 +386,7 @@ Then, in this order, with a phone **off the venue Wi-Fi** watching the channel a
 | 4–19 | `box2-stream rehearse --public 15` | — |
 |  | talk at the stage microphone for 2 minutes | 1 (microphone) |
 |  | hold a clock up to the camera; watch the phone for 10 minutes | 2 (pacing) |
-|  | clap three times in view, then `box2-stream clip 60 smoke-clap` | 3 (A/V sync) |
+|  | clap three times in view, then `box2-stream clip 60s smoke-clap` (the `s` matters: a bare number means minutes) | 3 (A/V sync) |
 |  | walk on stage, move, walk off | 4 (camera direction); compare the preset list with your screenshot |
 |  | `box2-stream record start`, 60 s, `box2-stream record stop`, `box2-stream sessions` | 6 (recording) |
 |  | `box2-stream dj ad-now` | 7 (programming) |

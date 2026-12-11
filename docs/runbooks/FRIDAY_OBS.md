@@ -8,6 +8,15 @@ it uses are the existing `box2-stream off` and `box2-stream on`, and only at the
 
 The kit lives in `tools/obs_friday/` and is tested offline in a real OBS (section "Evidence").
 
+> **Status (owner decision, 2026-12-11).**
+> - **The Jetson stays the sole Twitch encoder and production director.** Twitch does not move to the
+>   Mac, and the Mac stays free for other work.
+> - **This kit is kept as a reference implementation** of the Friday programming (schedule, manifests,
+>   cue rules, weekly asset swap, manual overrides), and as an **emergency production alternative**.
+> - **Using it on air needs a new, explicit owner authorization each time.** The Dec 11 conditional
+>   approval was withdrawn before any setup or handoff took place.
+> - **The permanent engine** is being built for the Jetson under Issue #18 (`tools/program_engine/`).
+
 ## What the kit gives you
 
 | Scene | What is on air | Camera and stage mic | Music |

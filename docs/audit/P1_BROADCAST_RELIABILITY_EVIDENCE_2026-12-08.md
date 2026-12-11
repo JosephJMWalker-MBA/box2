@@ -464,3 +464,82 @@ each stays **NOT RUN**.
 4. On a chosen install day: CP1, CP2b, CP3 and CP4 to CP7, then CP8 on a show night and CP9 the morning
    after: P13 and P15 to P20.
 5. Physical acceptance reported by the owner. Only then is Issue #11 (P21) unblocked.
+
+## 12. Physical validation on the Jetson, 2026-12-11 (owner-reported)
+
+Every number in this section is the owner's report from the Jetson. The run folder
+(`~/box2-p1-smoke-20261211T200701Z/`) stays on the Jetson and is not copied into the repository.
+
+| Checkpoint | Result |
+|---|---|
+| CP0–CP6 | PASS. Hotfix `5e748955cfe61cf96d85abe5da11cd3367fa49af` installed and activated |
+| CP7 automated smoke test | **FAIL** (see below) |
+| Guarded rollback (`p1_install.py rollback`) | PASS at 3:39 PM EST: all 34 original files and their metadata verified. Production is again `ab97b31448896e100c8026aa7f90961a50d60d55` |
+| CP8 (show night), CP9 (morning after) | NOT RUN (stopped at CP7, as the runbook requires) |
+| Issue #14 automatic show-start proof | NOT RUN (still outstanding) |
+| Manual checks of CP7 | incomplete |
+
+**CP7, against the strict production criteria (no CI allowance):**
+
+| Measure | Result | Limit | Disposition |
+|---|---|---|---|
+| A/V offset drift | 350 ms | 100 ms | FAIL |
+| Microphone chunks discarded | 57 of 17,850 (0.319 %) | 0.1 % | FAIL |
+| During sets (14.1 min) | 0 discarded, 1 underrun, 0 interruptions | 0 under the strict in-set rule | FAIL (the underrun) |
+| Repeated frames | 5,957 of 11,957 (49.82 %) | 5 % | FAIL |
+| New pictures, worst minute | 47.68 % (4.76 per second at a nominal 10) | — | FAIL (follows from the repeats) |
+| New pictures, median | 4.99 per second | — | — |
+| Worst render time | 388.5 ms | — | — |
+| Watchdog, continuity, resources, device-side privacy | as reported | — | PASS |
+
+**What the hotfix did and did not do.** The broadcast stayed on the wall clock: 11,957 frames in about
+19.9 minutes is the nominal 10 per second. The renderer, however, finished only about half of its passes
+in time, and the frame clock filled the rest with repeats. The hotfix kept the timing; it did not make
+the renderer faster, and was never meant to.
+
+**The ~5 per second rate: what the code and the reported numbers settle** (read from `5e74895` and
+`ab97b31` with `git show`; nothing was run on the Jetson):
+
+| Candidate | Finding | Status |
+|---|---|---|
+| The measurement | "New pictures" is the renderer's own count of completed render-loop passes (`frame_clock.rendered`); repeats are `frame_clock.repeated`. 6,000 + 5,957 = 11,957 sent ≈ 10 per second, so the counts agree with each other. The counter does not count distinct camera images, so it can only overstate novelty | **Not the cause.** The rate is real |
+| Scheduling (the frame clock) | It sleeps only when the loop is ahead, and writes repeats only when a whole slot is owed. It cannot lower the rate on its own. It does put each repeat's full-frame pipe write (2.7 MB at 720p) inside the same pass, and that write time is not measured separately | **Not excluded** as a contributor |
+| Camera ingress | `get_frame()` returns the latest picture without waiting. A slow camera gives stale pictures in each pass, not fewer passes. Indirect cost is possible: the decoding thread shares the process and the CPU. The camera's own rate is not published (`frame_seq` is not in `status.json`) | **Not the direct cause; indirect effect not measured** |
+| Renderer throughput | The loop averaged about 200 ms per pass (worst 388.5 ms) against a 100 ms slot. This is the immediate cause of the counter. Why the pass takes 200 ms is not established | **Immediate cause; underlying reason open** |
+
+- **Comparison.** On Dec 6 at 10:20 PM, `ab97b31` on the same Jetson ran its loop at 98.5 % of its nominal
+  rate: FFmpeg reported 29.54 of 30 fps. CP7 ran at about 50 %.
+- **What the hotfix added to each pass:** the frame clock's arithmetic, the repeat writes when late, a
+  copy of the audio counters, and the Issue #14 show-start check every 0.5 s. That check is a dictionary
+  update and a time-zone lookup, with no file or network access. None of these adds drawing work.
+- **What this suggests:** the difference is more likely in the conditions (render path, view, concurrent
+  work, CPU clock) than in new per-pass work. **This is not established.**
+- **The rate barely varied:** an average of 5.03, a median of 4.99 and a worst minute of 4.76. That argues
+  against work done only during sets, but only if the minutes outside sets showed a different view; the
+  report does not say.
+- **The audio failures (A/V drift, discards outside sets) may share the cause.** This is not established.
+
+**Hypotheses, and what separates them** (all from the existing run folder; no new physical test):
+
+| Hypothesis | Predicts |
+|---|---|
+| Work done only in the stage view (face detection on fresh pictures, shot director, crop, overlays) | stage passes per second well below standby or privacy passes per second |
+| A shared cost or contention (lower CPU clock, the Python interpreter lock shared with the decoding, mixer and caption threads, the monitor, the capture, the 60-minute clip) | a similar rate in every view; `box2_cpu_pct` near 100 (one core), or a low `cpu_clock_ratio`; dips in the minutes when other work ran |
+| Encoder back-pressure (frame writes waiting on FFmpeg) | `ffmpeg_cpu_pct` high; `box2_cpu_pct` well below 100 while the loop is slow |
+| A different render path from Dec 6 | `render` (fps, size, `high_res_ingest`) differs from the Dec 6 settings |
+
+- **The tool:** `tools/m0/p1_rate_breakdown.py` prints the rate per mode and view, the machine's medians
+  and a minute-by-minute line from the run folder. It writes nothing, and its tests check that.
+- **Next evidence:** the owner runs it on the Jetson at a convenient time, read-only, outside
+  8:30 PM–2:30 AM. Not required on Dec 11.
+
+**Correction to the CP7 instructions.**
+- **The problem:** `box2-stream clip 60 smoke-clap` extracted about 60 minutes, not 60 seconds. A bare
+  number means minutes (`parse_duration_seconds` in production: "bare number defaults to minutes").
+- **The fix:** `P1_INSTALL_DAY.md` and the monitor's manual checklist now say `clip 60s smoke-clap`.
+- **Production is unchanged.** The clip is a stream copy (`-c copy`) of the ring buffer, so it was disk
+  work, not encoding.
+
+**State after Dec 11:** production `ab97b31`; hotfix `5e74895` unchanged in the repository; residual
+hazards H1–H4 unresolved; Issue #11 blocked. Renderer integration of any new work stays gated on P1
+acceptance.
