@@ -49,16 +49,7 @@ This record reads the three owner captures against the deployed code. It correct
 - **Recorded:** writer A/V offset −500 to −150 ms. The writer offset is audio written minus video written, including frames still queued in FFmpeg. So negative means the **video timeline is ahead of the audio**.
 - **What it is consistent with:** H1's prediction (§1.2 of the design record): an offset settling at about −200 ms or lower while locked.
 - **What it is not:** proof. The first-sample value and the trend are not in the uploaded text. The old tool printed only the minimum and maximum.
-- **Where it came from: not determined.** Three origins remain:
-
-| Origin | Expected first-sample absolute counters | Status |
-|---|---|---|
-| A mixer stall between 0.25 and 1 s at start-up (before FFmpeg reads, or while it probes its inputs) | `mixer_resyncs` ≥ 1, possibly `write_stalls` ≥ 1; frame-clock `resets` 0 | open |
-| The audio starting late with no resync (the video clock anchored first) | `mixer_resyncs` 0; `samples_written` short of `(rendered + repeated) / fps` at the first sample | open |
-| Another uninstrumented path (a GIL convoy, a fixed per-pass cost, another blocking call) | none of the above; needs per-phase timing | open |
-
-- **One read-only command decides the first two:** it prints the first and last monitored sample's absolute counters from the smoke run folder (in the Issue #10 note of this date).
-- **No physical test is needed for it.**
+- **Where it came from:** see §1.5. The owner's read of the first and last monitored sample (later on Dec 12) settles the counters. It does not settle the stall's cause.
 
 ### 1.3 Offline: one start-up stall reproduces the signature, with zero resyncs during measurement
 
@@ -89,6 +80,21 @@ These runs are on an x86 development machine, not the Jetson:
 - **What this shows:** the zero counters reported on the Jetson **do not rule out** a start-up stall.
 - **What it does not show:** that one happened there. The reproduced mechanism is **not the confirmed Jetson root cause**.
 
+**Added later the same day: FFmpeg starting late (no mixer pause).** These runs use a wrapper that delays FFmpeg's start by 0.8 s. Same machine and settings, whole-run counters:
+
+| Run | passes/s | repeats | resyncs, whole run | write stalls, whole run | writer offset ms | lock |
+|---|---|---|---|---|---|---|
+| 5e74895, FFmpeg on time | 10.00 | 0 | 0 | 0 | 0, 0 | no |
+| 5e74895, FFmpeg 0.8 s late | 10.00 | 0 | **1** | **1 (0.519 s)** | **+300, +300** | **no** |
+| candidate, FFmpeg 0.8 s late | 10.00 | 0 | 0 (caught up) | 1 (0.515 s) | −100, −50 | no |
+
+- **What matches the Jetson:** a late encoder start gives **the same counters** (one write stall, one resync).
+- **What does not match:**
+  - **the opposite sign:** audio ahead of video by 0.3 s;
+  - **no lock.**
+- **Why:** the frame clock starts timing only after the first frame is accepted (`FrameClock.next_due` starts unset). So a wait before that costs the video time as well. Meanwhile the mixer, which starts writing before FFmpeg is launched, has about 0.34 s of audio already queued in the pipe.
+- **So counters agreeing is not enough:** a late encoder start alone does not explain the Jetson's state. See §1.5.
+
 ### 1.4 Other facts in the rate breakdown (no conclusion drawn)
 
 - **FFmpeg:** n8.0.1 (owner's `ffmpeg -version`), an NVIDIA-enabled build with libx264. That meets H1's "FFmpeg 7 or later" prediction.
@@ -96,6 +102,63 @@ These runs are on an x86 development machine, not the Jetson:
   - The CPU ran below its maximum clock for the whole run.
   - Throughput did not change with it, or with Box2 CPU (about 58 % in privacy, about 285 % in stage).
 - **Encoder:** FFmpeg speed 1.000 and 0 resets.
+
+### 1.5 The first and last monitored sample (owner read, Dec 12)
+
+This is a read-only print from `~/box2-p1-smoke-20261211T200701Z/samples.jsonl`: 238 live samples, one renderer run, since 15:03:02.
+
+| | first sample (15:07) | last sample | change during monitoring |
+|---|---|---|---|
+| mixer resyncs | **1** | 1 | 0 |
+| audio write stalls | **1, 0.606 s** | 1, 0.606 s | 0 |
+| microphone underruns | 9 | 30 | +21 |
+| microphone chunks discarded | 0 | 57 | **+57** |
+| audio written | 237.4 s | 1,433.1 s | — |
+| video written (rendered + repeated) ÷ 10 | 237.8 s | 1,433.5 s | — |
+| writer offset | **−400 ms** | **−400 ms** | 0 |
+| rendered / repeated | 1,240 / 1,138 (47.9 % repeats) | 7,240 / 7,095 | 6,000 / 5,957 (49.8 %) |
+| frame-clock resets | 0 | 0 | 0 |
+| worst pass | 388.5 ms | 388.5 ms | — |
+
+**What this establishes:**
+- **One event, before monitoring:** exactly one audio write stall (0.606 s) and exactly one mixer resync, both before 15:07:01. There were **none in the 19.9 monitored minutes.**
+- **The frame clock never reset,** and its longest pass was 388.5 ms. The video timeline kept its time while the audio dropped it.
+- **A constant 0.4 s lead:** the video timeline was 0.4 s ahead of the audio at the first sample and still 0.4 s ahead at the last. There was **no net drift over 19.9 minutes.**
+  - CP7's "A/V offset drift 350 ms" is the spread between samples around that constant lead, not a growing drift.
+  - The spread comes from sampling a writer that alternately waits.
+- **The lock was present from (about) the start:** 47.9 % of the frames written by 15:07 were repeats.
+  - If the lock ran at its later rate of 49.8 %, it covered about 228 of the first 238 seconds. That places its onset within roughly the first 10 seconds.
+  - This is an estimate, not a timestamp.
+
+**What it supports:** H1's mechanism, at start-up. The two writers recovered from one stall differently:
+- the mixer dropped the stall;
+- the frame clock repaid its own waits with repeats.
+
+The video therefore stayed ahead. That is consistent with the encoder holding every video write, about one frame each, which gives the ~5 passes/s lock.
+
+**What it does not establish:**
+- **When the stall happened:** only that it was before 15:07:01.
+- **Why it happened.** The counter times the pipe write, including the moment the mixer thread resumes after the write. So it cannot separate two cases:
+  - the encoder not taking audio;
+  - the mixer thread not getting to run (CPU or interpreter contention).
+- **Not a late encoder start alone:** the offline late-start run (§1.3) gives the same counters with the opposite sign. So the stall most likely came after the first frame was accepted.
+
+**Status:** this is the best-supported explanation, but it is **still not a confirmed root cause.**
+
+**Separate finding: the microphone discards are not explained by this.**
+- **When:** all 57 discards and 21 of the underruns came **during** monitoring, with no resync or write stall in that time.
+- **Where:** CP7 counted 0 discards during sets.
+- **How a discard happens:** the microphone queue holds 5 chunks of 50 ms (250 ms). A discard happens when more than that arrives before the mixer takes it. Two possible causes:
+  - the microphone reader delivers in bursts;
+  - the mixer runs late by up to about 250 ms, below its resync threshold.
+
+  Neither is measured.
+- **The candidate does not address this.** The strict 0.1 % criterion stays. Locating the discards by minute and view would need the per-sample series (`samples.jsonl`), which the owner can read when convenient.
+
+**A gap in the acceptance criteria (proposal, owner decision):** CP7 bounds the offset's **spread** (≤ 100 ms), not its **level**.
+- **Why it matters:** a steady 400 ms lead with less variation would pass, yet it can put sound ahead of the picture for viewers, unless other path delays offset it. That is not measured.
+- **The proposal:** add a level bound alongside the spread bound, for example a median writer offset within ±150 ms (one video frame plus one audio chunk). This tightens the criteria and relaxes nothing.
+- **Not implemented:** it changes production acceptance, so it is yours to decide.
 
 ## 2. Issue #14: the authority transition at 9 PM on Dec 11
 
@@ -200,7 +263,11 @@ The requirement and its acceptance tests (`docs/design/STAGE_OCCUPANCY.md`, `too
 | The lock predates monitoring | rate breakdown, first monitored minute 5.17 passes/s (privacy) | PASS |
 | A start-up stall can lock the hotfix with zero measured resyncs | bench rerun with whole-run counters: measured 0, whole run 1 | PASS (offline x86; not the Jetson) |
 | The candidate removes it | the same bench | PASS (offline; candidate not integrated) |
-| The Jetson's offset came from a start-up stall | the first sample's absolute counters | NOT RUN (`samples.jsonl` not uploaded) |
+| One stall and one resync before monitoring, none during | owner's read-only print of the first and last sample | PASS |
+| The 0.4 s lead is constant (no net drift) | the same: −400 ms at both ends, 19.9 min apart | PASS |
+| A late encoder start alone reproduces the Jetson's state | bench, FFmpeg delayed 0.8 s | FAIL: same counters, opposite sign (+300 ms), no lock |
+| The stall's time and cause | — | NOT RUN (not recorded; needs per-phase timing) |
+| Microphone discards explained by the stall | the same print: all 57 during monitoring, with no stall | FAIL: a separate cause, not measured |
 | The authority transition at 21:00 was on time | raw audit and journal records in the capture | PASS |
 | Viewers saw the stage at 21:00 | Twitch VOD | NOT RUN |
 | Gap verdicts from records | `gap_correlate.py` on the shareable capture; 17 tests including 4 on the sanitized fixture | PASS (records only) |

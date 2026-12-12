@@ -207,7 +207,7 @@ The full reading is in `DEC11_EVIDENCE_RECONCILIATION_2026-12-12.md`. For this d
 | FFmpeg 7 or later | n8.0.1 | consistent |
 | Writer offset about −200 ms or lower while locked | −500 to −150 ms | consistent |
 | About 1 repeat per pass while locked | 49.8 % repeats | consistent |
-| A resync, or a late audio start, at or before the onset | "mixer resyncs 0" covers **only the monitored interval**. The lock was already present in the first monitored minute, 4 minutes after the service started. | **open**: needs the first sample's absolute counters |
+| A resync, or a late audio start, at or before the onset | "mixer resyncs 0" covers **only the monitored interval**. The first sample's absolute counters (§6.5) show **1 resync and 1 write stall of 0.606 s before monitoring**, none during it, and frame-clock resets 0 | **supported** (§6.5) |
 
 - **What is ruled out:** a resync **during** monitoring as the trigger.
 - **What is still open:**
@@ -240,3 +240,22 @@ The full reading is in `DEC11_EVIDENCE_RECONCILIATION_2026-12-12.md`. For this d
   - **If `mixer_resyncs` is 0 and the audio written matches the video written at the first sample:** H1's resync path is refuted for this run. Add only the per-phase timing and measure, as §4 step 3 already says.
   - **If `mixer_resyncs` is 0 but the audio is short of the video:** a late audio start. The candidate covers it as well, but the start-up order is reviewed first.
 - **The show-start track stays independent of all three outcomes.**
+
+### 6.5 Result: the start-up variant is supported (owner read, Dec 12)
+
+The owner printed the smoke run's first and last monitored sample. The details are in the reconciliation record, §1.5.
+- **One stall, early:** one audio write stall (0.606 s) and one mixer resync, both before monitoring. None during the 19.9 monitored minutes. The frame clock never reset, and its worst pass was 388.5 ms.
+- **A constant lead:** the video timeline was 0.4 s ahead of the audio at both the first and last sample, with no net drift. CP7's 350 ms "drift" is the spread between samples around that lead.
+- **The lock from about the start:** 47.9 % repeats by the first sample, so the onset was within roughly the first 10 s (an estimate).
+- **A late encoder start alone does not reproduce it:** offline, it gives the same counters but the audio ahead and no lock.
+
+**Decision per §6.4:** the start-up variant of H1 is supported, but it is **not confirmed as the root cause.** The stall's time and cause are not recorded. The next step stays as written:
+- build the P1 revision offline: the candidate clock, the mixer catch-up and per-phase timing;
+- for timing, add two things:
+  - a start-up timeline: when the mixer, encoder and first frame begin, and when each stall occurs;
+  - the microphone queue's high-water mark per mode.
+- its own approval before any code in `tools/jetson/` changes.
+
+**Not addressed by the revision:** the 57 microphone discards. They came during monitoring with no stall, so they have a separate, unmeasured cause.
+
+**Proposed for the owner:** a level bound on the A/V offset, added alongside the existing spread bound (reconciliation §1.5).
