@@ -1,9 +1,15 @@
 """Box2 program engine: stage displays, kept separate from the engine.
 
-The engine knows nothing about how a stage display is reached. A display endpoint (an Apple TV today,
-perhaps an iPad or a plain HDMI screen later) is an adapter with two methods, driven by
-StageDisplayDriver, which follows the same state and clock as the broadcast renderer and applies the
-same gate. No adapter for a real device is included yet: that is a separate, approved step.
+The engine knows nothing about how a stage display is reached. A display is a replaceable peripheral:
+an adapter with two methods, driven by StageDisplayDriver, which follows the same state and clock as the
+broadcast renderer and applies the same gate. The interface names no transport. AirPlay image delivery,
+an iPad client, a native tvOS client or a plain HDMI screen would each be one adapter. No adapter for a
+real device is included yet: that is a separate, approved step.
+
+Acknowledgements say when the driver *asked* the adapter to change the picture ("stage_requested"). That
+is not when the picture appeared. An adapter that can learn the real presentation time (a native client
+reporting the frame it painted, for example) may report it separately; otherwise the delay is measured
+optically, as the Issue #18 acceptance criteria require.
 """
 from __future__ import annotations
 
@@ -19,7 +25,8 @@ class StageDisplay(Protocol):
 
 
 class StageDisplayDriver:
-    """Calls the adapter only when the picture changes; returns an acknowledgement for prompts.jsonl."""
+    """Calls the adapter only when the intended picture changes; returns a record of the request for
+    prompts.jsonl (the request time, not proof of display)."""
 
     def __init__(self, display: StageDisplay, plan: ShowPlan) -> None:
         self.display, self.plan = display, plan
@@ -40,10 +47,10 @@ class StageDisplayDriver:
         self.current = key
         if show:
             self.display.show(p, str(self.plan.path(p.asset)))
-            return {"t": round(now, 3), "event": "stage_shown", "seq": p.seq, "item": p.item,
+            return {"t": round(now, 3), "event": "stage_requested", "seq": p.seq, "item": p.item,
                     "number": p.number, "phase": p.phase}
         self.display.clear()
-        return {"t": round(now, 3), "event": "stage_cleared", "seq": p.seq}
+        return {"t": round(now, 3), "event": "stage_clear_requested", "seq": p.seq}
 
 
 class RecordingDisplay:

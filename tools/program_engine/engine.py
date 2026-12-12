@@ -3,8 +3,14 @@
 Pure: no files, no network, no display and no clock of its own. Every function takes the time it should
 use. The state is a small JSON-safe dict (the accepted Issue #18 `prompt` block, extended); one writer
 (the command layer) changes it with `apply` and `tick`. Every surface that shows the program (the
-broadcast renderer, a stage display) calls `resolve` on the same state and the same time and so shows
-the same item, with no second video clock.
+broadcast renderer, a stage display) calls `resolve` on the same state and the same time, so all of them
+work from the same *intended* picture, with no second video clock.
+
+The shared clock says what should be showing and when. It is not evidence that anything was shown.
+Each surface adds its own transport and display delay (the encoder and Twitch for the broadcast; the
+network, the receiver and the panel for a stage display). Simultaneous presentation is accepted only by
+the physical Issue #18 criteria: stage-display sync, encoder composition sync, and Twitch delivery
+latency measured separately.
 
 Rules carried over from the Friday OBS kit (tools/obs_friday, the reference implementation):
   * nothing is scheduled until the show is armed; arming lasts at most 4 hours;
@@ -352,7 +358,8 @@ def tick(state: State, plan: ShowPlan, schedule: Schedule, now: float, ctx: Cont
 
 # --------------------------------------------------------------------------------------------- resolve
 def resolve(state: State, plan: ShowPlan, now: float) -> Presentation:
-    """What the program shows at `now`. Called independently by every surface."""
+    """What the program intends to show at `now` (not what a surface has displayed). Called
+    independently by every surface."""
     seq, seg = state["seq"], state["segment"]
     off = Presentation(visible=False, seq=seq, segment=seg)
     if seg == "idle" or state["hidden"] or state["plan"] != plan.fingerprint:

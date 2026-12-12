@@ -19,17 +19,28 @@ as an emergency alternative.
 | `testcards.py` | Synthetic packages (numbered neutral cards and test patterns) for the tests and previews |
 | `cli.py` | Offline commands: `install`, `timeline`, `preview` |
 
-## How the picture stays the same everywhere
+## The shared clock: intended state, not proof of presentation
 
 - **One writer:** the command layer changes the state with `apply` (host commands) and `tick` (the
   schedule).
 - **One state:** the state is a small JSON block holding `seq`, `segment`, `timeline` (position and
   anchor time), `news`, `hidden` and the arming. In a timed deck, position = `position_s + (now − anchor_epoch)`.
-- **Every surface resolves the picture itself:** each one (the broadcast renderer, a stage display)
-  calls `resolve(state, plan, now)` and gets the same item and phase. There is no second video clock.
-- **Exact transition times:** `changes_at` gives the next transition, and `timeline_changes` gives the
-  exact scheduled time of each one for `prompts.jsonl`. When a deck ends, the next one is anchored at
-  the exact end, however late the tick.
+- **One intended picture:** each surface calls `resolve(state, plan, now)` and gets the same *intended*
+  item and phase. There is no second video clock.
+- **Delay is not covered by the clock.** Every surface adds its own transport and display delay:
+  - the broadcast: the encoder, then Twitch;
+  - a stage display: the network, the receiver and the panel.
+- **What counts as proof:** only the physical Issue #18 criteria, each measured separately:
+  - stage-display sync: command to picture on the stage screen, 1.0 s at p95 and 2.0 s worst;
+  - encoder composition sync: command to the first broadcast frame, 0.5 s at p95 and 1.0 s worst;
+  - Twitch delivery latency: measured, not a gate.
+- **What is logged:**
+  - `timeline_changes` gives the exact intended time of each change.
+  - A stage display logs `stage_requested`: when it asked its adapter to change the picture, not when
+    the picture appeared.
+  - The renderer's later acknowledgement will record the first frame actually composed.
+- **If a stage display is consistently late,** start timed segments a fixed delay ahead
+  (`anchor_epoch` in the future). That is not built; it needs measurement first.
 - **Stale states are ignored:** surfaces take only newer states (`Follower`: generation plus `seq`).
 
 ## Rules (carried over from the OBS kit, plus Issue #18)
@@ -97,6 +108,9 @@ P1 frame clock on the Jetson.
 | **Direct image push to the Apple TV** (AirPlay `PUT /photo`, JPEG) | Described in the unofficial AirPlay specification and used by old senders (`airimg`, the Ruby `airplay` gem). Current Apple TVs (4 and later) require AirPlay pairing; one current sender describes a one-time PIN pairing whose saved identity is reused. Whether `/photo` still works on current tvOS is not confirmed by any source found. `pyatv` lists video streaming, mirroring and image sharing as parts of the protocol, but offers no image push. | A bench test from a laptop on the venue network, **outside show hours**: pair once, push a numbered test card, then measure the delay with a 60 fps phone. No Jetson change. |
 | **iPad (or iPhone) client** in Guided Access, showing a read-only stage page served by the Jetson | Mirroring adds noticeable delay (screen capture, re-encoding, buffering). Apple recommends Ethernet for the Apple TV and onscreen codes for a public Apple TV. | The Director Console's network mode with TLS and a read-only stage permission: a **production configuration change, with its own approval**. |
 | **A plain screen on HDMI** | No AirPlay at all, and the smallest delay. | A spare input or screen at the stage. The adapter would sit in `display.py`. |
+| **Native tvOS client** (longer term) | A small Apple TV app that preloads and checks the week's stills, follows the state and paints locally. It is the only Apple TV option that could report the time it actually displayed a picture. | An Apple developer account and a way to install the app (TestFlight or the App Store); the same console network access and approval as the iPad client; its own build and maintenance. |
 
-The engine does not depend on any of these. Each would be one adapter behind `StageDisplay`, driven by
-`StageDisplayDriver` from the same state, clock and gate as the broadcast.
+- **The Apple TV is a replaceable display peripheral.** The engine depends on none of these.
+- **One adapter each:** every option would be one adapter behind `StageDisplay` (`show` and `clear`,
+  with no transport named), driven by `StageDisplayDriver` from the same state, clock and gate as the
+  broadcast.

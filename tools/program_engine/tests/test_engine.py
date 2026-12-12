@@ -328,6 +328,7 @@ class RevocationTests(EngineBase):
                                       ("show", "PT-03", "card"), ("show", "PT-03", "image")])
         shown = [a for a in acks if a]
         self.assertEqual([a["t"] for a in shown][:3], [round(t0, 3), round(t0 + 3, 3), round(t0 + 120, 3)])
+        self.assertEqual({a["event"] for a in shown}, {"stage_requested"})    # a request, not proof of display
         drv.poll(s, t0 + 251, OFF_VIEW)
         drv.poll(s, t0 + 252, PUBLIC)
         self.assertEqual(disp.calls[-1], ("clear", None, None))               # and it stays clear
@@ -356,6 +357,15 @@ class ConcealmentAndPurityTests(EngineBase):
             if "item" in r:
                 self.assertRegex(r["item"], r"^PT-\d\d$")
         self.assertEqual(self.see(self.do(s, "resume", t0 + 13), t0 + 20).label, "PICTURE THIS · 01")
+
+    def test_the_display_interface_names_no_transport(self):
+        import ast
+        from tools.program_engine import display
+        tree = ast.parse(Path(display.__file__).read_text())
+        imported = {n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | \
+                   {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        self.assertEqual(imported, {"__future__", "typing", "engine", "plan"})
+        self.assertEqual(sorted(m for m in vars(display.StageDisplay) if not m.startswith("_")), ["clear", "show"])
 
     def test_the_engine_is_pure(self):
         src = (Path(E.__file__)).read_text()
