@@ -1,0 +1,2112 @@
+From 5feca6fdc24ee82201aac515e7783862063078f2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 22:20:24 +0000
+Subject: [PATCH] P1 revision: audio-master clock, bounded catch-up, timing
+ records (offline candidate)
+
+On top of hotfix 5e74895 (which is on the show-start fix c74ccbb). Not installed.
+
+- AudioMasterClock: the audio written to the encoder paces the video (at most
+  4 repeats a pass, lead capped at 1 s); falls back to the hotfix's wall-clock
+  schedule when the audio stops advancing for 1 s, and returns when it resumes.
+- mixer_step: stalls under 1 s are caught up chunk by chunk (5e74895 dropped
+  anything over 0.25 s); longer stalls resync, and the video follows the audio.
+- A resync also drops the microphone audio queued during the dropped time.
+  Without it the queue stays full after the stall and the sound is mixed up
+  to 250 ms late while the writer offset reads normal (found by the bench).
+- Microphone chunks carry the room-audio authorization generation, source and
+  on-air view they were captured under; a catch-up never mixes audio captured
+  before a revocation, during a denial, or from another source or view.
+- P1Timing in status.json (p1_timing): start-up timeline, every media write
+  path (rendered and repeated pictures, audio), scheduler wake delays,
+  resyncs, catch-ups, clock mode changes and microphone discard causes, as
+  lifetime totals. Instrumentation errors are counted, never raised.
+- Offline tools: p1_av_bench.py (stall, loss, microphone gap, encoder delay
+  and mode-change scenarios; sampled writer offset) and av_sync_probe.py
+  (encoded A/V sync from a flash-and-beep card).
+
+Tests: tools/jetson/tests/test_p1_revision.py (31), full suite 348, 0 skips.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JSzVcAehF3nkqknJhTyBZ4
+---
+ tools/jetson/box2_stream.py            | 546 ++++++++++++++++++++-
+ tools/jetson/tests/test_p1_revision.py | 630 +++++++++++++++++++++++++
+ tools/m0/av_sync_probe.py              | 333 +++++++++++++
+ tools/m0/p1_av_bench.py                | 255 +++++++++-
+ 4 files changed, 1729 insertions(+), 35 deletions(-)
+ create mode 100644 tools/jetson/tests/test_p1_revision.py
+ create mode 100644 tools/m0/av_sync_probe.py
+
+diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
+index 80dde1c..47da144 100644
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -823,15 +823,34 @@ class BroadcastAudioMixer:
+         secrets=None,
+         ticker_path=str(TICKER_FILE),
+         authority_getter=None,
++        timing=None,
+     ):
+         self.cfg = cfg or {}
++        # P1 revision: start-up timeline, write timing and events (status ``p1_timing``).
++        self.timing = timing if timing is not None else P1Timing()
+         self.ip = ip
+         # M2: room audio and ASR are acquired only while the current authorities grant them.
+         self.authority_getter = authority_getter or (lambda: box2_authority.DENY_ALL)
+         self.mic_open_count = 0
+         # Delivery health (P1): what a listener would hear as choppy audio.
+         self.audio_health = {"mic_chunks_dropped": 0, "mic_underruns": 0, "mixer_resyncs": 0,
+-                             "write_stalls": 0, "write_stall_s": 0.0, "samples_written": 0}
++                             "write_stalls": 0, "write_stall_s": 0.0, "samples_written": 0,
++                             # P1 revision (all totals since this mixer started):
++                             "mixer_resync_dropped_s": 0.0,   # audio time dropped by resyncs (stalls > 1 s)
++                             "mixer_catchups": 0,             # stalls of 0.25-1 s caught up (5e74895 dropped them)
++                             "mixer_catchup_worst_s": 0.0,
++                             "mic_reader_opens": 0,
++                             "mic_queue_high_water": 0,
++                             # Discards (mic_chunks_dropped) by the situation they happened in:
++                             "mic_dropped_after_open": 0,     # within 2 s of the microphone reader opening
++                             "mic_dropped_mixer_late": 0,     # the mixer was 150 ms or more behind
++                             "mic_dropped_steady": 0,         # neither: the source delivered faster than real time
++                             "mic_arrival_gap_worst_ms": 0.0,  # longest wait for the next chunk while open
++                             "mic_burst_worst_chunks": 0,     # most chunks arriving back to back (< 10 ms apart)
++                             # Withheld on purpose (never mixed), not delivery losses:
++                             "mic_withheld_revoked": 0,       # room audio was revoked after the chunk was captured
++                             "mic_withheld_source": 0,        # captured from a source no longer the active one
++                             "mic_withheld_view": 0}          # captured under another on-air view
+         self._ignored_privacy_keys_logged = False
+         # Off switches (default on). A dry run turns both off so it can never touch the production
+         # Spotify Connect speaker, MPRIS players, the PipeWire DJ bus or the stage microphone.
+@@ -898,6 +917,12 @@ class BroadcastAudioMixer:
+         self._dj_bus_queue = collections.deque(maxlen=6)
+         self._ads_queue = collections.deque(maxlen=16)
+         self._mic_lock = threading.Lock()
++        # P1 revision: microphone chunks carry (capture time, authorization generation, source, view, pcm).
++        # The generation rises whenever room audio is seen revoked (authority poll, reader or mixer), so a
++        # chunk captured before a revocation is never mixed after a re-grant, whatever the threads' timing.
++        self._room_audio_gen = 0
++        self._room_audio_last = self._room_audio_allowed()
++        self._mixer_last_tick_mono = time.monotonic()
+         self._music_lock = threading.Lock()
+         self._stage_bed_lock = threading.Lock()
+         self._dj_bus_lock = threading.Lock()
+@@ -1137,7 +1162,7 @@ class BroadcastAudioMixer:
+         auth_ch = int(self.audio_policy.authorized_nvr_channel)
+         fail_streak = 0
+         while not self._stop_event.is_set():
+-            if not self._room_audio_allowed():
++            if not self._observe_room_audio():
+                 # M2: not authorized -> the room microphone is not opened at all (not merely gated).
+                 with self._mic_lock:
+                     self._mic_queue.clear()
+@@ -1202,13 +1227,20 @@ class BroadcastAudioMixer:
+             proc = None
+             got_audio = False
+             try:
+-                if not self._room_audio_allowed():
++                if not self._observe_room_audio():
+                     continue
++                with self._mic_lock:
++                    gen0 = self._room_audio_gen   # P1 revision: the authorization this process captures under
+                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                 self.mic_open_count += 1
+                 self._mic_proc = proc
++                opened_at = last_arrival = time.monotonic()
++                source_id = self._active_mic_id
++                self.audio_health["mic_reader_opens"] += 1
++                self.timing.event("mic_reader_open", source_kind=self._active_mic_kind)
++                self._mic_burst_run = 0
+                 while not self._stop_event.is_set():
+-                    if not self._room_audio_allowed():
++                    if not self._observe_room_audio():
+                         with self._mic_lock:
+                             self._mic_queue.clear()
+                         break
+@@ -1217,11 +1249,21 @@ class BroadcastAudioMixer:
+                         break
+                     got_audio = True
+                     fail_streak = 0
+-                    self._last_mic_chunk_mono = time.monotonic()
+-                    with self._mic_lock:
+-                        if len(self._mic_queue) >= (self._mic_queue.maxlen or 1 << 30):
+-                            self.audio_health["mic_chunks_dropped"] += 1  # the oldest chunk is discarded
+-                        self._mic_queue.append(buf)
++                    now = time.monotonic()
++                    gap = now - last_arrival
++                    last_arrival = now
++                    if gap * 1000.0 > self.audio_health["mic_arrival_gap_worst_ms"] and now - opened_at >= 2.0:
++                        self.audio_health["mic_arrival_gap_worst_ms"] = round(gap * 1000.0, 1)
++                    self._mic_burst_run = self._mic_burst_run + 1 if gap < 0.01 else 0
++                    if self._mic_burst_run > self.audio_health["mic_burst_worst_chunks"]:
++                        self.audio_health["mic_burst_worst_chunks"] = self._mic_burst_run
++                    self._last_mic_chunk_mono = now
++                    try:
++                        view = self.view_getter()
++                    except Exception:
++                        view = None
++                    if not self._queue_mic_chunk(buf, gen0, source_id, view, now=now, opened_at=opened_at):
++                        break  # revoked since this process opened: discard what it captured, reopen when allowed
+             except Exception as exc:
+                 log(f"Audio mixer mic reader warning: {scrub(str(exc), self.secrets)}")
+             finally:
+@@ -1239,6 +1281,115 @@ class BroadcastAudioMixer:
+         except Exception:
+             return False
+ 
++    # ---- P1 revision: microphone chunks are mixed only under the authorization they were captured under ----
++    MIC_ALIGN_SLACK_S = 0.30   # a chunk captured later than its tick by more than the queue's span waits
++
++    def _observe_room_audio(self, allowed=None):
++        """Current room-audio permission; a revocation seen here raises the generation and empties the queue."""
++        if allowed is None:
++            allowed = self._room_audio_allowed()
++        allowed = bool(allowed)
++        with self._mic_lock:
++            if self._room_audio_last and not allowed:
++                self._room_audio_gen += 1
++                withheld = len(self._mic_queue)
++                self._mic_queue.clear()
++                self.audio_health["mic_withheld_revoked"] += withheld
++            self._room_audio_last = allowed
++        return allowed
++
++    def note_authorities(self, auths):
++        """Called by the stream's authority poll on every change, independent of the reader and mixer threads."""
++        allowed = bool(getattr(auths, "room_audio", False))
++        before = self._room_audio_last
++        self._observe_room_audio(allowed)
++        if bool(before) != allowed:
++            self.timing.event("room_audio", allowed=allowed)
++
++    def _queue_mic_chunk(self, buf, gen, source_id, view, now=None, opened_at=None):
++        """Queue one chunk read by the microphone reader. Returns False (nothing queued) if room audio was
++        revoked at any moment since the reader opened (the generation changed) or is not allowed now."""
++        now = time.monotonic() if now is None else now
++        if not self._observe_room_audio() or self._room_audio_gen != gen:
++            with self._mic_lock:
++                self._mic_queue.clear()
++            self.audio_health["mic_withheld_revoked"] += 1
++            return False
++        h = self.audio_health
++        with self._mic_lock:
++            if len(self._mic_queue) >= (self._mic_queue.maxlen or 1 << 30):
++                h["mic_chunks_dropped"] += 1  # the oldest chunk is discarded
++                mixer_late_s = now - self._mixer_last_tick_mono
++                if opened_at is not None and now - opened_at < 2.0:
++                    cause = "after_open"
++                elif mixer_late_s >= 0.15:
++                    cause = "mixer_late"
++                else:
++                    cause = "steady"
++                h["mic_dropped_" + cause] += 1
++                last = getattr(self, "_last_drop_event_mono", None)
++                if last is None or now - last >= 1.0:
++                    self._last_drop_event_mono = now
++                    self.timing.event("mic_dropped", cause=cause, mixer_late_s=mixer_late_s,
++                                      since_open_s=(now - opened_at if opened_at is not None else None),
++                                      burst=getattr(self, "_mic_burst_run", 0))
++            self._mic_queue.append((now, gen, source_id, view, buf))
++            if len(self._mic_queue) > h["mic_queue_high_water"]:
++                h["mic_queue_high_water"] = len(self._mic_queue)
++        return True
++
++    def _trim_mic_backlog(self, now):
++        """After a resync: drop the queued microphone chunks captured more than one chunk interval before
++        ``now`` (the newest one is always kept). They belong to the stalled time the resync dropped. Counted as
++        discards caused by the late mixer. Returns how many were dropped."""
++        dropped = 0
++        with self._mic_lock:
++            while len(self._mic_queue) > 1 and self._mic_queue[0][0] < now - self.CHUNK_SEC:
++                self._mic_queue.popleft()
++                dropped += 1
++        if dropped:
++            self.audio_health["mic_chunks_dropped"] += dropped
++            self.audio_health["mic_dropped_mixer_late"] += dropped
++        return dropped
++
++    def _take_mic_chunk(self, tick_t):
++        """The microphone chunk for the mixer tick scheduled at ``tick_t``, or None.
++
++        Fail-closed: nothing while room audio is not allowed now; a chunk is withheld (dropped, counted) if
++        room audio was revoked after it was captured, if it came from a source other than the active one, or
++        if it was captured under another on-air view. During a catch-up after a stall, a chunk captured more
++        than ``MIC_ALIGN_SLACK_S`` after its tick stays queued for the tick it belongs to, so sound recovered
++        after a stall is not moved earlier than its picture.
++        """
++        if not self._observe_room_audio():
++            return None
++        try:
++            view_now = self.view_getter()
++        except Exception:
++            view_now = None
++        h = self.audio_health
++        with self._mic_lock:
++            gen, source_now = self._room_audio_gen, self._active_mic_id
++            while self._mic_queue:
++                captured, g, source, view, buf = self._mic_queue[0]
++                if g != gen:
++                    self._mic_queue.popleft()
++                    h["mic_withheld_revoked"] += 1
++                    continue
++                if source != source_now:
++                    self._mic_queue.popleft()
++                    h["mic_withheld_source"] += 1
++                    continue
++                if view != view_now:
++                    self._mic_queue.popleft()
++                    h["mic_withheld_view"] += 1
++                    continue
++                if captured > tick_t + self.MIC_ALIGN_SLACK_S:
++                    return None
++                self._mic_queue.popleft()
++                return buf
++        return None
++
+     def _asr_allowed(self):
+         try:
+             return bool(self.authority_getter().asr)
+@@ -1509,22 +1660,54 @@ class BroadcastAudioMixer:
+         zero_stereo = np.zeros((self.CHUNK_FRAMES, 2), dtype=np.float32)
+         zero_bytes = b"\x00" * self.CHUNK_BYTES
+         next_tick = time.monotonic()
++        timing = self.timing
++        timing.mark("mixer_thread_started")
++        catchup_worst = None          # P1 revision: lateness of the stall being caught up (None: on time)
++        first_write = True
+ 
+         try:
+             while not self._stop_event.is_set():
+                 now_mono = time.monotonic()
+-                if now_mono < next_tick:
++                action, new_next = mixer_step(now_mono, next_tick, self.CHUNK_SEC, MAX_CATCHUP_S)
++                if action == "wait":
++                    if catchup_worst is not None:
++                        timing.event("mixer_caught_up", stall_s=catchup_worst)
++                        catchup_worst = None
+                     time.sleep(min(0.02, next_tick - now_mono))
+                     continue
+-                next_tick += self.CHUNK_SEC
+-                if now_mono - next_tick > 0.25:
+-                    next_tick = now_mono + self.CHUNK_SEC
++                late = now_mono - next_tick          # how late this tick runs (scheduler or a blocked write)
++                tick_t = next_tick
++                timing.add("mixer_tick_late", late)
++                if action == "resync":
++                    # Over MAX_CATCHUP_S: the missed audio time is dropped; the video (paced by the audio
++                    # written) follows instead of running ahead.
+                     self.audio_health["mixer_resyncs"] += 1
++                    self.audio_health["mixer_resync_dropped_s"] = round(
++                        self.audio_health["mixer_resync_dropped_s"] + late, 3)
++                    # The microphone audio queued during the dropped time goes with it. Otherwise the queue stays
++                    # full after the stall and every later chunk is mixed up to 250 ms late (offline bench: the
++                    # sound about 180 ms behind the picture after a 1.5 s stall, the writer offset unchanged).
++                    trimmed = self._trim_mic_backlog(now_mono)
++                    timing.event("mixer_resync", dropped_s=late, mic_trimmed=trimmed)
++                    tick_t = now_mono
++                    catchup_worst = None
++                elif late > 0.25:
++                    if catchup_worst is None:
++                        # 5e74895 dropped this time; the revision writes the missed chunks now.
++                        self.audio_health["mixer_catchups"] += 1
++                        timing.event("mixer_catchup", late_s=late)
++                        catchup_worst = late
++                    else:
++                        catchup_worst = max(catchup_worst, late)
++                    if late > self.audio_health["mixer_catchup_worst_s"]:
++                        self.audio_health["mixer_catchup_worst_s"] = round(late, 3)
++                next_tick = new_next
++                self._mixer_last_tick_mono = now_mono
+ 
+                 self._poll_live_controls()
+ 
+-                with self._mic_lock:
+-                    mic_raw = self._mic_queue.popleft() if self._mic_queue else None
++                # Fail-closed: only chunks captured under the current authorization, source and view.
++                mic_raw = self._take_mic_chunk(tick_t)
+                 if mic_raw is None and now_mono - self._last_mic_chunk_mono < 1.0:
+                     self.audio_health["mic_underruns"] += 1  # the microphone is live but its queue ran dry
+                 if not self._room_audio_allowed():
+@@ -1725,13 +1908,23 @@ class BroadcastAudioMixer:
+ 
+                 try:
+                     w0 = time.monotonic()
++                    if first_write:
++                        timing.mark("mixer_first_write_started", w0)
+                     os.write(self.write_fd, out_bytes)
+-                    waited = time.monotonic() - w0
++                    w1 = time.monotonic()
++                    waited = w1 - w0
++                    if first_write:
++                        timing.mark("mixer_first_write_done", w1)
++                        first_write = False
++                    timing.add("audio_write", waited)
+                     self.audio_health["samples_written"] += len(out_bytes) // (2 * self.CHANNELS)
+                     if waited > self.CHUNK_SEC:
+-                        # The encoder is not taking audio as fast as it is made (it waits for video or output).
++                        # The encoder is not taking audio as fast as it is made (it waits for video or output),
++                        # or this thread did not get to run again after the write (see scheduler_wake_late).
+                         self.audio_health["write_stalls"] += 1
+                         self.audio_health["write_stall_s"] = round(self.audio_health["write_stall_s"] + waited, 3)
++                        if waited > 0.25:
++                            timing.event("audio_write_stall", waited_s=waited)
+                 except OSError:
+                     break
+         finally:
+@@ -1825,6 +2018,261 @@ class FrameClock:
+                 "overruns": self.overruns, "worst_render_ms": round(self.worst_render_ms, 1)}
+ 
+ 
++class P1Timing:
++    """P1 revision: lifetime timing of the broadcast's start-up and of every media write (status ``p1_timing``).
++
++    Everything is a total since the stream object was created. A monitor takes differences between its own
++    samples for its window and keeps these totals beside them, so a stall before monitoring stays visible.
++    ``events`` keeps the first 40 and the latest 40 notable events (stalls, catch-ups, resyncs, clock mode
++    changes, microphone discards): the start-up ones survive the whole run. Only numbers and short labels:
++    no media, no caption text, no addresses or source identifiers.
++    """
++
++    KEEP_FIRST = 40
++    KEEP_LAST = 40
++    OVER_MS = (50, 100, 250, 1000)
++
++    def __init__(self, clock=time.monotonic, wall=time.time):
++        self.clock = clock
++        self.t0 = clock()
++        self.t0_wall = wall()
++        self._lock = threading.Lock()
++        self.startup = {}
++        self.paths = {}
++        self.counters = {}
++        self.events_first = []
++        self.events_last = collections.deque(maxlen=self.KEEP_LAST)
++        self.events_total = 0
++        self.instrumentation_errors = 0
++        self.ffmpeg_version = ""
++
++    def rel(self, t=None):
++        return round((self.clock() if t is None else t) - self.t0, 3)
++
++    # Instrumentation must never interrupt a media path: every recording method swallows its own errors and
++    # counts them (``instrumentation_errors`` in the snapshot).
++
++    def mark(self, name, t=None):
++        """The first time a start-up step happened, in seconds since the stream object was created."""
++        try:
++            with self._lock:
++                if name not in self.startup:
++                    self.startup[name] = self.rel(t)
++        except Exception:
++            self.instrumentation_errors += 1
++
++    def event(self, event_kind, /, **fields):
++        try:
++            ev = {"t": self.rel()}
++            for k, v in fields.items():
++                ev[k] = round(v, 3) if isinstance(v, float) else v
++            ev["kind"] = str(event_kind)
++            with self._lock:
++                self.events_total += 1
++                if len(self.events_first) < self.KEEP_FIRST:
++                    self.events_first.append(ev)
++                else:
++                    self.events_last.append(ev)
++        except Exception:
++            self.instrumentation_errors += 1
++
++    def add(self, name, seconds):
++        """One timed occurrence of a path: count, total, worst, and how many exceeded 50/100/250/1000 ms."""
++        try:
++            seconds = max(0.0, float(seconds))
++            ms = seconds * 1000.0
++            with self._lock:
++                st = self.paths.get(name)
++                if st is None:
++                    st = self.paths[name] = {"n": 0, "total_s": 0.0, "worst_ms": 0.0,
++                                             "over_ms": {str(t): 0 for t in self.OVER_MS}}
++                st["n"] += 1
++                st["total_s"] += seconds
++                if ms > st["worst_ms"]:
++                    st["worst_ms"] = ms
++                for t in self.OVER_MS:
++                    if ms > t:
++                        st["over_ms"][str(t)] += 1
++        except Exception:
++            self.instrumentation_errors += 1
++
++    def count(self, name, n=1):
++        try:
++            with self._lock:
++                self.counters[name] = self.counters.get(name, 0) + n
++        except Exception:
++            self.instrumentation_errors += 1
++
++    def snapshot(self):
++        with self._lock:
++            return {
++                "since_s": self.rel(),
++                "started_epoch": round(self.t0_wall, 3),
++                "ffmpeg_version": self.ffmpeg_version,
++                "startup": dict(self.startup),
++                "paths": {k: {"n": v["n"], "total_s": round(v["total_s"], 3), "worst_ms": round(v["worst_ms"], 1),
++                              "over_ms": dict(v["over_ms"])} for k, v in self.paths.items()},
++                "counters": dict(self.counters),
++                "events_total": self.events_total,
++                "events": list(self.events_first) + list(self.events_last),
++                "instrumentation_errors": self.instrumentation_errors,
++            }
++
++
++class SchedulingProbe:
++    """P1 revision: how late a sleeping thread wakes up, measured apart from any pipe.
++
++    A write that "waits" can mean the encoder is not reading, or that the writing thread did not get to run
++    again (CPU or interpreter contention): the write timers cannot tell the two apart. This thread only
++    sleeps 20 ms at a time and records how late it wakes (path ``scheduler_wake_late``, an event at 150 ms or
++    more). A late wake here at the same moment as a long write points at scheduling, not the encoder.
++    """
++
++    def __init__(self, timing, stop_event, period_s=0.02, event_ms=150.0, clock=time.monotonic, sleep=time.sleep):
++        self.timing = timing
++        self.stop_event = stop_event
++        self.period_s = float(period_s)
++        self.event_ms = float(event_ms)
++        self.clock = clock
++        self.sleep = sleep
++        self._thread = threading.Thread(target=self._run, daemon=True)
++
++    def start(self):
++        self._thread.start()
++        return self
++
++    def measure_once(self):
++        t = self.clock()
++        self.sleep(self.period_s)
++        late = max(0.0, self.clock() - t - self.period_s)
++        self.timing.add("scheduler_wake_late", late)
++        if late * 1000.0 >= self.event_ms:
++            self.timing.event("scheduler_late", late_s=late)
++        return late
++
++    def _run(self):
++        while not self.stop_event.is_set():
++            try:
++                self.measure_once()
++            except Exception:
++                self.sleep(self.period_s)
++
++
++MAX_CATCHUP_S = 1.0  # P1 revision: one stall bound for the video clock and the audio mixer
++
++
++class AudioMasterClock(FrameClock):
++    """P1 revision: the audio written to the encoder is the broadcast's master clock.
++
++    ``5e74895`` scheduled video on the wall clock and let the mixer schedule audio on its own. After a mixer
++    stall between 0.25 and 1 s the mixer dropped the time and the video caught it up, so the video timeline
++    stayed ahead; with FFmpeg 7 or later every video write then waited for the audio (Dec 11: one stall and
++    one resync before monitoring, a constant 0.4 s lead, about 5 render passes per second).
++
++    Here, while the audio written keeps advancing, the next video deadline is where that audio will meet the
++    video already written: video behind the audio repeats its last picture, video ahead of it waits (never
++    longer than ``max_lead_s``). If the audio stops advancing for ``max_catchup_s`` (the encoder is not taking
++    it, or the mixer stopped), the clock falls back to the hotfix's wall-clock schedule, step for step, so a
++    dead audio path can never freeze the picture. It returns to audio pacing once the audio advances again.
++    Mode changes, resets and the start of a capped lead are reported through ``on_event``.
++    """
++
++    def __init__(self, interval, max_catchup_s=MAX_CATCHUP_S, max_repeats=4, max_lead_s=None,
++                 clock=time.monotonic, on_event=None):
++        super().__init__(interval, max_catchup_s=max_catchup_s, max_repeats=max_repeats, clock=clock)
++        self.max_lead_s = float(self.max_catchup_s if max_lead_s is None else max_lead_s)
++        self.on_event = on_event or (lambda kind, **f: None)
++        self.audio_paced = 0
++        self.wall_fallbacks = 0
++        self.lead_capped = 0
++        self.mode_changes = 0
++        self.mode = None            # "audio" or "wall" once the first frame is written
++        self._ref_s = None
++        self._ref_at = None
++        self._capping = False
++
++    def video_s(self):
++        return (self.rendered + self.repeated) * self.interval
++
++    def _audio_advancing(self, ref_s, now):
++        if self._ref_s is None or ref_s != self._ref_s:
++            if self._ref_s is not None and ref_s < self._ref_s:
++                # The audio counter went back (a new mixer): follow it only once it advances again.
++                self._ref_s, self._ref_at = ref_s, now - self.max_catchup_s - 1.0
++                return False
++            self._ref_s, self._ref_at = ref_s, now
++        return now - (self._ref_at if self._ref_at is not None else now) <= self.max_catchup_s
++
++    def _set_mode(self, mode, lead=None):
++        if mode != self.mode:
++            if self.mode is not None:
++                self.mode_changes += 1
++            self.on_event("clock_mode", mode=mode, previous=self.mode or "start",
++                          lead_s=(round(lead, 3) if lead is not None else None))
++            self.mode = mode
++
++    def after_frame(self, render_s=0.0, ref_s=None):
++        """Call after a rendered frame was written. Returns how many repeats of it to write now."""
++        now = self.clock()
++        if ref_s is not None and self._audio_advancing(float(ref_s), now):
++            self.rendered += 1
++            if render_s > self.interval:
++                self.overruns += 1
++            self.worst_render_ms = max(self.worst_render_ms, render_s * 1000.0)
++            lead = self.video_s() - float(ref_s)          # > 0: the video is ahead of the audio written
++            self._set_mode("audio", lead)
++            if lead > self.max_lead_s:
++                self.lead_capped += 1
++                if not self._capping:
++                    self.on_event("clock_lead_capped", lead_s=lead)
++                self._capping = True
++                lead = self.max_lead_s
++            else:
++                self._capping = False
++            self.audio_paced += 1
++            self.next_due = now + lead
++            behind = -lead
++            if behind < self.interval:
++                return 0
++            repeats = min(self.max_repeats, int(behind // self.interval))
++            self.next_due += repeats * self.interval
++            self.repeated += repeats
++            return repeats
++
++        if ref_s is not None:
++            self.wall_fallbacks += 1
++            self._set_mode("wall")
++        resets = self.resets
++        repeats = super().after_frame(render_s)      # the hotfix's wall-clock schedule, unchanged
++        if self.resets != resets:
++            self.on_event("clock_reset", mode="wall")
++        return repeats
++
++    def snapshot(self):
++        snap = super().snapshot()
++        snap.update({"audio_paced": self.audio_paced, "wall_fallbacks": self.wall_fallbacks,
++                     "lead_capped": self.lead_capped, "mode_changes": self.mode_changes, "mode": self.mode})
++        return snap
++
++
++def mixer_step(now, next_tick, chunk_s, max_catchup_s=MAX_CATCHUP_S):
++    """P1 revision: the mixer's pacing decision for one loop turn, with the video clock's stall bound.
++
++    Returns ``(action, next_tick)``:
++      * ``"wait"``: not due yet (``next_tick`` unchanged);
++      * ``"write"``: write the chunk scheduled at the old ``next_tick``; a stall up to ``max_catchup_s`` is
++        caught up chunk by chunk (``5e74895`` dropped any stall over 0.25 s here);
++      * ``"resync"``: the stall was longer: its audio time is dropped, then write. The video, paced by the
++        audio written, follows.
++    """
++    if now < next_tick:
++        return "wait", next_tick
++    next_tick += chunk_s
++    if now - next_tick > max_catchup_s:
++        return "resync", now + chunk_s
++    return "write", next_tick
++
++
+ class PrimaryCameraReader:
+     """Dedicated background reader for NVR Channel 0 so DirectorStream never blocks on TCP stalls."""
+ 
+@@ -3408,6 +3856,9 @@ class DirectorStream:
+     MIN_SET_SECONDS = 15.0
+ 
+     def __init__(self, source, target, secrets, cfg, cam2_url=None, ip=None, token=None):
++        # P1 revision: the start-up timeline is measured from here (status ``p1_timing``).
++        self.p1_timing = P1Timing()
++        self.p1_timing.mark("stream_init")
+         self.ip = ip
+         self.cfg = cfg
+         self.secrets = secrets
+@@ -3671,6 +4122,7 @@ class DirectorStream:
+             caption_engine=self.caption_engine,
+             secrets=secrets,
+             authority_getter=(lambda: self.authorities),
++            timing=self.p1_timing,
+         )
+ 
+         # P2/#C/#I: Autonomous Shot Director, Optical Slew Concealer & Signal Integrity Monitor
+@@ -3737,9 +4189,13 @@ class DirectorStream:
+              *output_args],
+             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+             pass_fds=(self.audio_mixer.read_fd,), start_new_session=True)
++        self.p1_timing.mark("encoder_spawned")
+ 
+         # Parent closes its duplicate of read_fd now that FFmpeg child owns it (exactly once)
+         self.audio_mixer.close_fd("read_fd")
++        # P1 revision: scheduling delays measured apart from the pipes, and the encoder's version.
++        self._sched_probe = SchedulingProbe(self.p1_timing, self._stop_event).start()
++        threading.Thread(target=self._note_ffmpeg_version, daemon=True).start()
+ 
+         self.last_progress = time.monotonic()
+         if self.ip and self.token:
+@@ -3755,6 +4211,14 @@ class DirectorStream:
+         if self.ip and self.token:
+             threading.Thread(target=self._keepalive_worker, daemon=True).start()
+ 
++    def _note_ffmpeg_version(self):
++        """P1 revision: the encoder's version line in status (FFmpeg 7 and later schedule inputs together)."""
++        try:
++            out = subprocess.run([FFMPEG, "-hide_banner", "-version"], capture_output=True, text=True, timeout=10)
++            self.p1_timing.ffmpeg_version = (out.stdout or "").splitlines()[0][:80] if out.stdout else ""
++        except Exception:
++            self.p1_timing.ffmpeg_version = "unknown"
++
+     def _render_privacy_canvas(self, src_frame):
+         """Render the 5x optically zoomed Box 2 wall sign (Preset 17) into full output canvas."""
+         vis_h = max(16, self.out_h - self.top_matte_h)
+@@ -4072,6 +4536,11 @@ class DirectorStream:
+                               changes={k: {"from": a, "to": b} for k, (a, b) in changes.items()})
+         # The mixer reads self.authorities on every 50 ms tick, so room audio stops at once.
+         self._decision, self.authorities, self.current_mode = decision, auths, decision.mode
++        mixer = getattr(self, "audio_mixer", None)
++        if mixer is not None and hasattr(mixer, "note_authorities"):
++            # P1 revision: a revocation raises the microphone's authorization generation from this thread too,
++            # so audio captured before it can never be mixed after a re-grant (catch-up included).
++            mixer.note_authorities(auths)
+         if not auths.room_video and not self.cam_reader.paused:
+             self.cam_reader.pause()
+             log("Authority: room camera released (not authorized)")
+@@ -4128,7 +4597,12 @@ class DirectorStream:
+ 
+     def run_worker(self):
+         frame_interval = 1.0 / max(1.0, float(self.fps))
+-        frame_clock = FrameClock(frame_interval)
++        timing = self.p1_timing
++        timing.mark("render_worker_started")
++        # P1 revision: the audio written paces the video (wall-clock fallback when the audio stops).
++        frame_clock = AudioMasterClock(frame_interval, on_event=timing.event)
++        first_video_write = True
++        last_timing_snapshot = 0.0
+         # P1: the render path decides the per-frame load (high-res ingest: 4K decode, 1080p at 15 fps).
+         self.stats['render'] = {'fps': float(self.fps), 'size': f'{self.out_w}x{self.out_h}',
+                                 'high_res_ingest': bool(getattr(self, '_high_res_ingest', False))}
+@@ -4449,12 +4923,32 @@ class DirectorStream:
+                     }
+ 
+                 try:
++                    t_render = time.monotonic()
+                     payload = rendered.tobytes()
+-                    self.write_blocked_since = time.monotonic()
++                    t_bytes = time.monotonic()
++                    self.write_blocked_since = t_bytes
++                    if first_video_write:
++                        timing.mark("first_video_write_started", t_bytes)
+                     self.proc.stdin.write(payload)
+-                    # P1: keep the encoder's clock on the wall clock; repeat the picture after a slow frame.
+-                    for _ in range(frame_clock.after_frame(time.monotonic() - loop_start)):
++                    t_written = time.monotonic()
++                    if first_video_write:
++                        timing.mark("first_video_write_done", t_written)
++                        first_video_write = False
++                    timing.add("render", t_render - loop_start)
++                    timing.add("tobytes", t_bytes - t_render)
++                    timing.add("video_write_first", t_written - t_bytes)
++                    if t_written - t_bytes > 0.25:
++                        timing.event("video_write_stall", which="first", waited_s=t_written - t_bytes)
++                    # P1 revision: the audio written to the encoder is the clock; repeat the picture when the
++                    # video is behind it, wait when ahead (wall clock if the audio has stopped).
++                    ref_s = self.audio_mixer.audio_health['samples_written'] / 48000.0
++                    for _ in range(frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)):
++                        t_rep = time.monotonic()
+                         self.proc.stdin.write(payload)
++                        waited = time.monotonic() - t_rep
++                        timing.add("video_write_repeat", waited)
++                        if waited > 0.25:
++                            timing.event("video_write_stall", which="repeat", waited_s=waited)
+                     self.proc.stdin.flush()
+                     self.write_blocked_since = None
+                     self.last_write_done = self.last_progress = time.monotonic()
+@@ -4462,13 +4956,19 @@ class DirectorStream:
+                     break
+                 self.stats['frame_clock'] = frame_clock.snapshot()
+                 health = dict(self.audio_mixer.audio_health)
+-                video_s = (frame_clock.rendered + frame_clock.repeated) * frame_interval
++                video_s = frame_clock.video_s()
+                 health['av_writer_offset_ms'] = round((health['samples_written'] / 48000.0 - video_s) * 1000.0)
+                 self.stats['audio_health'] = health
++                now_snap = time.monotonic()
++                if now_snap - last_timing_snapshot >= 0.5:
++                    last_timing_snapshot = now_snap
++                    self.stats['p1_timing'] = timing.snapshot()
+ 
+                 sleep_needed = frame_clock.sleep_s()
+                 if sleep_needed > 0.002:
++                    t_sleep = time.monotonic()
+                     time.sleep(sleep_needed)
++                    timing.add("render_sleep_late", time.monotonic() - t_sleep - sleep_needed)
+         finally:
+             self._update_set_tracker(False, force_close=True)
+             self.cam_reader.stop()
+@@ -4489,6 +4989,8 @@ class DirectorStream:
+                 key, _, value = line_str.partition('=')
+                 if key == 'frame' and value.isdigit():
+                     v_int = int(value)
++                    if v_int > 0:
++                        self.p1_timing.mark("encoder_first_progress")
+                     if v_int > self.stats['frame']:
+                         self.last_progress = time.monotonic()
+                     self.stats['frame'] = v_int
+diff --git a/tools/jetson/tests/test_p1_revision.py b/tools/jetson/tests/test_p1_revision.py
+new file mode 100644
+index 0000000..5108611
+--- /dev/null
++++ b/tools/jetson/tests/test_p1_revision.py
+@@ -0,0 +1,630 @@
++"""P1 revision: the audio written to the encoder is the broadcast's clock; stalls are caught up, not dropped.
++
++Dec 11 (hotfix 5e74895 on the Jetson): one audio write stall of 0.606 s and one mixer resync before monitoring,
++none during it, frame-clock resets 0, and the video timeline a constant 0.4 s ahead of the audio for 20 minutes
++while the renderer completed about 5 passes per second. These tests pin the revision's parts:
++
++* ``AudioMasterClock``: video paced by the audio written, wall-clock fallback when the audio stops;
++* ``mixer_step``: one stall bound (1 s) for audio and video, catch-up below it, resync above it;
++* the microphone's authorization tags: a chunk is mixed only under the room-audio authorization, source and
++  on-air view it was captured under, so a catch-up after a stall can never replay audio captured before a
++  revocation or during a denial;
++* ``P1Timing`` and ``SchedulingProbe``: lifetime counters, the start-up timeline and events.
++
++They run on a virtual clock or a real mixer thread with fakes. They prove nothing about the Jetson, the encoder
++or Twitch; the offline bench and the physical qualification do that.
++"""
++import importlib.util
++import json
++import os
++import random
++import shutil
++import tempfile
++import threading
++import time
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest import mock
++
++REPO = Path(__file__).resolve().parents[3]
++STREAM = REPO / "tools" / "jetson" / "box2_stream.py"
++
++
++def load_stream_module(home):
++    os.environ["BOX2_HOME"] = str(home)
++    try:
++        spec = importlib.util.spec_from_file_location(f"box2_stream_p1r_{int(time.monotonic() * 1e6)}", STREAM)
++        mod = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(mod)
++        return mod
++    finally:
++        os.environ.pop("BOX2_HOME", None)
++
++
++HOME = Path(tempfile.mkdtemp(prefix="box2-p1r-"))
++bs = load_stream_module(HOME)
++
++CHUNK = 0.05
++FPS = 10.0
++
++
++def tearDownModule():
++    shutil.rmtree(HOME, ignore_errors=True)
++
++
++class World:
++    """A virtual clock, a mixer and a render loop.
++
++    ``revision=False`` is hotfix 5e74895: the wall-clock ``FrameClock`` and the mixer's 0.25 s resync.
++    ``revision=True`` is the P1 revision: ``AudioMasterClock`` fed the audio written, ``mixer_step`` with 1 s.
++    Writes are instant; FFmpeg's input scheduler is not modelled (the bench runs the real encoder).
++    """
++
++    def __init__(self, revision=True, render_s=0.03, audio_start_s=0.0):
++        self.t = 0.0
++        self.render_s = render_s
++        self.revision = revision
++        self.events = []
++        if revision:
++            self.clock = bs.AudioMasterClock(1.0 / FPS, clock=lambda: self.t,
++                                             on_event=lambda kind, **f: self.events.append((self.t, kind, f)))
++        else:
++            self.clock = bs.FrameClock(1.0 / FPS, clock=lambda: self.t)
++        self.bound = bs.MAX_CATCHUP_S if revision else 0.25
++        self.samples = 0
++        self.next_tick = audio_start_s
++        self.resyncs = 0
++        self.mixer_paused_until = -1.0
++        self.mixer_dead_after = None
++        self.offsets = []
++
++    def video_s(self):
++        return (self.clock.rendered + self.clock.repeated) / FPS
++
++    def run_mixer_until(self, t_end):
++        while True:
++            now = max(self.next_tick, self.mixer_paused_until)
++            if now > t_end or (self.mixer_dead_after is not None and now >= self.mixer_dead_after):
++                return
++            action, self.next_tick = bs.mixer_step(now, self.next_tick, CHUNK, self.bound)
++            if action == "resync":
++                self.resyncs += 1
++            self.samples += int(CHUNK * 48000)
++
++    def run(self, seconds, events=()):
++        events = sorted(events)
++        end = self.t + seconds
++        while self.t < end:
++            cost = self.render_s
++            while events and events[0][0] <= self.t:
++                _, kind, dur = events.pop(0)
++                if kind == "pause":
++                    self.mixer_paused_until = self.t + dur
++                elif kind == "render":
++                    cost = dur
++                elif kind == "die":
++                    self.mixer_dead_after = self.t
++                elif kind == "revive":
++                    self.mixer_dead_after = None
++                    self.next_tick = self.t
++            self.t += cost
++            self.run_mixer_until(self.t)
++            if self.revision:
++                self.clock.after_frame(cost, ref_s=self.samples / 48000.0)
++            else:
++                self.clock.after_frame(cost)
++            self.offsets.append((self.t, self.samples / 48000.0 - self.video_s()))
++            wait = self.clock.sleep_s()
++            if wait > 0:
++                self.t += wait
++                self.run_mixer_until(self.t)
++        return self
++
++    def offset_ms(self):
++        return 1000.0 * self.offsets[-1][1]
++
++    def worst_offset_ms_after(self, t0):
++        return max(abs(o) for t, o in self.offsets if t >= t0) * 1000.0
++
++
++class AudioMasterClockTests(unittest.TestCase):
++    def test_steady_state_is_audio_paced_without_repeats(self):
++        w = World().run(120)
++        self.assertLess(w.worst_offset_ms_after(2.0), 150)
++        self.assertEqual(w.clock.repeated, 0)
++        self.assertEqual(w.clock.resets, 0)
++        self.assertEqual(w.clock.wall_fallbacks, 0)
++        self.assertGreater(w.clock.audio_paced, 1000)
++        self.assertEqual(w.clock.mode, "audio")
++
++    def test_slow_renders_are_filled_with_repeats_and_stay_in_sync(self):
++        w = World(render_s=0.18).run(60)
++        self.assertGreater(w.clock.repeated, 200)
++        self.assertAlmostEqual(w.video_s(), w.t, delta=0.3)
++        self.assertLess(w.worst_offset_ms_after(2.0), 250)
++        self.assertLess(abs(w.offset_ms()), 150)
++
++    def test_runtime_stall_hotfix_keeps_a_lead_revision_does_not(self):
++        # Dec 11 shape: one 0.6 s mixer stall. Hotfix: resync, the video keeps the time, a fixed lead remains.
++        hotfix = World(revision=False).run(40, [(10.0, "pause", 0.6)])
++        rev = World(revision=True).run(40, [(10.0, "pause", 0.6)])
++        self.assertEqual(hotfix.resyncs, 1)
++        self.assertLess(hotfix.offset_ms(), -400)
++        self.assertEqual(rev.resyncs, 0)
++        self.assertLess(rev.worst_offset_ms_after(12.0), 150)
++
++    def test_startup_stall_is_absorbed(self):
++        rev = World(revision=True, audio_start_s=0.7).run(30)
++        self.assertLess(rev.worst_offset_ms_after(3.0), 150)
++        rev2 = World(revision=True).run(30, [(0.3, "pause", 0.6)])
++        self.assertLess(rev2.worst_offset_ms_after(3.0), 150)
++        self.assertEqual(rev2.resyncs, 0)
++
++    def test_stall_beyond_the_bound_is_dropped_and_the_video_follows(self):
++        rev = World(revision=True).run(40, [(10.0, "pause", 1.5)])
++        self.assertEqual(rev.resyncs, 1)
++        self.assertLess(rev.worst_offset_ms_after(15.0), 150)
++        hotfix = World(revision=False).run(40, [(10.0, "pause", 1.5)])
++        self.assertLess(hotfix.offset_ms(), -1300)
++
++    def test_audio_loss_falls_back_to_the_wall_clock_and_recovers(self):
++        w = World(revision=True).run(60, [(10.0, "die", 0), (30.0, "revive", 0)])
++        kinds = [(k, f.get("mode")) for _, k, f in w.events if k == "clock_mode"]
++        self.assertIn(("clock_mode", "wall"), kinds)
++        self.assertEqual(kinds[-1], ("clock_mode", "audio"))
++        self.assertGreater(w.clock.wall_fallbacks, 100)
++        # The picture kept going while the audio was dead (wall schedule): about 10 frames per second.
++        during = [t for t, _ in w.offsets if 12.0 <= t <= 29.0]
++        self.assertGreater(len(during), 150)
++        self.assertEqual(w.clock.mode, "audio")
++        self.assertGreater(w.clock.mode_changes, 1)
++
++    def test_a_night_of_random_load_and_stalls_never_settles_on_an_offset(self):
++        # Sustained: 5.3 virtual hours (the endurance test's length) with variable render costs, a short mixer
++        # stall about every 20 minutes, one over the 1 s bound every 2 hours, and one 3 s audio loss. Outside a
++        # few seconds after each event, the offset stays inside the level bound and never drifts.
++        rng = random.Random(20261212)
++        hours = 5.3
++        events, quiet_after = [], []
++        t = 60.0
++        while t < hours * 3600 - 60:
++            dur = rng.uniform(0.2, 0.9)
++            events.append((t, "pause", dur))
++            quiet_after.append((t, t + 5.0))
++            t += rng.uniform(900, 1500)
++        for t in (2 * 3600.0, 4 * 3600.0):
++            events.append((t, "pause", 1.6))
++            quiet_after.append((t, t + 5.0))
++        events += [(3 * 3600.0, "die", 0), (3 * 3600.0 + 3.0, "revive", 0)]
++        quiet_after.append((3 * 3600.0, 3 * 3600.0 + 8.0))
++        for _ in range(300):                           # slow passes (face detection, overlays): up to 350 ms
++            events.append((rng.uniform(10, hours * 3600 - 10), "render", rng.uniform(0.15, 0.35)))
++        w = World(revision=True, render_s=0.04)
++        w.run(hours * 3600, events)
++
++        def settled(t):
++            return t > 3.0 and not any(a <= t <= b for a, b in quiet_after)
++        worst = max(abs(o) for t, o in w.offsets if settled(t)) * 1000.0
++        self.assertLess(worst, 150, "the offset left the ±150 ms bound outside the recovery seconds")
++        self.assertEqual(w.resyncs, 2)                 # only the two stalls over the bound
++        # The picture ends where the sound ends. Real time minus media time is exactly the audio that could not
++        # be caught up (2 x 1.6 s over the bound, the 3 s loss), as in 5e74895, which also loses it but then
++        # keeps the picture ahead of the sound for the rest of the night. Shorter stalls cost nothing.
++        self.assertAlmostEqual(w.video_s(), w.samples / 48000.0, delta=0.15)
++        self.assertAlmostEqual(w.t - w.video_s(), 2 * 1.6 + 3.0, delta=0.5)
++        self.assertLess(w.clock.repeated / max(1, w.clock.rendered + w.clock.repeated), 0.05)
++        self.assertEqual(w.clock.mode, "audio")
++        # No drift: the last hour's mean offset is the first hour's, within 20 ms.
++        first = [o for t, o in w.offsets if settled(t) and t < 3600]
++        last = [o for t, o in w.offsets if settled(t) and t > (hours - 1) * 3600]
++        self.assertLess(abs(sum(first) / len(first) - sum(last) / len(last)) * 1000.0, 20.0)
++
++    def test_lead_is_capped_and_reported(self):
++        t = [100.0]
++        ev = []
++        c = bs.AudioMasterClock(0.1, clock=lambda: t[0], on_event=lambda kind, **f: ev.append(kind))
++        for i in range(30):                    # 3 s of video against 0.2 s of audio that keeps advancing
++            c.after_frame(0.01, ref_s=0.2 + i * 0.001)
++            self.assertLessEqual(c.sleep_s(), c.max_lead_s + 1e-9)
++        self.assertGreater(c.lead_capped, 0)
++        self.assertEqual(ev.count("clock_lead_capped"), 1)
++
++    def test_repeats_are_bounded_per_pass(self):
++        t = [0.0]
++        c = bs.AudioMasterClock(0.1, clock=lambda: t[0])
++        self.assertEqual(c.after_frame(0.01, ref_s=0.0), 0)
++        self.assertEqual(c.after_frame(0.01, ref_s=5.0), 4)      # 5 s behind: at most 4 repeats now
++
++    def test_a_new_mixer_counter_is_followed_only_once_it_advances(self):
++        t = [0.0]
++        c = bs.AudioMasterClock(0.1, clock=lambda: t[0])
++        for i in range(20):
++            t[0] += 0.1
++            c.after_frame(0.01, ref_s=i * 0.1)
++        t[0] += 0.1
++        c.after_frame(0.01, ref_s=0.0)          # counter went back: wall schedule
++        self.assertEqual(c.mode, "wall")
++        t[0] += 0.1
++        c.after_frame(0.01, ref_s=0.05)
++        self.assertEqual(c.mode, "audio")
++
++    def test_wall_path_is_the_hotfix_frame_clock_step_for_step(self):
++        rnd = random.Random(7)
++        ta, tb = [0.0], [0.0]
++        a = bs.AudioMasterClock(0.1, clock=lambda: ta[0])
++        b = bs.FrameClock(0.1, clock=lambda: tb[0])
++        for _ in range(5000):
++            dt = rnd.choice([0.0, 0.01, 0.05, 0.1, 0.12, 0.3, 0.8, 1.4])
++            ta[0] += dt
++            tb[0] += dt
++            self.assertEqual(a.after_frame(dt), b.after_frame(dt))
++            self.assertAlmostEqual(a.sleep_s(), b.sleep_s(), places=9)
++        self.assertEqual((a.rendered, a.repeated, a.resets, a.overruns), (b.rendered, b.repeated, b.resets, b.overruns))
++
++    def test_snapshot_keeps_the_hotfix_keys(self):
++        snap = bs.AudioMasterClock(0.1).snapshot()
++        for k in ("rendered", "repeated", "resets", "overruns", "worst_render_ms"):
++            self.assertIn(k, snap)
++        for k in ("audio_paced", "wall_fallbacks", "lead_capped", "mode_changes", "mode"):
++            self.assertIn(k, snap)
++
++
++class MixerStepTests(unittest.TestCase):
++    def test_boundaries(self):
++        self.assertEqual(bs.mixer_step(9.99, 10.0, 0.05), ("wait", 10.0))
++        self.assertEqual(bs.mixer_step(10.0, 10.0, 0.05)[0], "write")
++        # 0.6 s late: 5e74895 resynced here; the revision writes and catches up.
++        self.assertEqual(bs.mixer_step(10.6, 10.0, 0.05), ("write", 10.05))
++        self.assertEqual(bs.mixer_step(11.0, 10.0, 0.05)[0], "write")
++        action, nxt = bs.mixer_step(11.2, 10.0, 0.05)
++        self.assertEqual(action, "resync")
++        self.assertAlmostEqual(nxt, 11.25)
++
++    def test_a_caught_up_stall_writes_every_missed_chunk(self):
++        nxt, writes = 10.0, 0
++        now = 10.6 + 1e-9          # 10.0 + 12 * 0.05 is a hair above 10.6 in floating point
++        while True:
++            action, nxt2 = bs.mixer_step(now, nxt, 0.05)
++            if action == "wait":
++                break
++            writes += 1
++            nxt = nxt2
++        self.assertEqual(writes, 13)          # 10.00 .. 10.60 inclusive: nothing dropped
++
++
++class TimingTests(unittest.TestCase):
++    def test_startup_marks_keep_the_first_occurrence(self):
++        t = [5.0]
++        tm = bs.P1Timing(clock=lambda: t[0], wall=lambda: 1000.0)
++        t[0] = 5.4
++        tm.mark("encoder_spawned")
++        t[0] = 9.0
++        tm.mark("encoder_spawned")
++        self.assertEqual(tm.snapshot()["startup"], {"encoder_spawned": 0.4})
++
++    def test_events_keep_the_first_and_the_latest(self):
++        t = [0.0]
++        tm = bs.P1Timing(clock=lambda: t[0])
++        for i in range(200):
++            t[0] = float(i)
++            tm.event("e", i=i)
++        snap = tm.snapshot()
++        ev = snap["events"]
++        self.assertEqual(snap["events_total"], 200)
++        self.assertEqual(len(ev), tm.KEEP_FIRST + tm.KEEP_LAST)
++        self.assertEqual(ev[0]["i"], 0)
++        self.assertEqual(ev[tm.KEEP_FIRST - 1]["i"], tm.KEEP_FIRST - 1)
++        self.assertEqual(ev[-1]["i"], 199)
++
++    def test_paths_count_thresholds_and_serialize(self):
++        tm = bs.P1Timing()
++        for s in (0.01, 0.06, 0.2, 0.3, 1.2):
++            tm.add("audio_write", s)
++        p = tm.snapshot()["paths"]["audio_write"]
++        self.assertEqual(p["n"], 5)
++        self.assertEqual(p["over_ms"], {"50": 4, "100": 3, "250": 2, "1000": 1})
++        self.assertAlmostEqual(p["worst_ms"], 1200.0, places=1)
++        json.dumps(tm.snapshot())
++
++    def test_scheduling_probe_measures_late_wakes(self):
++        t = [0.0]
++        tm = bs.P1Timing(clock=lambda: t[0])
++
++        def sleep(s):
++            t[0] += s + 0.2          # the thread wakes 200 ms late
++        probe = bs.SchedulingProbe(tm, threading.Event(), clock=lambda: t[0], sleep=sleep)
++        self.assertAlmostEqual(probe.measure_once(), 0.2, places=6)
++        snap = tm.snapshot()
++        self.assertEqual(snap["paths"]["scheduler_wake_late"]["over_ms"]["100"], 1)
++        self.assertEqual([e["kind"] for e in snap["events"]], ["scheduler_late"])
++
++
++def make_mixer(home, auth, view=None, onstage=True):
++    view = view or {"v": "stage"}
++    with mock.patch.object(bs.subprocess, "Popen", side_effect=OSError("blocked")):
++        mixer = bs.BroadcastAudioMixer(cfg={"radio_control_enabled": False, "stage_mic_enabled": False,
++                                            "gate_mic_offstage": False,
++                                            "music_dir": str(home / "m"), "ads_dir": str(home / "a"),
++                                            "stage_beds_dir": str(home / "b")},
++                                       authority_getter=lambda: auth, view_getter=lambda: view["v"],
++                                       onstage_getter=lambda: onstage,
++                                       ip=None, cam0_url_getter=lambda: str(home / "mic.flv"))
++    return mixer
++
++
++def chunk(tag):
++    """A distinct 50 ms microphone chunk (its first sample carries the tag)."""
++    n = bs.BroadcastAudioMixer.CHUNK_FRAMES * 2
++    return bytes([tag % 256, tag // 256]) + b"\x00\x00" * (n - 1)
++
++
++class MicAuthorizationTests(unittest.TestCase):
++    """A chunk is mixed only under the authorization, source and view it was captured under."""
++
++    def setUp(self):
++        self.home = Path(tempfile.mkdtemp(prefix="box2-p1r-mic-"))
++        self.addCleanup(shutil.rmtree, self.home, True)
++        self.auth = SimpleNamespace(room_audio=True, asr=False)
++        self.view = {"v": "stage"}
++        self.mixer = make_mixer(self.home, self.auth, self.view)
++        self.addCleanup(self.mixer.stop)
++        # These tests drive the queue by hand: stop the real mixer thread from taking chunks meanwhile.
++        self.mixer._stop_event.set()
++        time.sleep(0.15)
++        self.mixer._active_mic_id = "src-A"
++
++    def gen(self):
++        return self.mixer._room_audio_gen
++
++    def test_a_revocation_seen_by_the_authority_poll_withholds_queued_chunks(self):
++        m = self.mixer
++        self.assertTrue(m._queue_mic_chunk(chunk(1), self.gen(), "src-A", "stage", now=time.monotonic()))
++        self.auth.room_audio = False
++        m.note_authorities(self.auth)
++        self.assertEqual(len(m._mic_queue), 0)
++        self.assertGreaterEqual(m.audio_health["mic_withheld_revoked"], 1)
++        self.auth.room_audio = True
++        m.note_authorities(self.auth)
++        self.assertIsNone(m._take_mic_chunk(time.monotonic()))
++
++    def test_a_reader_opened_before_a_revocation_cannot_queue_after_a_regrant(self):
++        m = self.mixer
++        gen_at_open = self.gen()
++        self.auth.room_audio = False
++        m.note_authorities(self.auth)          # revoked (generation rises) ...
++        self.auth.room_audio = True
++        m.note_authorities(self.auth)          # ... and granted again while the reader was stalled
++        self.assertFalse(m._queue_mic_chunk(chunk(2), gen_at_open, "src-A", "stage"))
++        self.assertEqual(len(m._mic_queue), 0)
++        self.assertTrue(m._queue_mic_chunk(chunk(3), self.gen(), "src-A", "stage"))   # a reopened reader may
++
++    def test_nothing_is_queued_or_taken_while_room_audio_is_not_allowed(self):
++        m = self.mixer
++        self.auth.room_audio = False
++        self.assertFalse(m._queue_mic_chunk(chunk(4), self.gen(), "src-A", "stage"))
++        self.assertIsNone(m._take_mic_chunk(time.monotonic()))
++
++    def test_a_chunk_from_another_source_or_view_is_withheld(self):
++        m = self.mixer
++        now = time.monotonic()
++        m._queue_mic_chunk(chunk(5), self.gen(), "src-OLD", "stage", now=now)
++        m._queue_mic_chunk(chunk(6), self.gen(), "src-A", "privacy", now=now)
++        m._queue_mic_chunk(chunk(7), self.gen(), "src-A", "stage", now=now)
++        self.assertEqual(m._take_mic_chunk(now), chunk(7))
++        self.assertEqual(m.audio_health["mic_withheld_source"], 1)
++        self.assertEqual(m.audio_health["mic_withheld_view"], 1)
++        # Privacy -> stage: a chunk captured under the privacy view is never mixed under the stage view.
++        self.view["v"] = "privacy"
++        m._queue_mic_chunk(chunk(8), self.gen(), "src-A", "privacy", now=now)
++        self.view["v"] = "stage"
++        self.assertIsNone(m._take_mic_chunk(now))
++        self.assertEqual(m.audio_health["mic_withheld_view"], 2)
++
++    def test_catch_up_keeps_a_later_chunk_for_its_own_tick(self):
++        m = self.mixer
++        captured = 100.0
++        m._queue_mic_chunk(chunk(9), self.gen(), "src-A", "stage", now=captured)
++        self.assertIsNone(m._take_mic_chunk(captured - 0.6))     # a tick 0.6 s earlier: not yet
++        self.assertEqual(len(m._mic_queue), 1)
++        self.assertEqual(m._take_mic_chunk(captured - 0.25), chunk(9))
++
++    def test_discards_are_attributed(self):
++        m = self.mixer
++        t0 = 50.0
++        for i in range(7):                                       # right after the reader opened
++            m._queue_mic_chunk(chunk(10 + i), self.gen(), "src-A", "stage", now=t0 + i * 0.001, opened_at=t0)
++        self.assertEqual(m.audio_health["mic_chunks_dropped"], 2)
++        self.assertEqual(m.audio_health["mic_dropped_after_open"], 2)
++        m._mixer_last_tick_mono = t0 + 10.0
++        m._queue_mic_chunk(chunk(20), self.gen(), "src-A", "stage", now=t0 + 10.01, opened_at=t0)
++        self.assertEqual(m.audio_health["mic_dropped_steady"], 1)
++        m._queue_mic_chunk(chunk(21), self.gen(), "src-A", "stage", now=t0 + 10.5, opened_at=t0)
++        self.assertEqual(m.audio_health["mic_dropped_mixer_late"], 1)
++        self.assertEqual(m.audio_health["mic_queue_high_water"], 5)
++
++
++class MicReaderRevocationTests(unittest.TestCase):
++    def test_a_revocation_during_reading_discards_and_closes_the_reader(self):
++        home = Path(tempfile.mkdtemp(prefix="box2-p1r-rd-"))
++        self.addCleanup(shutil.rmtree, home, True)
++        auth = SimpleNamespace(room_audio=True, asr=False)
++        mixer = make_mixer(home, auth)
++        self.addCleanup(mixer.stop)
++        mixer._stop_event.set()
++        time.sleep(0.15)
++        mixer._stop_event.clear()
++        reads = {"n": 0}
++
++        class FakeProc:
++            stdout = None
++
++            def __init__(self):
++                self.stdout = self
++
++            def read(self, n):
++                reads["n"] += 1
++                if reads["n"] == 3:
++                    # Revoked by the authority poll while this chunk was being captured.
++                    auth.room_audio = False
++                    mixer.note_authorities(auth)
++                    auth.room_audio = True
++                    mixer.note_authorities(auth)
++                if reads["n"] > 6:
++                    mixer._stop_event.set()
++                    return b""
++                return chunk(100 + reads["n"])
++
++            def poll(self):
++                return 0
++
++            def terminate(self):
++                pass
++
++            def kill(self):
++                pass
++
++            def wait(self, timeout=None):
++                return 0
++
++        mixer.stage_mic_enabled = True
++        with mock.patch.object(bs, "verify_audio_provenance",
++                               return_value=SimpleNamespace(authorized=True, status_code="AUTHORIZED",
++                                                            source_id="t", reason="t")), \
++                mock.patch.object(bs.subprocess, "Popen", side_effect=lambda *a, **k: FakeProc()), \
++                mock.patch.object(bs.time, "sleep", side_effect=lambda s: mixer._stop_event.set()):
++            mixer._mic_reader_worker()
++        queued = [item[4] for item in mixer._mic_queue]
++        self.assertEqual(queued, [])                       # chunks 1-2 cleared on revocation, 3 refused
++        self.assertNotIn(chunk(103), queued)
++        self.assertGreaterEqual(mixer.audio_health["mic_withheld_revoked"], 1)
++
++
++class MixerLoopCatchUpTests(unittest.TestCase):
++    """The real mixer thread: a stall is caught up, and the catch-up mixes no unauthorized chunk."""
++
++    def run_loop(self, stall_s, during_stall):
++        home = Path(tempfile.mkdtemp(prefix="box2-p1r-loop-"))
++        self.addCleanup(shutil.rmtree, home, True)
++        auth = SimpleNamespace(room_audio=True, asr=False)
++        stall = threading.Event()
++        taken = []
++        with mock.patch.object(bs, "verify_audio_provenance",
++                               return_value=SimpleNamespace(authorized=True, status_code="AUTHORIZED",
++                                                            source_id="t", reason="t")):
++            mixer = make_mixer(home, auth)
++            self.addCleanup(mixer.stop)
++            mixer._active_mic_id = "src-A"
++            real_take = mixer._take_mic_chunk
++            real_poll = mixer._poll_live_controls
++
++            def spy_take(tick_t):
++                buf = real_take(tick_t)
++                if buf is not None:
++                    taken.append(buf)
++                return buf
++
++            def stalling_poll(force=False):
++                while stall.is_set() and not mixer._stop_event.is_set():
++                    time.sleep(0.005)
++                return real_poll(force=force)
++
++            mixer._take_mic_chunk = spy_take
++            mixer._poll_live_controls = stalling_poll
++            drained = threading.Event()
++
++            def drain():
++                while not drained.is_set():
++                    try:
++                        if not os.read(mixer.read_fd, 65536):
++                            return
++                    except OSError:
++                        return
++            threading.Thread(target=drain, daemon=True).start()
++            self.addCleanup(drained.set)
++
++            time.sleep(0.3)
++            mixer._queue_mic_chunk(chunk(1), mixer._room_audio_gen, "src-A", "stage")
++            time.sleep(0.3)
++            stall.set()
++            time.sleep(0.1)
++            during_stall(mixer, auth)
++            time.sleep(max(0.0, stall_s - 0.1))
++            stall.clear()
++            time.sleep(0.8)
++            mixer._stop_event.set()
++            time.sleep(0.1)
++            return mixer, taken
++
++    def test_a_short_stall_is_caught_up_and_mixes_only_authorized_chunks(self):
++        def during(m, auth):
++            gen_open = m._room_audio_gen
++            m._queue_mic_chunk(chunk(2), gen_open, "src-A", "stage")      # captured while allowed ...
++            auth.room_audio = False
++            m.note_authorities(auth)                                      # ... then revoked: withheld
++            m._queue_mic_chunk(chunk(3), gen_open, "src-A", "stage")      # captured during the denial
++            auth.room_audio = True
++            m.note_authorities(auth)                                      # granted again
++            m._queue_mic_chunk(chunk(4), gen_open, "src-A", "stage")      # a reader opened before: refused
++            m._queue_mic_chunk(chunk(5), m._room_audio_gen, "src-A", "stage")   # reopened after the grant
++        mixer, taken = self.run_loop(0.6, during)
++        self.assertIn(chunk(1), taken)
++        self.assertIn(chunk(5), taken)
++        for bad in (2, 3, 4):
++            self.assertNotIn(chunk(bad), taken, f"chunk {bad} must never be mixed")
++        self.assertEqual(mixer.audio_health["mixer_resyncs"], 0)
++        self.assertGreaterEqual(mixer.audio_health["mixer_catchups"], 1)
++        kinds = [e["kind"] for e in mixer.timing.snapshot()["events"]]
++        self.assertIn("mixer_catchup", kinds)
++        self.assertIn("room_audio", kinds)
++
++    def test_a_resync_drops_the_stalled_microphone_backlog(self):
++        # The reader keeps queueing during a 1.5 s stall; the queue keeps its newest 5. After the resync only the
++        # newest chunk may be mixed: mixing the older ones would put every later chunk up to 250 ms late.
++        def during(m, auth):
++            for i in range(20):
++                m._queue_mic_chunk(chunk(10 + i), m._room_audio_gen, "src-A", "stage")
++                time.sleep(0.05)
++        mixer, taken = self.run_loop(0.5, during)
++        self.assertEqual(mixer.audio_health["mixer_resyncs"], 1)
++        for old in range(10, 29):
++            self.assertNotIn(chunk(old), taken, f"chunk {old} belongs to the dropped stall")
++        self.assertIn(chunk(29), taken)
++        self.assertGreaterEqual(mixer.audio_health["mic_dropped_mixer_late"], 15 + 4)
++        ev = [e for e in mixer.timing.snapshot()["events"] if e["kind"] == "mixer_resync"]
++        self.assertEqual(ev[0]["mic_trimmed"], 4)
++
++    def test_a_stall_over_one_second_is_resynced(self):
++        mixer, _ = self.run_loop(1.4, lambda m, a: None)
++        self.assertEqual(mixer.audio_health["mixer_resyncs"], 1)
++        self.assertGreater(mixer.audio_health["mixer_resync_dropped_s"], 1.0)
++        self.assertIn("mixer_first_write_done", mixer.timing.snapshot()["startup"])
++
++
++class StreamWiringTests(unittest.TestCase):
++    """The stream uses the revision's parts (checked in the source: building a stream needs an encoder)."""
++
++    def test_render_loop_is_audio_paced_and_timed(self):
++        import inspect
++        src = inspect.getsource(bs.DirectorStream.run_worker)
++        self.assertIn("AudioMasterClock(", src)
++        self.assertIn("ref_s=ref_s", src)
++        for path in ("render", "tobytes", "video_write_first", "video_write_repeat", "render_sleep_late"):
++            self.assertIn(f'"{path}"', src)
++        self.assertIn("p1_timing", src)
++
++    def test_authority_poll_notifies_the_mixer(self):
++        import inspect
++        self.assertIn("note_authorities(auths)", inspect.getsource(bs.DirectorStream._poll_authority))
++
++    def test_startup_is_marked(self):
++        import inspect
++        init = inspect.getsource(bs.DirectorStream.__init__)
++        for mark in ("stream_init", "encoder_spawned"):
++            self.assertIn(mark, init)
++        self.assertIn("SchedulingProbe(", init)
++        self.assertIn("encoder_first_progress", inspect.getsource(bs.DirectorStream.read_progress))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/m0/av_sync_probe.py b/tools/m0/av_sync_probe.py
+new file mode 100644
+index 0000000..d9844ed
+--- /dev/null
++++ b/tools/m0/av_sync_probe.py
+@@ -0,0 +1,333 @@
++#!/usr/bin/env python3
++"""Encoded A/V synchronization probe: sound minus picture, measured in a recording of the broadcast.
++
++The writer offset the stream reports (``av_writer_offset_ms``) compares what the program wrote into the two
++encoder pipes. It does not include the camera's or the microphone's own latency, nor the encoder, nor Twitch,
++so it cannot show what a viewer sees and hears. This probe measures that from the output itself.
++
++1. ``make-card``: a short video, played on a phone or tablet held in the stage camera's view near the stage
++   microphone. Every ``--period`` seconds the screen turns white and a 1 kHz beep sounds for 100 ms, together.
++2. The broadcast is recorded as usual (the local recording ring or the Twitch VOD).
++3. ``analyse``: finds each white flash in a region of the picture and each beep in the sound, pairs them, and
++   reports sound minus picture per mark. Positive: the sound comes after the picture.
++
++How to read it. The picture is sampled once per frame (``F`` = 100 ms at 10 frames per second), so a single
++mark's measured offset ``m`` is off by up to one frame. Which way depends on how the frames were sampled: a
++renderer that shows the latest camera picture shows a flash late (true offset in ``[m, m + F]``); a converter
++that picks the nearest frame, such as a VOD transcode, shows it up to half a frame early or late (true offset in
++``[m - F/2, m + F/2]``). Over many marks at varied points between frames (the phone's, camera's and encoder's
++clocks are independent), the true offset lies between ``mean(m)`` and ``mean(m) + F/2``, widened by a 95 %
++statistical bound of ``2 * F / sqrt(12 N)`` for N marks. The probe reports that range and judges all of it.
++The acceptance window is ITU-R BT.1359's acceptability threshold: sound no more than 90 ms before the picture
++and no more than 185 ms after it.
++
++Verdict:
++
++* FAIL if any single mark is certainly outside the window (``[m - F/2, m + F]`` entirely outside it), or the
++  whole estimated range is outside it.
++* PASS if at least ``--min-marks`` marks were paired, the whole estimated range is inside the window, and the
++  marks' spread is no wider than one frame interval plus 40 ms (no drift or jitter during the measurement).
++* INCONCLUSIVE otherwise: measure again (more marks, or a recording with more frames per second).
++
++Limits: the phone's own screen and speaker are not perfectly simultaneous (typically within a few tens of
++milliseconds; Bluetooth speakers add far more, so use the built-in speaker); the camera's exposure and the room
++acoustics add a few milliseconds. The probe measures the whole chain as a viewer would receive it, including
++these. Nothing here is uploaded; it reads a local file.
++
++    python3 tools/m0/av_sync_probe.py make-card ~/sync-card.mp4
++    python3 tools/m0/av_sync_probe.py analyse recording.flv --roi 0.40,0.30,0.20,0.30 --start 60 --end 180
++    python3 tools/m0/av_sync_probe.py analyse recording.flv --roi auto --start 60 --end 180
++
++``--roi auto`` finds the card: it divides the picture into 32 x 18 cells and picks the one whose brightness
++rises at the card's period most often. It reports the cell it chose; nothing else in the picture is kept.
++"""
++from __future__ import annotations
++
++import argparse
++import array
++import json
++import math
++import re
++import shutil
++import statistics
++import subprocess
++import sys
++from pathlib import Path
++
++CARD_FPS = 30
++CARD_PERIOD_FRAMES = 61           # 2.033 s: flashes fall at varied points between a 10 fps broadcast's frames
++CARD_MARK_FRAMES = 3              # 100 ms
++DEFAULT_PERIOD_S = CARD_PERIOD_FRAMES / CARD_FPS
++WINDOW_MS = (-90.0, 185.0)        # ITU-R BT.1359 acceptability: sound at most 90 ms early, 185 ms late
++AUDIO_WIN_S = 0.005
++MIN_MARKS = 10
++SPREAD_SLACK_MS = 40.0
++GRID = (32, 18)                   # --roi auto: cells across and down
++
++
++def _ffmpeg() -> str:
++    return shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
++
++
++def _ffprobe() -> str:
++    return shutil.which("ffprobe") or "/usr/bin/ffprobe"
++
++
++def make_card(out: Path, duration_s: float = 120.0, size: str = "1280x720") -> Path:
++    """A flash + beep card: every 61 frames (2.033 s at 30 fps), 3 white frames and a 1 kHz beep that starts on
++    the first white frame's instant to the sample (the sound is computed per sample, not per audio frame)."""
++    fps, per, mark = CARD_FPS, CARD_PERIOD_FRAMES, CARD_MARK_FRAMES
++    v_on = f"gte(n,{fps})*lt(mod(n-{fps},{per}),{mark})"
++    a_on = f"gte(t,1)*lt(mod(floor(t*{fps}+1e-6)-{fps},{per}),{mark})"
++    cmd = [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin",
++           "-f", "lavfi", "-i", f"color=c=black:s={size}:r={fps}:d={duration_s:.3f}",
++           "-f", "lavfi", "-i", f"aevalsrc='0.5*sin(2*PI*1000*t)*{a_on}':s=48000:d={duration_s:.3f}",
++           "-filter_complex", f"[0:v]drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='{v_on}'[v]",
++           "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
++           "-c:a", "aac", "-b:a", "128k", "-shortest", "-y", str(out)]
++    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
++    if res.returncode != 0:
++        raise RuntimeError("could not make the card: " + res.stderr[-300:])
++    return out
++
++
++def _probe_starts(path: Path) -> dict:
++    res = subprocess.run([_ffprobe(), "-v", "error", "-show_entries", "format=start_time:stream=codec_type,start_time",
++                          "-of", "json", str(path)], capture_output=True, text=True, timeout=120)
++    info = json.loads(res.stdout or "{}")
++    fmt = float((info.get("format") or {}).get("start_time") or 0.0)
++    out = {"format": fmt}
++    for s in info.get("streams", []):
++        if s.get("codec_type") in ("audio", "video") and s.get("codec_type") not in out:
++            out[s["codec_type"]] = float(s.get("start_time") or fmt)
++    return out
++
++
++def _range_args(start_s, end_s):
++    args = []
++    if start_s:
++        args += ["-ss", f"{start_s:.3f}"]
++    if end_s:
++        args += ["-to", f"{end_s:.3f}"]
++    return args
++
++
++def video_series(path: Path, roi=(0.0, 0.0, 1.0, 1.0), start_s=0.0, end_s=0.0):
++    """(time_s, mean luma 0-255) per decoded frame inside the region, times relative to the file's start."""
++    x, y, w, h = roi
++    vf = (f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f},scale=8:8,format=gray,showinfo")
++    cmd = [_ffmpeg(), "-hide_banner", "-nostdin", "-loglevel", "info", *(_range_args(start_s, end_s)),
++           "-i", str(path), "-an", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
++    if start_s:
++        cmd[cmd.index("-i"):cmd.index("-i")] = ["-copyts"]
++    res = subprocess.run(cmd, capture_output=True, timeout=1800)
++    if res.returncode != 0:
++        raise RuntimeError("could not decode the picture: " + res.stderr.decode(errors="replace")[-300:])
++    times = [float(m) for m in re.findall(rb"pts_time:\s*([-0-9.]+)", res.stderr)]
++    data = res.stdout
++    n = min(len(times), len(data) // 64)
++    starts = _probe_starts(path)
++    base = starts["format"]
++    return [(times[i] - (base if start_s else 0.0), sum(data[i * 64:(i + 1) * 64]) / 64.0) for i in range(n)]
++
++
++def grid_series(path: Path, start_s=0.0, end_s=0.0, grid=GRID):
++    """(times, [per-cell mean luma series]) for the whole picture divided into grid cells."""
++    gx, gy = grid
++    vf = f"scale={gx}:{gy}:flags=area,format=gray,showinfo"
++    cmd = [_ffmpeg(), "-hide_banner", "-nostdin", "-loglevel", "info", *(_range_args(start_s, end_s)),
++           "-i", str(path), "-an", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
++    if start_s:
++        cmd[cmd.index("-i"):cmd.index("-i")] = ["-copyts"]
++    res = subprocess.run(cmd, capture_output=True, timeout=1800)
++    if res.returncode != 0:
++        raise RuntimeError("could not decode the picture: " + res.stderr.decode(errors="replace")[-300:])
++    times = [float(m) for m in re.findall(rb"pts_time:\s*([-0-9.]+)", res.stderr)]
++    cells = gx * gy
++    n = min(len(times), len(res.stdout) // cells)
++    base = _probe_starts(path)["format"] if start_s else 0.0
++    t = [times[i] - base for i in range(n)]
++    data = res.stdout
++    return t, [[data[i * cells + c] for i in range(n)] for c in range(cells)]
++
++
++def locate_card(path: Path, period_s=DEFAULT_PERIOD_S, start_s=0.0, end_s=0.0, grid=GRID, beeps=None):
++    """The cell where the card flashes: the most brightness onsets that both follow the previous one by a whole
++    number of periods (within 0.15 s) and have a beep within 0.4 s, weighted by how bright the flash is. Other
++    periodic things in a room (a blinking light) have no beep with them. Returns (roi, details), or (None,
++    details) if no cell shows the card."""
++    gx, gy = grid
++    t, cells = grid_series(path, start_s, end_s, grid)
++    if beeps is None:
++        beeps = onsets(audio_series(path, start_s, end_s), 20.0, period_s / 2.0)
++    best, best_score, best_hits = None, 0.0, 0
++    for c, vals in enumerate(cells):
++        series = list(zip(t, vals))
++        on = onsets(series, 20.0, period_s / 2.0)
++        hits = 0
++        for a, b in zip(on, on[1:]):
++            k = round((b - a) / period_s)
++            if k >= 1 and abs((b - a) - k * period_s) <= 0.15 and any(abs(x - b) <= 0.4 for x in beeps):
++                hits += 1
++        if hits:
++            srt = sorted(vals)
++            rise = srt[int(0.98 * (len(srt) - 1))] - srt[int(0.10 * (len(srt) - 1))]
++            score = hits * rise
++            if score > best_score:
++                best, best_score, best_hits = c, score, hits
++    details = {"grid": list(grid), "periodic_intervals_with_beep": best_hits, "beeps": len(beeps)}
++    if best is None or best_hits < 3:
++        return None, details
++    cx, cy = best % gx, best // gx
++    roi = (round(cx / gx, 5), round(cy / gy, 5), round(1.0 / gx, 5), round(1.0 / gy, 5))
++    details["cell"] = [cx, cy]
++    return roi, details
++
++
++def audio_series(path: Path, start_s=0.0, end_s=0.0):
++    """(time_s of each 5 ms window, RMS dBFS), times relative to the file's start."""
++    starts = _probe_starts(path)
++    if "audio" not in starts:
++        return []
++    cmd = [_ffmpeg(), "-hide_banner", "-nostdin", "-loglevel", "error", *(_range_args(start_s, end_s)),
++           "-i", str(path), "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"]
++    pcm = subprocess.run(cmd, capture_output=True, timeout=1800).stdout
++    samples = array.array("h")
++    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
++    win = int(48000 * AUDIO_WIN_S)
++    t0 = (starts["audio"] - starts["format"]) if not start_s else start_s
++    out = []
++    for i in range(len(samples) // win):
++        seg = samples[i * win:(i + 1) * win]
++        rms = math.sqrt(sum(s * s for s in seg) / win) / 32768.0
++        out.append((t0 + i * AUDIO_WIN_S, 20.0 * math.log10(max(rms, 1e-7))))
++    return out
++
++
++def onsets(series, min_rise, min_gap_s, low_pct=0.10, high_pct=0.98):
++    """Times where the value crosses the midpoint between its quiet and loud levels, at least min_gap_s apart."""
++    if len(series) < 3:
++        return []
++    vals = sorted(v for _, v in series)
++    lo = vals[int(low_pct * (len(vals) - 1))]
++    hi = vals[int(high_pct * (len(vals) - 1))]
++    if hi - lo < min_rise:
++        return []
++    thr = (lo + hi) / 2.0
++    out, prev, last = [], series[0][1], -1e9
++    for t, v in series[1:]:
++        if v >= thr > prev and t - last >= min_gap_s:
++            out.append(t)
++            last = t
++        prev = v
++    return out
++
++
++def verdict_for(offsets_ms, frame_ms, window=WINDOW_MS, min_marks=MIN_MARKS):
++    lo_w, hi_w = window
++    res = AUDIO_WIN_S * 1000.0
++    n = len(offsets_ms)
++    if n == 0:
++        return {"verdict": "INCONCLUSIVE", "why": "no flash was paired with a beep"}
++    mean_m = statistics.fmean(offsets_ms)
++    half = 2.0 * frame_ms / math.sqrt(12.0 * n) + res
++    lo, hi = mean_m - half, mean_m + frame_ms / 2.0 + half
++    spread = max(offsets_ms) - min(offsets_ms)
++    out = {"marks": n, "frame_interval_ms": round(frame_ms, 1), "measured_mean_ms": round(mean_m, 1),
++           "estimate_range_ms": [round(lo, 1), round(hi, 1)],
++           "measured_min_ms": round(min(offsets_ms), 1), "measured_max_ms": round(max(offsets_ms), 1),
++           "spread_ms": round(spread, 1), "window_ms": list(window)}
++    certain_out = [m for m in offsets_ms if m + frame_ms + res < lo_w or m - frame_ms / 2.0 - res > hi_w]
++    if certain_out:
++        out.update(verdict="FAIL", why=f"{len(certain_out)} mark(s) certainly outside the window")
++    elif hi < lo_w or lo > hi_w:
++        out.update(verdict="FAIL", why="the whole estimated range is outside the window")
++    elif n < min_marks:
++        out.update(verdict="INCONCLUSIVE", why=f"only {n} marks paired (need {min_marks})")
++    elif spread > frame_ms + 2 * res + SPREAD_SLACK_MS:
++        out.update(verdict="INCONCLUSIVE", why="the offset moved during the measurement (spread wider than a frame)")
++    elif lo >= lo_w and hi <= hi_w:
++        out.update(verdict="PASS", why="the whole estimated range is inside the window")
++    else:
++        out.update(verdict="INCONCLUSIVE", why="the estimated range crosses the window's edge")
++    return out
++
++
++def analyse(path, roi=(0.0, 0.0, 1.0, 1.0), period_s=DEFAULT_PERIOD_S, skip_s=0.0, start_s=0.0, end_s=0.0,
++            window=WINDOW_MS, min_marks=MIN_MARKS, frame_interval_ms=0.0) -> dict:
++    """``frame_interval_ms``: how often the picture is really sampled when that is coarser than the file's frame
++    spacing. The BOX 2 renderer makes 10 pictures a second and the encoder writes each three times (30 fps
++    output), so pass 100 for its recordings; the larger of this and the file's spacing is used."""
++    path = Path(path)
++    located = None
++    if roi == "auto":
++        roi, located = locate_card(path, period_s, start_s, end_s)
++        if roi is None:
++            return {"verdict": "INCONCLUSIVE", "why": "the card was not found in the picture (--roi auto)",
++                    "file": path.name, "roi": "auto", "located": located, "marks": 0}
++    vid = video_series(path, roi, start_s, end_s)
++    aud = audio_series(path, start_s, end_s)
++    spacing_ms = 1000.0 * statistics.median([b[0] - a[0] for a, b in zip(vid, vid[1:])]) if len(vid) > 2 else 0.0
++    frame_ms = max(spacing_ms, float(frame_interval_ms or 0.0))
++    v_on = [t for t in onsets(vid, 40.0, period_s / 2.0) if t >= skip_s]
++    a_on = [t for t in onsets(aud, 20.0, period_s / 2.0) if t >= skip_s]
++    marks = []
++    for v in v_on:
++        near = [a for a in a_on if abs(a - v) < period_s / 2.0]
++        if near:
++            a = min(near, key=lambda x: abs(x - v))
++            marks.append({"t_s": round(v, 3), "offset_ms": round(1000.0 * (a - v), 1)})
++    result = verdict_for([m["offset_ms"] for m in marks], frame_ms, window, min_marks)
++    result.update({"file": path.name, "roi": list(roi), "period_s": period_s, "file_frame_spacing_ms": round(spacing_ms, 1),
++                   "flashes": len(v_on),
++                   "beeps": len(a_on), "unpaired_flashes": len(v_on) - len(marks), "marks_detail": marks[:200],
++                   "sign": "positive = sound after picture"})
++    if located is not None:
++        result["located"] = located
++    return result
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    sub = ap.add_subparsers(dest="cmd", required=True)
++    mk = sub.add_parser("make-card", help="write the flash + beep card video")
++    mk.add_argument("out")
++    mk.add_argument("--duration", type=float, default=120.0)
++    an = sub.add_parser("analyse", help="measure sound minus picture in a recording")
++    an.add_argument("file")
++    an.add_argument("--roi", default="0,0,1,1",
++                    help="x,y,w,h as fractions of the picture where the card is, or 'auto' to find it")
++    an.add_argument("--period", type=float, default=DEFAULT_PERIOD_S)
++    an.add_argument("--start", type=float, default=0.0, help="seconds into the file")
++    an.add_argument("--end", type=float, default=0.0, help="seconds into the file (0: to the end)")
++    an.add_argument("--min-marks", type=int, default=MIN_MARKS)
++    an.add_argument("--frame-interval-ms", type=float, default=0.0,
++                    help="the picture's real sampling interval if coarser than the file's (BOX 2 renderer: 100)")
++    an.add_argument("--json", default="", help="also write the result here")
++    args = ap.parse_args(argv)
++    if args.cmd == "make-card":
++        make_card(Path(args.out), args.duration)
++        print(f"card written: {args.out} (a mark every {DEFAULT_PERIOD_S:.3f} s; play it full screen with the "
++              "built-in speaker, not Bluetooth)")
++        return 0
++    if args.roi == "auto":
++        roi = "auto"
++    else:
++        try:
++            roi = tuple(float(x) for x in args.roi.split(","))
++        except ValueError:
++            roi = ()
++        if len(roi) != 4 or not all(0.0 <= v <= 1.0 for v in roi) or roi[2] <= 0 or roi[3] <= 0:
++            print("--roi needs x,y,w,h fractions between 0 and 1, or auto", file=sys.stderr)
++            return 2
++    res = analyse(Path(args.file), roi, args.period, start_s=args.start, end_s=args.end, min_marks=args.min_marks,
++                  frame_interval_ms=args.frame_interval_ms)
++    text = json.dumps({k: v for k, v in res.items() if k != "marks_detail"}, indent=1)
++    print(text)
++    if args.json:
++        Path(args.json).write_text(json.dumps(res, indent=1) + "\n")
++    return {"PASS": 0, "FAIL": 1}.get(res.get("verdict"), 3)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/m0/p1_av_bench.py b/tools/m0/p1_av_bench.py
+index f19b1a9..4643bea 100644
+--- a/tools/m0/p1_av_bench.py
++++ b/tools/m0/p1_av_bench.py
+@@ -19,10 +19,33 @@ fast development machine can stand in for a slower one; say so whenever you quot
+ 
+     python3 tools/m0/p1_av_bench.py --checkout . --seconds 90 --label branch
+     python3 tools/m0/p1_av_bench.py --checkout /path/to/ab97b31 --frame-cost-ms 40 --label deployed-40ms
++    python3 tools/m0/p1_av_bench.py --checkout /path/to/5e74895 --ffmpeg /path/to/ffmpeg-7 --label hf-ff7
++
++``--ffmpeg`` runs the stream's encoder command with another FFmpeg build. FFmpeg 7 and later schedule inputs
++together: an input whose stream is more than about 100 ms ahead of the others is paused, so a pipe write can
++wait for the other input. ``stdin_writes`` in the report times every video pipe write (count, total, worst),
++which the stream's own counters do not: its render time stops after the first write of a pass.
++
++``--audio-pause S:MS`` pauses the audio mixer thread for MS milliseconds, S seconds after it starts (repeatable),
++as a busy host stalls it. A pause past the mixer's resync threshold drops that audio time.
++
++    python3 tools/m0/p1_av_bench.py --checkout /path/to/5e74895 --ffmpeg /path/to/ffmpeg-7 --audio-pause 15:600
++
++Scenarios for the P1 revision (each also runs against the hotfix, which lacks the revision's counters):
++
++* ``--ffmpeg-delay S`` starts the encoder S seconds late, after the audio mixer has started (a slow start-up).
++* ``--state-at S:JSON`` merges JSON into the state file S seconds after the stream starts (repeatable), e.g.
++  ``--state-at 30:'{"view":"privacy"}' --state-at 45:'{"view":"stage"}'`` for a standby and back.
++* ``--mic-gap S:MS`` stops the synthetic microphone for MS milliseconds at S seconds (a lost receiver).
++* ``--sync-marks P`` replaces the continuous tone with a 100 ms beep every P seconds and paints a white box on
++  the picture at the same wall-clock instants; the encoded file is then measured with ``av_sync_probe`` (sound
++  minus picture, per mark). The synthetic camera has no capture latency, so this measures the pipeline's own
++  A/V placement, not a real camera's or microphone's.
+ """
+ from __future__ import annotations
+ 
+ import argparse
++import collections
+ import json
+ import math
+ import os
+@@ -36,6 +59,7 @@ from pathlib import Path
+ TONE_HZ = 1000.0
+ TONE_DBFS = -12.0
+ GAP_DBFS = -45.0
++SYNC_ROI = (0.05, 0.30, 0.12, 0.20)   # x, y, w, h as fractions of the picture: the bench's sync box
+ 
+ 
+ def _ffmpeg() -> str:
+@@ -143,7 +167,14 @@ def run_parent(args) -> dict:
+         out = work / "out.flv"
+         if out.exists():
+             report["output"] = probe(out)
+-            report["output"].update(analyse_audio(out, skip_s=report.get("warmup_media_s", 0.0) + 1.0))
++            if args.sync_marks:
++                sys.path.insert(0, str(Path(__file__).resolve().parent))
++                import av_sync_probe
++                report["output"]["sync"] = av_sync_probe.analyse(
++                    out, roi=SYNC_ROI, period_s=float(args.sync_marks), skip_s=report.get("warmup_media_s", 0.0),
++                    frame_interval_ms=1000.0 / float(report.get("stream_fps_setting") or 10.0))
++            else:
++                report["output"].update(analyse_audio(out, skip_s=report.get("warmup_media_s", 0.0) + 1.0))
+         report["label"] = args.label
+         report["conditions"] = {
+             "checkout": str(Path(args.checkout).resolve()), "seconds": args.seconds, "warmup_s": args.warmup,
+@@ -172,49 +203,170 @@ def run_child(args) -> None:
+     stats = {"mic_chunks_pushed": 0, "mic_chunks_dropped": 0}
+     amp = 10 ** (TONE_DBFS / 20.0)
+ 
++    mic_gaps = sorted((float(a), float(b) / 1000.0) for a, b in (x.split(":") for x in args.mic_gap))
++    sync_period = float(args.sync_marks or 0.0)
++    sync_t0 = time.monotonic() + 2.0          # first mark; the picture and the sound share these instants
++
++    def in_mark(t, length=0.1):
++        return sync_period > 0 and t >= sync_t0 and ((t - sync_t0) % sync_period) < length
++
+     def synthetic_mic(self):
+-        """Real-time stage microphone: one 50 ms chunk per 50 ms of wall clock, phase-continuous."""
++        """Real-time stage microphone: one 50 ms chunk per 50 ms of wall clock, phase-continuous.
++
++        Like the real reader it captures only while room audio is allowed, and after a revocation it "reopens"
++        under the new authorization. In code with ``_queue_mic_chunk`` (the P1 revision) chunks go through it,
++        tagged with that authorization, the source and the on-air view; older code gets raw bytes.
++        """
+         self._active_mic_kind = "usb_stage_mic"
+         self._active_mic_id = "alsa:hw:9,0 (bench synthetic tone)"
+         n = self.CHUNK_FRAMES
+         t_index = 0
+         next_t = time.monotonic()
++        tagged = hasattr(self, "_queue_mic_chunk")
++        gen0 = opened_at = None
++        t_begin = time.monotonic()
++        gaps = list(mic_gaps)
+         while not self._stop_event.is_set():
+             now = time.monotonic()
+             if now < next_t:
+                 time.sleep(min(0.01, next_t - now))
+                 continue
++            chunk_t = next_t
+             next_t += self.CHUNK_SEC
++            if gaps and now - t_begin >= gaps[0][0]:
++                time.sleep(gaps.pop(0)[1])           # the receiver is lost; nothing arrives meanwhile
++                next_t = time.monotonic()
++                gen0 = None
++                continue
+             if not self._room_audio_allowed():
++                gen0 = None                          # closed; reopened under the next authorization
+                 continue
++            if tagged and gen0 is None:
++                with self._mic_lock:
++                    gen0 = self._room_audio_gen
++                opened_at = now
+             idx = np.arange(t_index, t_index + n)
+             t_index += n
+-            mono = (amp * np.sin(2.0 * math.pi * TONE_HZ * idx / self.SAMPLE_RATE) * 32767.0).astype(np.int16)
++            if sync_period > 0:
++                # A chunk delivered at chunk_t holds the 50 ms of sound just before it, as a real reader's does.
++                tt = chunk_t - self.CHUNK_SEC + (idx - idx[0]).astype(np.float64) / self.SAMPLE_RATE
++                gate = np.array([1.0 if in_mark(x) else 0.0 for x in tt[::48]]).repeat(48)[:n]
++            else:
++                gate = 1.0
++            mono = (amp * gate * np.sin(2.0 * math.pi * TONE_HZ * idx / self.SAMPLE_RATE) * 32767.0).astype(np.int16)
+             chunk = np.repeat(mono[:, None], 2, axis=1).tobytes()
+-            with self._mic_lock:
+-                if self._mic_queue.maxlen is not None and len(self._mic_queue) >= self._mic_queue.maxlen:
+-                    stats["mic_chunks_dropped"] += 1
+-                self._mic_queue.append(chunk)
++            if tagged:
++                with self._mic_lock:
++                    full = self._mic_queue.maxlen is not None and len(self._mic_queue) >= self._mic_queue.maxlen
++                try:
++                    view = self.view_getter()
++                except Exception:
++                    view = None
+                 self._last_mic_chunk_mono = time.monotonic()
++                if self._queue_mic_chunk(chunk, gen0, self._active_mic_id, view, now=now, opened_at=opened_at):
++                    if full:
++                        stats["mic_chunks_dropped"] += 1
++                else:
++                    gen0 = None
++                    continue
++            else:
++                # As 5e74895's reader does: mark the arrival (the mixer counts underruns against it) and count a
++                # discard in the stream's own audio_health when the queue is full, so both versions count alike.
++                self._last_mic_chunk_mono = time.monotonic()
++                with self._mic_lock:
++                    if self._mic_queue.maxlen is not None and len(self._mic_queue) >= self._mic_queue.maxlen:
++                        stats["mic_chunks_dropped"] += 1
++                        ah = getattr(self, "audio_health", None)
++                        if isinstance(ah, dict) and "mic_chunks_dropped" in ah:
++                            ah["mic_chunks_dropped"] += 1
++                    self._mic_queue.append(chunk)
++                    self._last_mic_chunk_mono = time.monotonic()
+             stats["mic_chunks_pushed"] += 1
+ 
+     b2s.BroadcastAudioMixer._mic_reader_worker = synthetic_mic
++    if args.ffmpeg:
++        b2s.FFMPEG = str(Path(args.ffmpeg).resolve())
++    if args.ffmpeg_delay:
++        # The encoder starts late; the mixer thread has already started and fills the pipe, then waits.
++        real_popen = b2s.subprocess.Popen
++        out_path = str(work / "out.flv")
++        delayed = {"done": False}
++
++        def delayed_popen(cmd, *a, **k):
++            if not delayed["done"] and isinstance(cmd, (list, tuple)) and any(out_path in str(c) for c in cmd):
++                delayed["done"] = True
++                time.sleep(args.ffmpeg_delay)
++            return real_popen(cmd, *a, **k)
++
++        b2s.subprocess.Popen = delayed_popen
++
++    class TimedPipe:
++        """Times each video pipe write; everything else passes through."""
++
++        def __init__(self, raw):
++            self.raw, self.n, self.total, self.worst = raw, 0, 0.0, 0.0
++            self.hist = {"<10ms": 0, "10-50ms": 0, "50-90ms": 0, "90-150ms": 0, ">=150ms": 0}
++
++        def write(self, data):
++            t0 = time.monotonic()
++            r = self.raw.write(data)
++            dt = time.monotonic() - t0
++            self.n += 1
++            self.total += dt
++            self.worst = max(self.worst, dt)
++            ms = dt * 1000.0
++            key = ("<10ms" if ms < 10 else "10-50ms" if ms < 50 else "50-90ms" if ms < 90 else
++                   "90-150ms" if ms < 150 else ">=150ms")
++            self.hist[key] += 1
++            return r
++
++        def __getattr__(self, name):
++            return getattr(self.raw, name)
++
++    if args.audio_pause:
++        # Pause the mixer thread once per entry: S:MS pauses it MS milliseconds, S seconds after it starts.
++        # A pause past the mixer's 0.25 s resync threshold drops that audio time for good, as a stalled
++        # mixer thread does on a busy host. 0:MS starts the audio MS milliseconds after the video.
++        pauses = sorted((float(a), float(b) / 1000.0) for a, b in (x.split(":") for x in args.audio_pause))
++        original_poll = b2s.BroadcastAudioMixer._poll_live_controls
++
++        def pausing_poll(self, force=False):
++            if not force:  # only the mixer loop's own call; the forced call at start-up is not the mixer
++                t0 = self.__dict__.setdefault("_bench_t0", time.monotonic())
++                while pauses and time.monotonic() - t0 >= pauses[0][0]:
++                    time.sleep(pauses.pop(0)[1])
++            return original_poll(self, force=force)
++
++        b2s.BroadcastAudioMixer._poll_live_controls = pausing_poll
+ 
+     frame_no = [0]
+-    if args.frame_cost_ms or args.heavy_ms:
++    if args.frame_cost_ms or args.heavy_ms or sync_period > 0:
+         original_draw = b2s.TickerOverlay.draw
+ 
+         def costly_draw(self, *a, **k):
+             frame_no[0] += 1
++            # The mark shows what the camera saw when this picture was taken, before the render's cost: a real
++            # camera picture is captured first and composed afterwards (the cost must not move the mark later).
++            seen = time.monotonic()
+             cost = args.frame_cost_ms
+             if args.heavy_every and frame_no[0] % args.heavy_every == 0:
+                 cost += args.heavy_ms
+             if cost:
+                 time.sleep(cost / 1000.0)
+-            return original_draw(self, *a, **k)
++            out = original_draw(self, *a, **k)
++            frame = a[0] if a else k.get("frame_bgr")
++            if sync_period > 0 and frame is not None:
++                # The picture of the mark: what a camera saw when the picture was taken (no capture latency here).
++                h, w = frame.shape[:2]
++                box = (slice(int(h * SYNC_ROI[1]), int(h * (SYNC_ROI[1] + SYNC_ROI[3]))),
++                       slice(int(w * SYNC_ROI[0]), int(w * (SYNC_ROI[0] + SYNC_ROI[2]))))
++                frame[box] = 255 if in_mark(seen) else 0
++            return out
+ 
+         b2s.TickerOverlay.draw = costly_draw
+ 
++    state_changes = sorted((float(a), json.loads(b)) for a, b in (x.split(":", 1) for x in args.state_at))
++
+     cfg = json.loads((work / "config.json").read_text())
+     report = {"result": "FAIL"}
+     stream = None
+@@ -222,8 +374,13 @@ def run_child(args) -> None:
+         stream = b2s.DirectorStream(str(work / "synthetic_source.mp4"), str(work / "out.flv"), [], cfg,
+                                     cam2_url=None, ip=None, token=None)
+         report["stream_fps_setting"] = stream.fps
++        report["ffmpeg"] = b2s.FFMPEG
++        timed = TimedPipe(stream.proc.stdin)
++        stream.proc.stdin = timed
+         t_start = time.monotonic()
+         time.sleep(args.warmup)
++        fc1 = dict(stream.stats.get("frame_clock") or {})
++        wn1, wt1, wh1 = timed.n, timed.total, dict(timed.hist)
+         def out_s():
+             v = str(stream.stats.get("out_time") or "00:00:00")
+             try:
+@@ -234,11 +391,24 @@ def run_child(args) -> None:
+         o1, w1, f1 = out_s(), time.monotonic(), stream.stats.get("frame", 0)
+         d1, p1 = stats["mic_chunks_dropped"], stats["mic_chunks_pushed"]
+         ah1 = dict(stream.stats.get("audio_health") or {})
++        state_log = []
++        # The writer offset as a monitor would sample it, but every 0.1 s (a denser, stricter sample than the
++        # endurance monitor's 5 s): its range is what the level bound (+/-150 ms) and the spread (100 ms) judge.
++        offsets = collections.Counter()
+         while time.monotonic() - t_start < args.seconds:
++            off = (stream.stats.get("audio_health") or {}).get("av_writer_offset_ms")
++            if isinstance(off, (int, float)):
++                offsets[int(off)] += 1
+             if stream.proc.poll() is not None:
+                 report["reason"] = "encoder exited early"
+                 break
+-            time.sleep(0.5)
++            while state_changes and time.monotonic() - t_start >= state_changes[0][0]:
++                at, change = state_changes.pop(0)
++                st = json.loads((work / "state.json").read_text())
++                st.update(change)
++                (work / "state.json").write_text(json.dumps(st))
++                state_log.append({"at_s": at, "state": change})
++            time.sleep(0.1)
+         o2, w2, f2 = out_s(), time.monotonic(), stream.stats.get("frame", 0)
+         wall = w2 - w1
+         report.update({
+@@ -251,10 +421,33 @@ def run_child(args) -> None:
+             "mic_chunks_pushed": stats["mic_chunks_pushed"] - p1,
+             "mic_chunks_dropped": stats["mic_chunks_dropped"] - d1,
+             "frame_clock": dict(stream.stats.get("frame_clock") or {}),
++            "frame_clock_measured": {k: (v - fc1.get(k, 0)) for k, v in (stream.stats.get("frame_clock") or {}).items()
++                                     if isinstance(v, (int, float)) and k != "worst_render_ms"},
++            "stdin_writes": {"count": timed.n - wn1, "total_s": round(timed.total - wt1, 2),
++                             "share_of_wall": round((timed.total - wt1) / wall, 3) if wall > 0 else None,
++                             "mean_ms": round(1000.0 * (timed.total - wt1) / max(1, timed.n - wn1), 1),
++                             "worst_ms_whole_run": round(1000.0 * timed.worst, 1),
++                             "histogram": {k: v - wh1.get(k, 0) for k, v in timed.hist.items()}},
+             # The P1 counters, over the measured interval (absent in code before the fix).
+             "speed_60s_reported": stream.stats.get("speed_60s"),
+             "render": stream.stats.get("render"),
+             "audio_health": audio_health_delta(ah1, dict(stream.stats.get("audio_health") or {})),
++            # The same counters since the mixer started, warm-up included: a resync before the measured
++            # interval shows here and not in "audio_health" (the endurance monitor has the same blind spot).
++            "audio_health_whole_run": {k: v for k, v in dict(stream.stats.get("audio_health") or {}).items()
++                                       if k != "av_writer_offset_ms"},
++            # The P1 revision's lifetime timing (start-up timeline, write paths, scheduler, events); absent before.
++            "p1_timing": stream.stats.get("p1_timing"),
++            "writer_offset_sampled": {
++                "n": sum(offsets.values()),
++                "min_ms": min(offsets) if offsets else None,
++                "max_ms": max(offsets) if offsets else None,
++                "spread_ms": (max(offsets) - min(offsets)) if offsets else None,
++                "outside_150": sum(c for v, c in offsets.items() if abs(v) > 150),
++                "histogram_ms": {str(k): offsets[k] for k in sorted(offsets)},
++            },
++            "state_changes": state_log,
++            "sync_marks_period_s": sync_period or None,
+         })
+         report["result"] = "DONE"
+     except Exception as exc:  # report, never hide
+@@ -275,6 +468,34 @@ def audio_health_delta(first: dict, last: dict) -> dict:
+     return out
+ 
+ 
++def child_passthrough(args) -> list:
++    """The arguments the measuring child process gets (everything that shapes the run)."""
++    out = ["--checkout", args.checkout, "--seconds", str(args.seconds), "--warmup", str(args.warmup),
++           "--frame-cost-ms", str(args.frame_cost_ms), "--heavy-every", str(args.heavy_every),
++           "--heavy-ms", str(args.heavy_ms)]
++    if args.ffmpeg:
++        out += ["--ffmpeg", args.ffmpeg]
++    for pause in args.audio_pause:
++        a, _, b = pause.partition(":")
++        float(a), float(b)  # refuse a malformed S:MS before anything starts
++        out += ["--audio-pause", pause]
++    for gap in args.mic_gap:
++        a, _, b = gap.partition(":")
++        float(a), float(b)
++        out += ["--mic-gap", gap]
++    for change in args.state_at:
++        a, _, b = change.partition(":")
++        float(a)
++        if not isinstance(json.loads(b), dict):
++            raise ValueError("--state-at needs S:{json object}")
++        out += ["--state-at", change]
++    if args.ffmpeg_delay:
++        out += ["--ffmpeg-delay", str(float(args.ffmpeg_delay))]
++    if args.sync_marks:
++        out += ["--sync-marks", str(float(args.sync_marks))]
++    return out
++
++
+ def main(argv=None) -> int:
+     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+     ap.add_argument("--checkout", default=str(Path(__file__).resolve().parents[2]))
+@@ -290,6 +511,16 @@ def main(argv=None) -> int:
+     ap.add_argument("--heavy-every", type=int, default=0)
+     ap.add_argument("--heavy-ms", type=float, default=0.0)
+     ap.add_argument("--cpus", default="", help="taskset CPU list, e.g. 0,1")
++    ap.add_argument("--ffmpeg", default="", help="FFmpeg binary for the stream's encoder (default: the stream's own)")
++    ap.add_argument("--audio-pause", action="append", default=[], metavar="S:MS",
++                    help="pause the audio mixer MS ms at S s after it starts (repeatable; 0:MS delays its start)")
++    ap.add_argument("--ffmpeg-delay", type=float, default=0.0, help="start the encoder this many seconds late")
++    ap.add_argument("--state-at", action="append", default=[], metavar="S:JSON",
++                    help="merge a JSON object into the state file S s after the start (repeatable)")
++    ap.add_argument("--mic-gap", action="append", default=[], metavar="S:MS",
++                    help="stop the synthetic microphone MS ms at S s (repeatable)")
++    ap.add_argument("--sync-marks", type=float, default=0.0, metavar="P",
++                    help="beep + white box every P s; measure the encoded A/V offset (av_sync_probe)")
+     ap.add_argument("--label", default="")
+     ap.add_argument("--keep", action="store_true")
+     ap.add_argument("--json", default="", help="also write the report here")
+@@ -299,9 +530,7 @@ def main(argv=None) -> int:
+     if args.child:
+         run_child(args)
+         return 0
+-    args.passthrough = ["--checkout", args.checkout, "--seconds", str(args.seconds), "--warmup", str(args.warmup),
+-                        "--frame-cost-ms", str(args.frame_cost_ms), "--heavy-every", str(args.heavy_every),
+-                        "--heavy-ms", str(args.heavy_ms)]
++    args.passthrough = child_passthrough(args)
+     report = run_parent(args)
+     text = json.dumps(report, indent=1)
+     print(text)
+-- 
+2.43.0
+

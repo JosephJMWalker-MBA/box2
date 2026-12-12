@@ -8,6 +8,10 @@
     python3 ~/box2-p1/tools/deploy/p1_install.py install        # CP5  install without restart, verify, else undo
     python3 ~/box2-p1/tools/deploy/p1_install.py restart        # CP6  restart onto the hotfix and verify
     python3 ~/box2-p1/tools/deploy/p1_install.py rollback       # R    restore ab97b31 files and metadata
+
+Three tracks (``--target``): ``p1`` (5e74895 on ab97b31, the default), ``show-start`` (c74ccbb on ab97b31, Issue
+#14 alone) and ``p1r`` (the P1 revision on c74ccbb: install the show-start fix first; its rollback restores
+c74ccbb, so the show-start fix stays when the revision is undone).
     python3 ~/box2-p1/tools/deploy/p1_install.py checkpoints    #      read-only: the recorded checkpoints
 
 The procedure and what each result means: docs/runbooks/P1_INSTALL_DAY.md.
@@ -84,9 +88,13 @@ AFTER = Manifest("docs/hotfix/p1/expected-after-5e74895.sha256",
                  "944e994cf72df4c0446827aa0f84145ac906b1568807d014265c07fd69bcc889", 35, "5e74895")
 
 
+BEFORE_AB97B31 = BEFORE
+
+
 @dataclass(frozen=True)
 class Target:
-    """One install track. Both start from ab97b31 and roll back to it; each keeps its own records and worktree."""
+    """One install track: it starts from ``before`` (ab97b31 unless set) and rolls back to it; each keeps its own
+    records and worktree."""
     name: str
     title: str
     commit: str
@@ -102,6 +110,8 @@ class Target:
     evidence_globs: Tuple[str, ...]
     runbook: str
     marker: str                  # what status.json shows when the new code is running
+    before: Optional[Manifest] = None     # what production must be, and what rollback restores (None: ab97b31)
+    base_commit: str = ""                 # INSTALLED_FROM.txt before the install ("": ab97b31)
 
 
 TARGETS = {
@@ -120,16 +130,32 @@ TARGETS = {
                          ("box2-i14-evidence-*", "box2-p1-evidence-*/shareable"), "SHOW_START_INSTALL.md",
                          "show-start status"),
 }
+# The P1 revision (Dec 12 approval: offline only; installing it needs separate owner approval). One commit on
+# 5e74895 that changes box2_stream.py only. It starts from c74ccbb, the show-start fix installed on its own,
+# and its rollback restores c74ccbb: undoing the revision keeps the show-start fix. (The show-start track's own
+# rollback, to ab97b31, applies only while the revision is not installed: both change box2_stream.py.)
+P1R_COMMIT = "5feca6fdc24ee82201aac515e7783862063078f2"   # the candidate carried in docs/hotfix/p1r
+TARGETS["p1r"] = Target("p1r", "the P1 revision", P1R_COMMIT, (P1R_COMMIT, HOTFIX_COMMIT, ISSUE14_COMMIT,
+                                                               DEPLOYED_COMMIT),
+                        "P1R <- 5e74895 <- c74ccbb <- ab97b31", "docs/hotfix/p1r/p1r-revision.bundle",
+                        "92b678889ce28529c934546ce222c22d72b9df3f989d1f16cb16dc4f1494be5b", "refs/heads/p1r-revision",
+                        Manifest("docs/hotfix/p1r/expected-after-p1r.sha256",
+                                 "a061def5c793ab42471832cfc16b6dfe3666d632f11fa0486aafd46ad30e552e", 35, "P1R"),
+                        "box2-p1r-install", "box2-p1r-hotfix", True,
+                        ("box2-p1-evidence-*/shareable", "box2-p1-evidence-*"), "P1_REVISION_QUALIFICATION.md",
+                        "P1 revision timing", TARGETS["show-start"].after, ISSUE14_COMMIT)
 TARGET = TARGETS["p1"]
 
 
 def select_target(name: str) -> Target:
     """Point the pinned facts at one install track (the default, p1, leaves them exactly as they were)."""
-    global TARGET, HOTFIX_COMMIT, HOTFIX_CHAIN, BUNDLE_REL, BUNDLE_SHA256, BUNDLE_REF, AFTER, NEXT
+    global TARGET, HOTFIX_COMMIT, HOTFIX_CHAIN, BUNDLE_REL, BUNDLE_SHA256, BUNDLE_REF, AFTER, NEXT, BEFORE
     TARGET = TARGETS[name]
     HOTFIX_COMMIT, HOTFIX_CHAIN = TARGET.commit, TARGET.chain
     BUNDLE_REL, BUNDLE_SHA256, BUNDLE_REF = TARGET.bundle_rel, TARGET.bundle_sha256, TARGET.bundle_ref
     AFTER = TARGET.after
+    if TARGET.before is not None:          # p1 and show-start keep BEFORE exactly as it was (tests patch it)
+        BEFORE = TARGET.before
     NEXT = next_steps(TARGET)
     return TARGET
 
@@ -138,14 +164,24 @@ def new_code_running(st: Dict[str, Any]) -> bool:
     """Whether status.json was written by the target's code (each revision reports a block the others lack)."""
     if TARGET.name == "p1":
         return isinstance(st.get("frame_clock"), dict)
+    if TARGET.name == "p1r":
+        return isinstance(st.get("p1_timing"), dict) and isinstance(st.get("frame_clock"), dict)
     return isinstance(st.get("show"), dict) and not isinstance(st.get("frame_clock"), dict)
 
 
 def earlier_code_running(st: Dict[str, Any]) -> bool:
-    """Whether status.json was written by ab97b31 (p1 keeps its original test: no frame clock)."""
+    """Whether status.json was written by the track's starting revision (p1 keeps its original test: no frame
+    clock; p1r starts from c74ccbb, which reports `show` and no frame clock)."""
     if TARGET.name == "p1":
         return not isinstance(st.get("frame_clock"), dict)
+    if TARGET.name == "p1r":
+        return isinstance(st.get("show"), dict) and not isinstance(st.get("frame_clock"), dict)
     return not isinstance(st.get("show"), dict) and not isinstance(st.get("frame_clock"), dict)
+
+
+def before_has_showstart() -> bool:
+    """Whether the starting revision ships box2_showstart.py (c74ccbb does; ab97b31 does not)."""
+    return TARGET.before is not None and TARGET.before.label != BEFORE_AB97B31.label
 
 
 def tool_cmd(command: str) -> str:
@@ -427,7 +463,7 @@ def production_matches(paths: Paths) -> Tuple[Optional[str], Dict[str, List[str]
     for m in (BEFORE, AFTER):
         entries = load_manifest(paths, m)
         found[m.label] = verify_files(entries, lambda rel: production_path(paths, rel))
-    if not found[BEFORE.label] and not (paths.box2 / "box2_showstart.py").exists():
+    if not found[BEFORE.label] and (before_has_showstart() or not (paths.box2 / "box2_showstart.py").exists()):
         return BEFORE.label, found
     if not found[AFTER.label]:
         return AFTER.label, found
@@ -657,7 +693,9 @@ def next_steps(t: "Target") -> Dict[str, str]:
         "preserved": "CP4  " + cmd.format("stage"),
         "staged": "CP5  " + cmd.format("install"),
         "installed": "CP6  " + cmd.format("restart") + "   (now: do not leave it installed but not running)",
-        "restarted": f"CP7  the checks in {t.runbook}, CP7; the proof is the next show night's automatic start",
+        "restarted": (f"CP7  the qualification checks in {t.runbook}, CP7 (smoke test, level bound, encoded sync)"
+                      if t.name == "p1r" else
+                      f"CP7  the checks in {t.runbook}, CP7; the proof is the next show night's automatic start"),
         "restart_failed": "R    " + cmd.format("rollback") + "   (or send the output)",
         "rolled_back": f"send the output; {t.title} is not installed",
         "inconsistent": "STOP: production files are not in a verified state. Do not restart anything. Send the output "
@@ -771,7 +809,7 @@ def diagnose_checks(paths: Paths) -> Tuple[List[Check], str]:
         try:
             which, problems = production_matches(paths)
             if which == BEFORE.label:
-                add(Check(PASS if pre else FAIL, "production", f"~/box2-stream matches ab97b31: all {BEFORE.count} "
+                add(Check(PASS if pre else FAIL, "production", f"~/box2-stream matches {BEFORE.label}: all {BEFORE.count} "
                           "files, the unit included" + ("" if pre else " (but the records say the hotfix is "
                                                         "installed)")))
             elif which == AFTER.label:
@@ -780,12 +818,22 @@ def diagnose_checks(paths: Paths) -> Tuple[List[Check], str]:
                                                     else "")))
             else:
                 bad = problems[BEFORE.label]
-                add(Check(FAIL, "production", f"~/box2-stream matches neither revision; against ab97b31 "
+                hint = ""
+                if before_has_showstart():
+                    try:              # only a hint: an unreadable ab97b31 list must not hide the real FAIL
+                        on_ab = verify_files(load_manifest(paths, BEFORE_AB97B31),
+                                             lambda rel: production_path(paths, rel))
+                    except Failed:
+                        on_ab = ["unknown"]
+                    if not on_ab and not (paths.box2 / "box2_showstart.py").exists():
+                        hint = (" (production is ab97b31: install the show-start fix first, "
+                                "`p1_install.py diagnose --target show-start`)")
+                add(Check(FAIL, "production", f"~/box2-stream matches neither revision{hint}; against {BEFORE.label} "
                           f"{len(bad)} of {BEFORE.count} differ: " + "; ".join(bad[:6])))
         except Failed as exc:
             add(Check(FAIL, "production", str(exc)))
         rev = installed_from(paths)
-        expect = DEPLOYED_COMMIT if pre else HOTFIX_COMMIT
+        expect = (TARGET.base_commit or DEPLOYED_COMMIT) if pre else HOTFIX_COMMIT
         add(Check(PASS if rev and (expect.startswith(rev) or rev.startswith(expect[:7])) else WARN,
                   "metadata", f"{METADATA} names {rev or 'nothing (missing)'}; expected {expect[:12]}"))
         bad_owner = [f for f in OWNER_FILES if read_json_object(paths.box2 / f) is None]
@@ -1008,8 +1056,8 @@ def cmd_preserve(paths: Paths, args) -> int:
         which, problems = production_matches(paths)
         details["production"] = which
         checks.append(Check(PASS if which == BEFORE.label else FAIL, "production",
-                            f"matches ab97b31 (all {BEFORE.count} files)" if which == BEFORE.label else
-                            "does not match ab97b31: " + "; ".join(problems[BEFORE.label][:6]) +
+                            f"matches {BEFORE.label} (all {BEFORE.count} files)" if which == BEFORE.label else
+                            f"does not match {BEFORE.label}: " + "; ".join(problems[BEFORE.label][:6]) +
                             " (archived anyway; the install will refuse)"))
 
         # The archive: made, then reopened and every member hashed again.
@@ -1035,7 +1083,7 @@ def cmd_preserve(paths: Paths, args) -> int:
         if which == BEFORE.label and ok_archive:
             manifest_ok = all(recheck.get(archive_name(r)) == h for r, h in load_manifest(paths, BEFORE))
             if not manifest_ok:
-                checks.append(Check(FAIL, "archive", "the archived program files do not match ab97b31"))
+                checks.append(Check(FAIL, "archive", f"the archived program files do not match {BEFORE.label}"))
 
         # Hash lists: owner files and every archived file.
         owner = {f: made["hashes"].get(f"box2-stream/{f}") for f in OWNER_FILES}
@@ -1141,7 +1189,7 @@ def cmd_stage(paths: Paths, args) -> int:
                         + ("; a FAIL line was printed" if has_fail else "") + f"; log {short(log, paths.home)}")]
         which, _ = production_matches(paths)
         checks.append(Check(PASS if which == BEFORE.label else FAIL, "production unchanged",
-                            "still ab97b31 (all 34 files)" if which == BEFORE.label else "production changed during "
+                            f"still {BEFORE.label} (all {BEFORE.count} files)" if which == BEFORE.label else "production changed during "
                             "staging"))
         show(checks)
         failed = any(x.status == FAIL for x in checks)
@@ -1158,7 +1206,8 @@ def cmd_stage(paths: Paths, args) -> int:
 
 # ------------------------------------------------------------------------------------------ restore
 class Source:
-    """A verified place to restore the ab97b31 program files and the metadata from."""
+    """A verified place to restore the starting revision's program files (ab97b31, or c74ccbb for p1r) and the
+    metadata from."""
 
     def __init__(self, label: str, files: Dict[str, Tuple[bytes, int, float]],
                  stage_director: Dict[str, Tuple[bytes, int, float]], metadata: Optional[bytes]):
@@ -1228,13 +1277,13 @@ def verified_source(paths: Paths, label: str, files, sd, meta, preserve) -> Sour
             problems.append(f"{rel}: missing")
         elif sha256_bytes(data) != digest:
             problems.append(f"{rel}: differs")
-    if "box2_showstart.py" in files:
+    if "box2_showstart.py" in files and not before_has_showstart():
         problems.append("box2_showstart.py: present (it did not exist in ab97b31)")
     want_meta = preserve.get("metadata_sha256")
     if want_meta and (meta is None or sha256_bytes(meta) != want_meta):
         problems.append(f"{METADATA}: missing or not the copy recorded at preserve")
     if problems:
-        raise Failed(f"{label} does not hold the verified ab97b31 files: " + "; ".join(problems[:6]))
+        raise Failed(f"{label} does not hold the verified {BEFORE.label} files: " + "; ".join(problems[:6]))
     return Source(label, files, sd, meta if want_meta else None)
 
 
@@ -1307,7 +1356,7 @@ def restore(paths: Paths, src: Source, keep: Path) -> List[str]:
 
 def verify_restored(paths: Paths, src: Source) -> List[str]:
     problems = verify_files(load_manifest(paths, BEFORE), lambda rel: production_path(paths, rel))
-    if (paths.box2 / "box2_showstart.py").exists():
+    if (paths.box2 / "box2_showstart.py").exists() and not before_has_showstart():
         problems.append("box2_showstart.py: still present")
     meta = paths.box2 / METADATA
     if src.metadata is not None:
@@ -1375,7 +1424,7 @@ def cmd_install(paths: Paths, args) -> int:
             raise Refused(c.detail)
         which, problems = production_matches(paths)
         if which != BEFORE.label:
-            raise Refused("production is not ab97b31: " + "; ".join(problems[BEFORE.label][:6]))
+            raise Refused(f"production is not {BEFORE.label}: " + "; ".join(problems[BEFORE.label][:6]))
         try:
             archive_source(paths, preserve or {})
         except (Failed, OSError, tarfile.TarError) as exc:
@@ -1428,7 +1477,7 @@ def cmd_install(paths: Paths, args) -> int:
             if ok_b:
                 bp = verify_backup(paths, backup)
                 checks.append(Check(PASS if not bp else FAIL, "backup verified",
-                                    f"holds all {BEFORE.count} ab97b31 files and ROLLBACK.sh" if not bp else
+                                    f"holds all {BEFORE.count} {BEFORE.label} files and ROLLBACK.sh" if not bp else
                                     "; ".join(bp[:6])))
         owner_after = owner_hashes(paths)
         checks.append(Check(PASS if owner_after == before_owner else FAIL, "owner files",
@@ -1454,7 +1503,7 @@ def cmd_install(paths: Paths, args) -> int:
         if untouched:
             records.append("install", FAIL, "staged", {**details, "undone": "nothing to undo"})
             print(f"\nFAIL: {', '.join(x.name for x in failed)}. The installer changed no program file: production "
-                  f"is still ab97b31 (all {BEFORE.count} files and {METADATA} verified). Send this output and the log.")
+                  f"is still {BEFORE.label} (all {BEFORE.count} files and {METADATA} verified). Send this output and the log.")
             return 1
         print(f"\nFAIL: {', '.join(x.name for x in failed)}. Undoing the install now (no restart is needed: the "
               "running broadcast never loaded the new files)...")
@@ -1463,7 +1512,7 @@ def cmd_install(paths: Paths, args) -> int:
             print(f"    {ln}")
         if ok:
             records.append("install", FAIL, "staged", {**details, "undone": how})
-            print(f"\nUNDONE {how}. Production is ab97b31 again (all {BEFORE.count} files and {METADATA} verified). "
+            print(f"\nUNDONE {how}. Production is {BEFORE.label} again (all {BEFORE.count} files and {METADATA} verified). "
                   "Send this output and the log; do not try again until it is understood.")
         else:
             records.append("install", FAIL, "inconsistent", {**details, "undo_problems": lines[:20]})
@@ -1584,6 +1633,26 @@ def standby_advice(paths: Paths) -> str:
     return f"state.json view is {view!r}: no action needed for the schedule."
 
 
+def stacked_on_this_track(paths: Paths) -> None:
+    """Refuse to undo a track while another one is installed on top of it (the P1 revision starts from the
+    show-start fix): undo the top one first, so each rollback restores the revision it verified."""
+    for t in TARGETS.values():
+        if t is TARGET or t.before is None or t.before.label != TARGET.after.label:
+            continue
+        st = "new"
+        try:
+            for line in (paths.home / t.records_dir / "checkpoints.jsonl").read_text().splitlines():
+                if line.strip():
+                    st = json.loads(line).get("state") or st
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError):
+            st = "inconsistent"           # unreadable records: fail closed
+        if st in ("staged", "installed", "restarted", "restart_failed", "inconsistent"):
+            raise Refused(f"{t.title} is {st} on top of {TARGET.title} (~/{t.records_dir}): roll it back first with "
+                          f"`p1_install.py rollback --target {t.name}`")
+
+
 def cmd_rollback(paths: Paths, args) -> int:
     guard("rollback")
     with Lock(paths):
@@ -1591,6 +1660,7 @@ def cmd_rollback(paths: Paths, args) -> int:
         state = records.state()
         if state not in ("installed", "restarted", "restart_failed", "inconsistent"):
             raise Refused(f"nothing to roll back: the records say '{state}'")
+        stacked_on_this_track(paths)
         st, _, _ = read_status(paths)
         hotfix_running = isinstance(st.get("frame_clock"), dict) or state in ("restarted", "restart_failed")
         console = is_active(CONSOLE_UNIT)
@@ -1598,8 +1668,10 @@ def cmd_rollback(paths: Paths, args) -> int:
         ok, lines, how = restore_verified(paths, records, "rollback", recorded_backup(records))
         for ln in lines:
             print(f"    {ln}")
-        checks = [Check(PASS if ok else FAIL, "files", (f"ab97b31 restored and verified: all {BEFORE.count} files, "
-                                                        f"box2_showstart.py removed, {METADATA} restored; {how}")
+        checks = [Check(PASS if ok else FAIL, "files", (f"{BEFORE.label} restored and verified: all {BEFORE.count} files, "
+                                                        + ("box2_showstart.py kept" if before_has_showstart() else
+                                                           "box2_showstart.py removed")
+                                                        + f", {METADATA} restored; {how}")
                         if ok else f"did not verify; {how}")]
         if not ok:
             show(checks)
@@ -1631,10 +1703,10 @@ def cmd_rollback(paths: Paths, args) -> int:
         records.append("rollback", FAIL if failed else PASS, "rolled_back", {"checks": {c.name: c.status
                                                                                        for c in checks}})
         if failed:
-            print(f"\nFAIL: {', '.join(c.name for c in failed)}. The ab97b31 files are back and verified. Send "
+            print(f"\nFAIL: {', '.join(c.name for c in failed)}. The {BEFORE.label} files are back and verified. Send "
                   "this output.")
             return 1
-        print("\nPASS. Production is ab97b31 again, with its metadata. Check with:\n"
+        print(f"\nPASS. Production is {BEFORE.label} again, with its metadata. Check with:\n"
               "    python3 ~/box2-p1/tools/m0/p1_endurance_monitor.py status")
         return 0
 

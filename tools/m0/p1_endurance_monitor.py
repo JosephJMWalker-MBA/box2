@@ -63,6 +63,7 @@ MAX_MEDIA_DEFICIT_S = 5.0        # over the whole run: wall seconds minus media 
 MAX_DROP_FRACTION = 0.001        # microphone chunks discarded (skipped speech), of chunks mixed with room audio
 MAX_UNDERRUN_FRACTION = 0.001    # microphone queue ran dry while the microphone was live (a gap)
 MAX_AV_OFFSET_DRIFT_MS = 100.0
+MAX_AV_OFFSET_LEVEL_MS = 150.0   # P1 revision: every monitored sample's writer offset within +/- this (Dec 12)
 MAX_REPEAT_FRACTION = 0.05       # repeated frames, of frames sent, over the run
 MIN_WINDOW_PICTURE_FRACTION = 0.80  # every minute: at least 80 % of frames sent are new pictures
 MIN_RING_PICTURE_FRACTION = 0.80    # the same, measured in the recording (camera area), room on air
@@ -84,6 +85,7 @@ SECTIONS = (
     ("pacing", "Frame pacing (the P1 slow-motion broadcast; repaired by the hotfix)"),
     ("audio", "Microphone and audio delivery (the P1 choppy audio; repaired by the hotfix)"),
     ("picture", "Picture: repeated and frozen frames (repeats must not hide a slow picture)"),
+    ("timing", "Start-up and media-path timing (P1 revision: lifetime totals beside the monitored interval)"),
     ("watchdog", "20-second watchdog stalls (UNRESOLVED separate problem; the hotfix only names the cause)"),
     ("continuity", "Continuity"),
     ("resources", "Resources and temperature"),
@@ -250,6 +252,30 @@ class SystemSampler:
         return rec
 
 
+_P1_EVENTS_SEEN = {"total": 0}
+
+
+def p1_compact(p1: Any) -> Optional[Dict[str, Any]]:
+    """The P1 revision's lifetime timing, reduced for one sample: per path [count, >100 ms, >250 ms, worst ms],
+    the counters, the start-up timeline, and the notable events only when new ones arrived (the stream keeps the
+    first 40 and the latest 40). Keeps a 5-hour samples file small."""
+    if not isinstance(p1, dict):
+        return None
+    paths = {}
+    for name, st in (p1.get("paths") or {}).items():
+        if isinstance(st, dict):
+            over = st.get("over_ms") or {}
+            paths[name] = [st.get("n"), over.get("100"), over.get("250"), st.get("worst_ms")]
+    out = {"paths": paths, "counters": p1.get("counters") or {}, "startup": p1.get("startup") or {},
+           "events_total": p1.get("events_total"), "since_s": p1.get("since_s"),
+           "instrumentation_errors": p1.get("instrumentation_errors")}
+    total = p1.get("events_total") or 0
+    if total != _P1_EVENTS_SEEN["total"]:
+        _P1_EVENTS_SEEN["total"] = total
+        out["events"] = p1.get("events") or []
+    return out
+
+
 def sample(home: Path) -> Dict[str, Any]:
     st = cap.read_json(home / "status.json")
     auth = st.get("authority") if isinstance(st.get("authority"), dict) else {}
@@ -272,6 +298,7 @@ def sample(home: Path) -> Dict[str, Any]:
         "show": {k: show.get(k) for k in ("window_open", "requested_mode", "on_air_view", "verified") if k in show}
         or None,
         "ad_break": st.get("ad_shield_active"),
+        "p1": p1_compact(st.get("p1_timing")),
     }
 
 
@@ -396,6 +423,46 @@ def _p95(xs: List[float]) -> Optional[float]:
 
 # ------------------------------------------------------------------------------------------------ judging
 
+def timing_report(samples: List[Dict[str, Any]], info) -> None:
+    """The P1 revision's timing: the start-up timeline, every media path's lifetime totals and their change over
+    the monitored interval, the scheduler's late wake-ups, and the notable events (stalls, catch-ups, resyncs,
+    clock-mode changes, discards). Reported, never judged: the criteria above judge the outcomes."""
+    runs = []
+    for run in encoder_runs(samples):
+        with_p1 = [s for s in run if isinstance(s.get("p1"), dict)]
+        if not with_p1:
+            continue
+        first, last = with_p1[0]["p1"], with_p1[-1]["p1"]
+        window = {}
+        for name, now in (last.get("paths") or {}).items():
+            was = (first.get("paths") or {}).get(name) or [0, 0, 0, None]
+            window[name] = {"count": (now[0] or 0) - (was[0] or 0), "over_100ms": (now[1] or 0) - (was[1] or 0),
+                            "over_250ms": (now[2] or 0) - (was[2] or 0)}
+        events, seen = [], set()
+        for s in with_p1:
+            for ev in s["p1"].get("events") or []:
+                key = (ev.get("t"), ev.get("kind"))
+                if key not in seen:
+                    seen.add(key)
+                    events.append(ev)
+        runs.append({
+            "since": run[0].get("since"),
+            "startup_s": last.get("startup"),
+            "lifetime_paths": {k: {"count": v[0], "over_100ms": v[1], "over_250ms": v[2], "worst_ms": v[3]}
+                               for k, v in (last.get("paths") or {}).items()},
+            "monitored_paths": window,
+            "events_total": last.get("events_total"), "events": events[:120],
+            "instrumentation_errors": last.get("instrumentation_errors"),
+        })
+    if not runs:
+        info("timing", "p1_timing", "not reported by this version", "the P1 revision reports it")
+        return
+    info("timing", "p1_timing", runs,
+         "per encoder run: start-up timeline (seconds after the stream object was created), each media path's "
+         "lifetime count / >100 ms / >250 ms / worst, the same counts over the monitored interval, and events. "
+         "A stall before monitoring shows in the lifetime and the events, not in the interval")
+
+
 def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[Dict[str, Any]],
           system: List[Dict[str, Any]], hours: float, kind: str = "endurance",
           expect_commit: Optional[str] = None, commit: Optional[str] = None,
@@ -477,6 +544,17 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
         {"worst_spread_ms": max(spreads) if spreads else None, "encoder_runs": len(spreads), "runs": offset_runs},
         f"sound and picture written in step: spread <= {MAX_AV_OFFSET_DRIFT_MS:.0f} ms per encoder run "
         "(spread, with first, last and trend reported)")
+    # Dec 12: a constant 0.4 s lead passed the spread test above. The level is now bounded too, at every
+    # monitored live sample. Both are writer offsets (what the program wrote into the encoder's two pipes):
+    # neither shows what a viewer hears and sees; the encoded sync probe (av_sync_probe) measures that.
+    levels = [o for o in (_num(s.get("audio_health"), "av_writer_offset_ms") for s in live) if o is not None]
+    worst_level = max(levels, key=abs) if levels else None
+    outside = [o for o in levels if abs(o) > MAX_AV_OFFSET_LEVEL_MS]
+    put("pacing", "av_offset_level", (not outside) if levels else None,
+        {"worst_ms": worst_level, "samples": len(levels), "samples_outside": len(outside)} if levels
+        else "not reported by this version",
+        f"every monitored sample's writer offset within +/-{MAX_AV_OFFSET_LEVEL_MS:.0f} ms "
+        "(writer offset only: the encoded A/V sync is measured separately with av_sync_probe)")
 
     # ---- audio (repaired) --------------------------------------------------------------------------
     ah_pairs = [(a, b) for a, b in pairs(samples) if delta(a, b, "audio_health", "samples_written") is not None]
@@ -532,7 +610,19 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
     resync = sum(delta(a, b, "audio_health", "mixer_resyncs") or 0 for a, b in ah_pairs)
     put("audio", "mixer_resyncs", (resync == 0) if ah_pairs else None,
         int(resync) if ah_pairs else "not reported by this version",
-        "0 during monitoring (each skips 250 ms or more of sound)")
+        "0 during monitoring (each drops sound time: a stall over 0.25 s in 5e74895, over 1 s in the P1 revision)")
+    # P1 revision: why microphone chunks were discarded or withheld, over the monitored interval.
+    cause_keys = ("mic_dropped_after_open", "mic_dropped_mixer_late", "mic_dropped_steady", "mic_reader_opens",
+                  "mic_withheld_revoked", "mic_withheld_source", "mic_withheld_view", "mixer_catchups")
+    if ah_pairs and any(isinstance((b.get("audio_health") or {}).get("mic_dropped_steady"), (int, float))
+                        for _, b in ah_pairs):
+        info("audio", "mic_discard_causes",
+             {k: int(sum(delta(a, b, "audio_health", k) or 0 for a, b in ah_pairs)) for k in cause_keys},
+             "discards by cause (within 2 s of the reader opening / the mixer late / neither) and chunks withheld "
+             "because room audio was revoked, the source changed or the view changed: withheld audio is a "
+             "privacy refusal, not a discard, and is not counted in mic_drops")
+    else:
+        info("audio", "mic_discard_causes", "not reported by this version", "the P1 revision reports the causes")
     info("audio", "audio_counters_before_monitoring", before or "not reported by this version",
          "absolute counters at each encoder run's first sample: start-up events the interval criteria cannot "
          "see; any non-zero value needs an explanation before acceptance")
@@ -616,6 +706,9 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
     if ring_missing:
         info("picture", "ring_overwritten", ring_missing,
              "segments the 12-hour ring overwrote before analyse-ring reached them (not measured)")
+
+    # ---- start-up and media-path timing (P1 revision) ------------------------------------------------
+    timing_report(samples, info)
 
     # ---- watchdog (unresolved) ---------------------------------------------------------------------
     put("watchdog", "watchdog_stalls", not journal["watchdog"],

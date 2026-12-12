@@ -16,9 +16,11 @@ permissions:
 jobs:
   unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the hotfix bundles need ab97b31, the deployed revision, in the history
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -39,3 +41,8 @@ jobs:
         run: python tools/ci/run_tests.py
       - name: Deterministic synthetic simulation
         run: python -m stage_director.simulate
+      - name: P1 revision candidate, its own suite (the exact commit in docs/hotfix/p1r, offline)
+        run: |
+          git fetch -q docs/hotfix/p1r/p1r-revision.bundle "refs/heads/p1r-revision:refs/heads/p1r-revision"
+          git worktree add -q --detach "$RUNNER_TEMP/p1r" p1r-revision
+          cd "$RUNNER_TEMP/p1r" && git log --format='%h %s' -4 && python tools/ci/run_tests.py

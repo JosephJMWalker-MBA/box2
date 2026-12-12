@@ -414,6 +414,59 @@ class EnduranceJudgeTests(unittest.TestCase):
         self.assertEqual((run["first_ms"], run["spread_ms"]), (-500.0, 350.0))
         self.assertLess(abs(run["trend_ms_per_min"]), 1.0)                 # a spread, not a drift
 
+    def test_a_constant_lead_fails_the_level_bound_although_its_spread_passes(self):
+        # Dec 11: the writer offset sat at -400 ms for 20 minutes with almost no spread. The spread criterion
+        # alone passes that; the +/-150 ms level bound (approved Dec 12) does not.
+        samples = fixed_samples(hours=0.5)
+        for i, x in enumerate(samples):
+            x["audio_health"]["av_writer_offset_ms"] = -400 + (10 if i % 2 else 0)
+        crit = mon.judge(samples, [], RING, fixed_system(hours=0.5), 0.5)["criteria"]
+        self.assertEqual(crit["av_offset_drift"]["result"], "PASS")
+        self.assertEqual(crit["av_offset_level"]["result"], "FAIL")
+        self.assertEqual(crit["av_offset_level"]["value"]["worst_ms"], -400)
+        self.assertIn("av_sync_probe", crit["av_offset_level"]["required"])
+
+    def test_one_sample_past_the_level_bound_fails(self):
+        samples = fixed_samples(hours=0.5)
+        samples[40]["audio_health"]["av_writer_offset_ms"] = 151
+        crit = mon.judge(samples, [], RING, fixed_system(hours=0.5), 0.5)["criteria"]
+        self.assertEqual(crit["av_offset_level"]["result"], "FAIL")
+        self.assertEqual(crit["av_offset_level"]["value"]["samples_outside"], 1)
+        samples[40]["audio_health"]["av_writer_offset_ms"] = 150
+        crit = mon.judge(samples, [], RING, fixed_system(hours=0.5), 0.5)["criteria"]
+        self.assertEqual(crit["av_offset_level"]["result"], "PASS")
+
+    def test_the_revision_timing_shows_a_stall_before_monitoring_beside_the_interval(self):
+        samples = fixed_samples(hours=0.25)
+        stall_event = {"t": 1.9, "kind": "audio_write_stall", "waited_s": 0.606}
+        for i, x in enumerate(samples):
+            x["p1"] = {"paths": {"audio_write": [1000 + 20 * i, 1, 1, 606.0], "render": [500 + 10 * i, 0, 0, 90.0]},
+                       "counters": {}, "startup": {"stream_init": 0.0, "mixer_first_write_done": 0.05,
+                                                   "encoder_spawned": 0.21, "first_video_write_done": 0.9},
+                       "events_total": 1, "since_s": 300.0 + 10 * i, "instrumentation_errors": 0}
+            if i == 0:
+                x["p1"]["events"] = [stall_event]
+        res = mon.judge(samples, [], RING, fixed_system(hours=0.25), 0.25)
+        t = res["criteria"]["p1_timing"]
+        self.assertEqual(t["result"], "INFO")
+        run = t["value"][0]
+        self.assertEqual(run["lifetime_paths"]["audio_write"]["over_250ms"], 1)
+        self.assertEqual(run["monitored_paths"]["audio_write"]["over_250ms"], 0)
+        self.assertEqual(run["events"], [stall_event])
+        self.assertEqual(run["startup_s"]["encoder_spawned"], 0.21)
+        self.assertEqual(res["sections"]["timing"]["verdict"], "INFO")
+
+    def test_compact_timing_carries_events_only_when_new_ones_arrive(self):
+        mon._P1_EVENTS_SEEN["total"] = 0
+        full = {"paths": {"audio_write": {"n": 5, "total_s": 0.1, "worst_ms": 30.0,
+                                          "over_ms": {"50": 0, "100": 0, "250": 0, "1000": 0}}},
+                "events_total": 2, "events": [{"t": 0.1, "kind": "a"}, {"t": 0.2, "kind": "b"}], "startup": {}}
+        first = mon.p1_compact(full)
+        self.assertEqual(first["paths"]["audio_write"], [5, 0, 0, 30.0])
+        self.assertEqual(len(first["events"]), 2)
+        self.assertNotIn("events", mon.p1_compact(full))
+        self.assertIsNone(mon.p1_compact(None))
+
     def test_the_december_speed_fails(self):
         # 0.985 of real time: about 270 s behind after five hours.
         res = mon.judge(strip_counters(fixed_samples(speed=0.985)), [], RING, SYSTEM, 5.0)

@@ -176,6 +176,35 @@ class Tally:
         return self.speed_media / self.speed_wall if self.speed_wall else None
 
 
+MIC_KEYS = ("mic_chunks_dropped", "mic_underruns", "mic_reader_opens", "mic_dropped_after_open",
+            "mic_dropped_mixer_late", "mic_dropped_steady", "mic_withheld_revoked", "mic_withheld_source",
+            "mic_withheld_view")
+
+
+def mic_timeline(samples):
+    """Every monitored interval in which the microphone queue discarded or ran dry, with what the broadcast was
+    doing (mode / view / performer framed / room audio), and the room-audio grants (the reader opens then).
+    The P1 revision adds the discard causes; for older code only the totals are known."""
+    events, grants = [], []
+    for run in runs(samples).values():
+        for a, b in zip(run, run[1:]):
+            ra = (a.get("authorities") or {}).get("room_audio")
+            rb = (b.get("authorities") or {}).get("room_audio")
+            if rb and not ra:
+                grants.append(b.get("t"))
+            d = {}
+            for k in MIC_KEYS:
+                va, vb = counter(a, k, "audio_health"), counter(b, k, "audio_health")
+                if va is not None and vb is not None and vb > va:
+                    d[k] = vb - va
+            if d.get("mic_chunks_dropped") or d.get("mic_underruns"):
+                events.append({"t": b.get("t"), "from": f"{a.get('mode')}/{a.get('view')}",
+                               "to": f"{b.get('mode')}/{b.get('view')}",
+                               "framed": bool(a.get("framed") and b.get("framed")),
+                               "room_audio": (ra, rb), **d})
+    return events, grants
+
+
 def by_view(samples):
     out = {}
     for _a, b, wall, d in pairs(samples):
@@ -197,6 +226,11 @@ def by_minute(samples, system):
 def med(rows, key):
     vals = [r[key] for r in rows if isinstance(r.get(key), (int, float))]
     return statistics.median(vals) if vals else None
+
+
+def time_utc(t):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M:%S") if isinstance(t, (int, float)) else "?"
 
 
 def fmt(v, digits=1):
@@ -253,6 +287,29 @@ def report(folder):
         vals = [r[key] for r in system if isinstance(r.get(key), (int, float))]
         lines.append(f"  {key:16s} median {fmt(med(system, key), 2)}  min {fmt(min(vals, default=None), 2)}"
                      f"  max {fmt(max(vals, default=None), 2)}")
+    events, grants = mic_timeline(samples)
+    dropped = sum(e.get("mic_chunks_dropped", 0) for e in events)
+    near = sum(e.get("mic_chunks_dropped", 0) for e in events
+               if any(isinstance(g, (int, float)) and isinstance(e.get("t"), (int, float)) and 0 <= e["t"] - g <= 30
+                      for g in grants))
+    lines += ["", "Microphone discards and underruns by monitored interval (UTC; mode/view; framed; room audio):",
+              f"  discards {dropped:.0f}, of which {near:.0f} within 30 s after room audio was granted (the reader "
+              f"opens then); room-audio grants seen: {len(grants)}"]
+    for e in events[:80]:
+        utc = time_utc(e.get("t"))
+        extra = ", ".join(f"{k} +{v:.0f}" for k, v in e.items() if k in MIC_KEYS)
+        lines.append(f"  {utc}  {e['from']} -> {e['to']}  framed {'yes' if e['framed'] else 'no'}  "
+                     f"room audio {e['room_audio'][0]}->{e['room_audio'][1]}  {extra}")
+    if not events:
+        lines.append("  none")
+    p1 = [s.get("p1") for s in samples if isinstance(s.get("p1"), dict)]
+    if p1:
+        last = p1[-1]
+        lines += ["", "P1 revision timing at the last sample (lifetime: since the stream object was created):",
+                  "  start-up (s): " + json.dumps(last.get("startup") or {}),
+                  "  paths [count, >100 ms, >250 ms, worst ms]: " + json.dumps(last.get("paths") or {}),
+                  f"  notable events: {last.get('events_total')}; instrumentation errors: "
+                  f"{last.get('instrumentation_errors')}"]
     lines += ["", "By minute (monitor clock):",
               "  min  pictures/s  sent/s  over-slot %  resets  speed  views                 box2 CPU  FFmpeg CPU  clock  A/V ms"]
     for k, t in sorted(by_minute(samples, system).items()):

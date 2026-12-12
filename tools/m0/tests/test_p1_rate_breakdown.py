@@ -54,6 +54,30 @@ class RateBreakdownTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_discards_are_listed_with_the_room_audio_grant_they_follow(self):
+        # Dec 11 smoke: 57 discards during monitoring, none during sets. The timeline shows where they fell;
+        # a burst right after room audio is granted (the reader opens) is told apart from steady losses.
+        samples = []
+        for i in range(12):
+            granted = i >= 4
+            samples.append({"state": "live", "since": "run1", "mono": 1000.0 + 5 * i, "t": 1.8e9 + 5 * i,
+                            "mode": "public_rehearsal" if granted else "standby",
+                            "view": "stage" if granted else "privacy", "framed": i >= 8,
+                            "authorities": {"room_audio": granted},
+                            "frame_clock": {"rendered": 25 * i, "repeated": 25 * i, "overruns": 0, "resets": 0},
+                            "audio_health": {"mic_chunks_dropped": 0 if i < 5 else 57, "mic_underruns": 0,
+                                             "write_stalls": 0, "mixer_resyncs": 0, "av_writer_offset_ms": 0}})
+        (self.dir / "samples.jsonl").write_text("\n".join(json.dumps(x) for x in samples) + "\n")
+        (self.dir / "system.jsonl").write_text("")
+        text, code = rb.report(self.dir)
+        self.assertEqual(code, 0)
+        self.assertIn("discards 57, of which 57 within 30 s after room audio was granted", text)
+        self.assertIn("public_rehearsal/stage -> public_rehearsal/stage  framed no", text)
+        events, grants = rb.mic_timeline(samples)
+        self.assertEqual(len(grants), 1)
+        self.assertEqual(events[0]["mic_chunks_dropped"], 57)
+        self.assertFalse(events[0]["framed"])
+
     def snapshot(self):
         return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.dir.iterdir()}
 

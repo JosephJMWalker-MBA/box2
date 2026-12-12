@@ -505,7 +505,7 @@ The report has separate sections. Keep them apart when you read it:
 
 | Section | Problem | What it means |
 |---|---|---|
-| Frame pacing | slow-motion broadcast | **repaired by the hotfix**: every minute ≥ 0.99 of real time; ≤ 5 s behind over the night; no stall over 1 s; A/V writer offset steady |
+| Frame pacing | slow-motion broadcast | **repaired by the hotfix**: every minute ≥ 0.99 of real time; ≤ 5 s behind over the night; no stall over 1 s; A/V writer offset steady (spread ≤ 100 ms) and within ±150 ms (level bound, added Dec 12) |
 | Microphone and audio | choppy speech | **repaired by the hotfix**. **During sets** (a performer framed), the production standard: 0 discarded microphone chunks, 0 underruns, 0 microphone interruptions. Each event is listed with its time. Over the whole night: discards and underruns ≤ 0.1 %; no mixer resync; no digital-silence holes in the recording |
 | Picture | repeats hiding a slow picture | repeats ≤ 5 % of frames; **every minute** ≥ 80 % new pictures; the recording's camera area checked for repeats and freezes of 1 s or more. Those are REVIEW: look at the segment, because a still, denoised stage can read as repeated |
 | 20-second watchdog | `no new video for 20 s` restarts | **unresolved**. Each is listed with its cause. Zero in one night is the absence of a stall that night, not a repair |
