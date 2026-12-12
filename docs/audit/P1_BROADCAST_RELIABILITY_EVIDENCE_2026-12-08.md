@@ -492,17 +492,18 @@ Every number in this section is the owner's report from the Jetson. The run fold
 | Worst render time | 388.5 ms | — | — |
 | Watchdog, continuity, resources, device-side privacy | as reported | — | PASS |
 
-**What the hotfix did and did not do.** The broadcast stayed on the wall clock: 11,957 frames in about
-19.9 minutes is the nominal 10 per second. The renderer, however, finished only about half of its passes
-in time, and the frame clock filled the rest with repeats. The hotfix kept the timing; it did not make
-the renderer faster, and was never meant to.
+**What the hotfix did and did not do.** The renderer finished only about half of its passes in time, and
+the frame clock filled the rest with repeats. The hotfix was meant to keep the timing, not to make the
+renderer faster. *(Corrected in §13: an earlier version said "11,957 frames in about 19.9 minutes is the
+nominal 10 per second". The 19.9 minutes was worked out from the nominal rate, so the statement was
+circular. Whether the broadcast stayed on the wall clock is not established from the reported numbers.)*
 
 **The ~5 per second rate: what the code and the reported numbers settle** (read from `5e74895` and
 `ab97b31` with `git show`; nothing was run on the Jetson):
 
 | Candidate | Finding | Status |
 |---|---|---|
-| The measurement | "New pictures" is the renderer's own count of completed render-loop passes (`frame_clock.rendered`); repeats are `frame_clock.repeated`. 6,000 + 5,957 = 11,957 sent ≈ 10 per second, so the counts agree with each other. The counter does not count distinct camera images, so it can only overstate novelty | **Not the cause.** The rate is real |
+| The measurement | "New pictures" is the renderer's own count of completed render-loop passes (`frame_clock.rendered`); repeats are `frame_clock.repeated`. The monitor divides the change in this counter by its own clock between samples, so ~5 per second is a measured rate of passes. The counter does not count distinct camera images, so it can only overstate novelty. *(Corrected in §13: the earlier remark that 6,000 + 5,957 "agree" with 10 per second rested on an inferred run length, and agreement between counters says nothing about the cause.)* | **Not the cause.** The rate of passes is measured |
 | Scheduling (the frame clock) | It sleeps only when the loop is ahead, and writes repeats only when a whole slot is owed. It cannot lower the rate on its own. It does put each repeat's full-frame pipe write (2.7 MB at 720p) inside the same pass, and that write time is not measured separately | **Not excluded** as a contributor |
 | Camera ingress | `get_frame()` returns the latest picture without waiting. A slow camera gives stale pictures in each pass, not fewer passes. Indirect cost is possible: the decoding thread shares the process and the CPU. The camera's own rate is not published (`frame_seq` is not in `status.json`) | **Not the direct cause; indirect effect not measured** |
 | Renderer throughput | The loop averaged about 200 ms per pass (worst 388.5 ms) against a 100 ms slot. This is the immediate cause of the counter. Why the pass takes 200 ms is not established | **Immediate cause; underlying reason open** |
@@ -543,3 +544,125 @@ the renderer faster, and was never meant to.
 **State after Dec 11:** production `ab97b31`; hotfix `5e74895` unchanged in the repository; residual
 hazards H1–H4 unresolved; Issue #11 blocked. Renderer integration of any new work stays gated on P1
 acceptance.
+
+## 13. Review of 2026-12-12: feedback-loop question, correction, remaining work
+
+**Owner decisions (Dec 12):**
+- **Engine checkpoint accepted** (`486d649`, `51d6f36`, on the offline evidence). `ede0cbe` is preserved.
+- **The shared program clock gives the intended picture,** not proof of simultaneous presentation. The
+  physical Issue #18 sync criteria stay, and transport and display delay must be accounted for.
+- **The Apple TV is a replaceable display peripheral.** The adapter interface stays independent of
+  AirPlay. A native tvOS client is a longer-term option alongside direct image delivery and an iPad
+  client.
+- **P1 diagnosis comes first,** from the existing Dec 11 smoke-test evidence.
+- **The engine stays independent of P1 remediation.**
+- **Not authorized:** renderer integration, installation, network changes, restarts, and owner-run
+  physical tests on Dec 12.
+
+### 13a. Correction to §12 and the Issue #10 comment of Dec 11
+
+**The run length was inferred.** "11,957 frames in about 19.9 minutes" divided the frame count by the
+nominal 10 per second, so it could not show that the broadcast kept the nominal rate.
+
+**The microphone total can't be used as a clock either:**
+- 17,850 chunks of 50 ms is 14.9 minutes, but the monitor counts chunks only while room audio is on air.
+- The frame total covers every live minute.
+- So the two totals don't fix the run's length.
+
+**Counter agreement is not evidence of the cause.** When the loop is late, the frame clock adds repeats
+until the schedule is met. A total near the nominal rate is therefore partly built in.
+
+**What stands:** about 5 completed passes per second, measured by the monitor against its own clock.
+
+**Fix:** `p1_rate_breakdown.py` now prints the live time measured by the monitor, the frames actually
+sent per second, and FFmpeg's speed from its own output clock (`out_time`), which is an independent
+source.
+
+### 13b. Do repeat writes and encoder back-pressure feed each other?
+
+**What each pass does** (from the `5e74895` code; nothing run on the Jetson):
+1. render;
+2. `tobytes()`;
+3. one pipe write;
+4. `after_frame(render_s)` decides the repeats;
+5. the repeats are written straight away;
+6. sleep, only if ahead.
+
+**Write time is mostly invisible:**
+- `render_s` ends after the first write.
+- So `overruns` and `worst_render_ms` never include time spent in repeat writes.
+- No per-write time is recorded anywhere.
+
+**A simple model.** Say each write takes *W* seconds and each render takes *R*. While behind, the loop
+sends the nominal *N* frames per second, so it completes r = (1 − N·W) / R passes per second.
+- **What this means:** repeat writes take time away from rendering. *W* = 3 ms costs about 3 % of
+  passes, and *W* = 30 ms about 30 %.
+- **When it stays bounded:** each repeat moves the schedule one slot (100 ms). If a write takes less
+  than a slot, a repeat reduces lateness.
+- **When it becomes a loop:** only if *W* grows as repeats grow. If a write takes a slot or more, the
+  clock cannot catch up and resets after 1 s.
+
+**When would writes wait for the encoder?**
+- Production starts FFmpeg with two inputs and `-thread_queue_size 256` on the video pipe.
+- A separate input thread then queues up to 256 frames, about 25 s at 10 per second.
+- So a write waits only for its copy through the pipe, unless the encoder is about 25 s behind.
+- Back-pressure would therefore show first as FFmpeg's speed below 1.0 and a growing media deficit.
+  Blocked writes and frame-clock resets would come much later.
+- **Not verified:** this follows FFmpeg's documented option. The Jetson's FFmpeg version is not in the
+  P1 run folder (`m0_capture.py` records it).
+
+**What FFmpeg is asked to do:**
+- While the loop is behind, FFmpeg receives the nominal number of frames, repeats included. That is
+  the same load as a healthy run.
+- On Dec 6, FFmpeg's own report shows `ab97b31` delivering 98.5 % of its nominal rate, so FFmpeg was
+  then also receiving about its nominal number of frames per second.
+- So repeats don't give FFmpeg more input than a healthy run at the same nominal rate, and FFmpeg's
+  input load alone doesn't explain the difference between Dec 6 and Dec 11. Whether the nominal rate or
+  the frame size differed between the two nights is open (§12). Contention for the CPU is still possible.
+
+**What the existing evidence can settle** (`p1_rate_breakdown.py`, read-only):
+
+| Question | Read | Supports back-pressure / a loop | Against |
+|---|---|---|---|
+| Did the encoder keep up? | FFmpeg speed (whole run, per view, per minute), resets | speed below 1.0, or resets | speed ≈ 1.0 and 0 resets |
+| Were frames delivered on schedule? | frames sent per second (monitor clock) | below nominal | ≈ nominal |
+| Is the time lost inside the timed part of the pass? | passes over a slot, as a % of passes | — | near 100 %: the render (or the first write) itself is slow |
+| Shared or view-specific cost? | rate per view | — | — |
+| CPU contention with FFmpeg? | FFmpeg CPU against the rate, per minute | they rise and fall together (correlation only) | no relation |
+
+**What these numbers cannot settle:**
+- **The split inside a pass.** If the passes over a slot are well below 100 % while passes average
+  about 200 ms, the time is going either into repeat writes or into a few very slow passes, and the
+  counters can't tell which.
+- **Ways to decide it** (each needs its own decision):
+  - **An offline bench:** replays the same write path against FFmpeg with the production options. On
+    x86 it shows whether the mechanism exists, not how big it is on the Jetson.
+  - **A diagnostic build:** times each render and each write. That is a production change: separate
+    approval, installed outside the show window.
+
+**The A/V offset (350 ms):**
+- `av_writer_offset_ms` compares the audio the mixer wrote with the frames the renderer wrote. Both are
+  writer-side counts, not what FFmpeg encoded.
+- A 350 ms spread can come from:
+  - frame-clock resets;
+  - mixer resyncs (each skips 250 ms or more);
+  - the mixer falling behind.
+- The tool prints resyncs, resets and the offset range. **Not established.**
+
+### 13c. Remaining work
+
+| # | Work | Who | Gate | Status |
+|---|---|---|---|---|
+| 1 | Run `p1_rate_breakdown.py` on `~/box2-p1-smoke-20261211T200701Z` and post the output to Issue #10 | owner, read-only | outside 8:30 PM–2:30 AM; not on Dec 12 | NOT RUN |
+| 2 | Read the Dec 11 `report.md` pacing lines (speed, media deficit, frame-clock resets, mixer resyncs) | owner, read-only | with #1 | NOT RUN |
+| 3 | Decide on the cause from #1–#2. If unsettled, choose the offline write-path bench or a diagnostic build | developer, then owner decision | after #1–#2 | NOT RUN |
+| 4 | A revised P1 fix, then CP0–CP9 again (CP8 on a show night, CP9 the morning after) | owner-run | owner approval; checkpoint procedure | NOT RUN |
+| 5 | Issue #14 automatic 9 PM show-start proof | owner-run, in CP8 | after #4 | NOT RUN |
+| 6 | Dec 7 Twitch VOD (H3: may expire around Dec 14), if not yet downloaded | owner | as soon as possible | UNKNOWN |
+| 7 | Engine: renderer integration (side-by-side, acknowledgements), commands and console buttons | developer | P1 acceptance, then separate approval | BLOCKED |
+| 8 | Stage display: choose an endpoint (direct image push bench test, iPad client, HDMI screen, native tvOS client in the longer term) | owner decision, then developer | network or console changes need approval | NOT RUN |
+| 9 | Physical sync criteria: stage-display sync, encoder composition sync, Twitch latency | owner-run rehearsal with test cards | after #7 and #8 | NOT RUN |
+| 10 | Voice cues (Issue #18 Phase 3) | developer | separate approval | NOT STARTED |
+| 11 | Issue #11 | — | P1 physical acceptance | BLOCKED |
+
+**Hazards H1–H4** remain unresolved, as in §11.
