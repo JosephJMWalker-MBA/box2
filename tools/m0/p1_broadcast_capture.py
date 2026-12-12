@@ -10,14 +10,19 @@ writes only into a new folder in your home directory.
     python3 p1_broadcast_capture.py analyse ~/Downloads/twitch-vod.mp4   # measure any recording
     python3 p1_broadcast_capture.py nvr-list                         # the NVR's recordings for the window
     python3 p1_broadcast_capture.py nvr-download --stream main       # copy them (outside show hours)
+    python3 p1_broadcast_capture.py --date 2026-12-11 --from 20:30 --to 23:00 --set-start 21:00 \
+        --gap 21:10:24-21:17:02 --gap 21:48:19-21:49:25             # also line up the records around gaps
 
 The capture folder ``~/box2-p1-evidence-<UTC>/`` holds:
 
 * ``shareable/`` (also packed as ``.tar.gz``): ``summary.md``, the stream-service journal for the window
   (redacted), the delivery measurements (``speed_probe.json``: encoded media seconds per wall second, from two
   readings of ``status.json`` a minute apart), status, signal-integrity and audit records for the window,
-  set timings (no names), an inventory and analysis of local recordings that overlap the window, system
-  load and temperatures, the delivery-related settings and the deployed file hashes;
+  set timings (no names), caption timing (start, end and word count, never the words), the session
+  ledger's sessions (ids, kinds, states and times only), an inventory and analysis of local recordings that
+  overlap the window, system load and temperatures, the delivery-related settings and the deployed file
+  hashes; with ``--gap`` also ``gaps.md``, which lines up tracking, framing, microphone, view and caption
+  records around each caption gap (see ``gap_correlate.py``);
 * ``private/`` (never packed; mode 700): with ``--copy-media`` copies of the ring segments, saved clips and
   session media that overlap the window; with ``--copy-private`` the live-caption lines for the window.
   Keep it on a private disk. Recordings and captions can contain a performer's material.
@@ -60,7 +65,7 @@ JOURNAL_PATTERNS = (
     "no new video", "restarting", "problem:", "ffmpeg:", "Slave muxer", "tee", "Authority:", "view transition",
     "streaming", "recovered", "reconnect", "Camera", "camera", "mic", "Mic", "FAIL-CLOSED", "STAGE_MIC",
     "Traceback", "Error", "error", "onstage set", "P2 shot", "optical", "rollover", "SHOW START", "Show start",
-    "4K", "ingest",
+    "4K", "ingest", "Stage Director",
 )
 STATUS_KEYS = ("state", "since", "updated", "restarts", "last_error", "operating_mode", "view", "frame", "fps",
                "bitrate", "out_time", "speed_60s", "frame_clock", "audio_health", "signal_integrity", "ptz",
@@ -73,6 +78,10 @@ CONFIG_KEYS = ("stream_mode", "output_width", "output_height", "output_fps", "bi
 AUDIT_KEYS = {"ts_utc", "ts_local", "event", "mode", "reason", "previous", "previous_reason", "view", "command",
               "origin", "kind", "state", "verified", "problems", "latency_s", "changes"}
 SET_KEYS = ("type", "start_epoch", "end_epoch", "duration_s")
+# The session ledger: never titles, notes, subjects, consent references or who authorized it.
+SESSION_COLUMNS = ("id", "kind", "state", "privacy", "origin", "created_epoch", "started_epoch", "ended_epoch",
+                   "planned_end_epoch", "end_reason", "interrupted", "transcript_state")
+CAPTION_GAP_S = 20.0
 MEDIA_EXTS = (".ts", ".mp4", ".flv", ".mkv", ".m4a", ".wav")
 DROPOUT_DBFS = -75.0      # digital silence: what a mixer underrun or a lost audio packet leaves
 PRESENT_DBFS = -50.0      # audio around a dropout (a real room never sits below this for long)
@@ -464,7 +473,9 @@ class Capture:
         self.facts["speed_now"] = probe.get("speed")
         self.write("speed_probe.json", probe)
 
-    def jsonl_window(self, path: Path, keys=None, ts_keys=("epoch", "ts", "ts_epoch", "start_epoch")):
+    # The deployed integrity log stamps each record with ``timestamp_epoch``.
+    def jsonl_window(self, path: Path, keys=None,
+                     ts_keys=("timestamp_epoch", "epoch", "ts", "ts_epoch", "start_epoch"), end_key=None):
         out = []
         if not path.exists():
             return None
@@ -482,7 +493,12 @@ class Capture:
                         ts = datetime.fromisoformat(e["ts_utc"].replace("Z", "+00:00")).timestamp()
                     except ValueError:
                         ts = None
-                if not self.in_window(ts):
+                end_ts = e.get(end_key) if end_key else None
+                if isinstance(end_ts, (int, float)) and ts is not None:
+                    # an interval (a set) belongs to the window if it overlaps it
+                    if end_ts < self.start.timestamp() or ts > self.end.timestamp():
+                        continue
+                elif not self.in_window(ts):
                     continue
                 out.append({k: v for k, v in e.items() if k in keys} if keys else e)
         return out
@@ -509,17 +525,80 @@ class Capture:
         if audit is not None:
             self.write_lines("audit_window.jsonl", audit)
             self.facts["audit_events"] = len(audit)
-        sets = self.jsonl_window(self.clips / "sets.jsonl", keys=set(SET_KEYS))
+        sets = self.jsonl_window(self.clips / "sets.jsonl", keys=set(SET_KEYS), end_key="end_epoch")
         if sets is not None:
             self.write("sets_window.json", sets)
             self.facts["sets_in_window"] = [{"start": datetime.fromtimestamp(s["start_epoch"], _zone()).strftime("%H:%M:%S"),
                                              "duration_s": s.get("duration_s")} for s in sets if "start_epoch" in s]
         caps = self.jsonl_window(self.clips / "captions.jsonl", ts_keys=("start_epoch", "end_epoch", "epoch", "ts"))
         self.facts["caption_lines_in_window"] = None if caps is None else len(caps)
+        if caps is not None:
+            timing = sorted(({"start_epoch": c.get("start_epoch"), "end_epoch": c.get("end_epoch"),
+                              "words": len(str(c.get("text") or "").split())} for c in caps
+                             if isinstance(c.get("start_epoch"), (int, float))), key=lambda c: c["start_epoch"])
+            self.write_lines("caption_timing_window.jsonl", timing)
+            gaps = []
+            for prev, nxt in zip(timing, timing[1:]):
+                gap = float(nxt["start_epoch"]) - float(prev.get("end_epoch") or prev["start_epoch"])
+                if gap >= CAPTION_GAP_S:
+                    gaps.append({"from": datetime.fromtimestamp(float(prev.get("end_epoch") or prev["start_epoch"]),
+                                                                _zone()).strftime("%H:%M:%S"),
+                                 "to": datetime.fromtimestamp(float(nxt["start_epoch"]), _zone()).strftime("%H:%M:%S"),
+                                 "s": round(gap, 1)})
+            self.facts["caption_gaps_over_20s"] = gaps
         if caps and self.args.copy_private:
             p = self.private / "captions_window.jsonl"
             p.write_text("\n".join(json.dumps(c) for c in caps) + "\n")
             os.chmod(p, 0o600)
+
+    def sessions(self) -> None:
+        """The session ledger, read from a private copy (SQLite never opens the live file), ids and states only."""
+        import sqlite3
+        sess_dir = Path((self.cfg.get("sessions") or {}).get("dir") or (self.clips.parent / "box2-sessions"))
+        db = sess_dir.expanduser() / "sessions.db"
+        if not db.exists():
+            self.facts["sessions"] = f"no ledger at {db.name}"
+            return
+        tmp = self.private / ".ledger-copy"
+        tmp.mkdir(mode=0o700)
+        try:
+            for suffix in ("", "-wal"):
+                src = Path(str(db) + suffix)
+                if src.exists():
+                    shutil.copyfile(src, tmp / ("sessions.db" + suffix))
+            con = sqlite3.connect(f"file:{tmp / 'sessions.db'}?mode=ro", uri=True)
+            try:
+                have = {r[1] for r in con.execute("PRAGMA table_info(sessions)")}
+                cols = [c for c in SESSION_COLUMNS if c in have]
+                since = self.start.timestamp() - 48 * 3600
+                rows = con.execute(f"SELECT {', '.join(cols)} FROM sessions WHERE created_epoch >= ? "
+                                   "ORDER BY created_epoch", (since,)).fetchall()
+                total = con.execute("SELECT kind, state, COUNT(*) FROM sessions GROUP BY kind, state").fetchall()
+            finally:
+                con.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        recent = [dict(zip(cols, r)) for r in rows]
+        for r in recent:
+            for k in ("created_epoch", "started_epoch", "ended_epoch", "planned_end_epoch"):
+                if isinstance(r.get(k), (int, float)):
+                    r[k.replace("_epoch", "_local")] = datetime.fromtimestamp(r[k], _zone()).isoformat(timespec="seconds")
+        self.write("sessions_recent.json", {"since_hours_before_window": 48, "sessions": recent,
+                                            "all_time_by_kind_and_state": [list(t) for t in total]})
+        self.facts["sessions"] = {"created_since_48h_before_window": len(recent),
+                                  "public_in_window": sum(1 for r in recent if "public" in str(r.get("kind"))
+                                                          and self.in_window(r.get("created_epoch")))}
+
+    def gaps(self) -> None:
+        if not getattr(self.args, "gap", None):
+            return
+        import gap_correlate
+        data = gap_correlate.load_folder(self.share)
+        day = datetime.strptime(self.args.date, "%Y-%m-%d").date()
+        results = [gap_correlate.correlate(data, *gap_correlate.parse_gap(g, day)) for g in self.args.gap]
+        self.write("gaps.md", gap_correlate.render(results, data["have"]))
+        self.write("gaps.json", results)
+        self.facts["gap_verdicts"] = {r["gap"]: r["verdict"] for r in results}
 
     def media(self) -> None:
         found: List[Dict[str, Any]] = []
@@ -610,6 +689,9 @@ class Capture:
             f"- Local media files written in or after the window: {f.get('media_files_in_window')}"
             " (`media_in_window.json`)",
             f"- Caption lines in the window: {f.get('caption_lines_in_window')} (text kept only in private/)",
+            f"- Caption gaps of 20 s or more: {json.dumps(f.get('caption_gaps_over_20s'))}",
+            f"- Session ledger: {json.dumps(f.get('sessions'))} (`sessions_recent.json`)",
+            f"- Caption gaps lined up with the records (`gaps.md`): {json.dumps(f.get('gap_verdicts'))}",
             "",
             "## How to read it",
             "",
@@ -632,8 +714,8 @@ class Capture:
         self.share.mkdir()
         self.private.mkdir()
         os.chmod(self.private, 0o700)
-        for step in (self.journal, self.status_and_speed, self.records, self.media, self.system,
-                     self.config_and_hashes):
+        for step in (self.journal, self.status_and_speed, self.records, self.sessions, self.gaps, self.media,
+                     self.system, self.config_and_hashes):
             try:
                 step()
             except Exception as exc:  # report the failure, keep the rest
@@ -743,6 +825,8 @@ def main(argv=None) -> int:
     ap.add_argument("--low-impact", action="store_true",
                     help="analyse: one FFmpeg thread at the lowest priority (always on for capture)")
     ap.add_argument("--nvr-ip", default="")
+    ap.add_argument("--gap", action="append", default=[],
+                    help="a caption gap HH:MM:SS-HH:MM:SS (local); repeat; adds gaps.md")
     args = ap.parse_args(argv)
     if args.command == "capture" or args.low_impact:
         low_impact()  # on the Jetson the broadcast is running: one thread, lowest priority

@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -167,10 +168,12 @@ class CaptureTests(unittest.TestCase):
         (self.home / "status.json").write_text(json.dumps({
             "state": "live", "since": "2026-12-07 20:59:58", "fps": 29.5, "out_time": "00:47:00.000000",
             "nvr_ip": "192.168.1.20", "last_error": f"rtmp://live.twitch.tv/app/{SECRET_KEY} timed out"}))
-        integrity = [{"epoch": et_epoch(21, 50), "status_code": "AUTHORIZED", "av_drift_ms": 150,
-                      "source": "rtsp://admin:pw@192.168.1.20/x"},
-                     {"epoch": et_epoch(21, 51), "status_code": "AUTHORIZED", "av_drift_ms": 0},
-                     {"epoch": et_epoch(20, 0), "status_code": "AUTHORIZED", "av_drift_ms": 150}]  # outside
+        # The deployed integrity log (IntegritySnapshot.to_dict at ab97b31) stamps records with
+        # ``timestamp_epoch``; an earlier fixture used "epoch", which hid that the capture read none of them.
+        integrity = [{"timestamp_epoch": et_epoch(21, 50), "status_code": "HEALTHY", "av_drift_ms": 150,
+                      "camera_source_id": "rtsp://admin:pw@192.168.1.20/x"},
+                     {"timestamp_epoch": et_epoch(21, 51), "status_code": "HEALTHY", "av_drift_ms": 0},
+                     {"timestamp_epoch": et_epoch(20, 0), "status_code": "HEALTHY", "av_drift_ms": 150}]  # outside
         (self.clips / "integrity.jsonl").write_text("".join(json.dumps(e) + "\n" for e in integrity))
         (self.home / "audit.jsonl").write_text(json.dumps({
             "ts_utc": "2026-12-08T02:46:00+00:00", "event": "set_started", "subject": "Jane Performer",
@@ -178,33 +181,53 @@ class CaptureTests(unittest.TestCase):
         (self.clips / "sets.jsonl").write_text(json.dumps({
             "type": "set", "start_epoch": et_epoch(21, 46), "end_epoch": et_epoch(21, 56), "duration_s": 600,
             "performer": "Jane Performer"}) + "\n")
-        (self.clips / "captions.jsonl").write_text(json.dumps({
-            "start_epoch": et_epoch(21, 47), "end_epoch": et_epoch(21, 47, 3), "text": CAPTION_TEXT}) + "\n")
+        (self.clips / "captions.jsonl").write_text("".join(json.dumps(c) + "\n" for c in (
+            {"start_epoch": et_epoch(21, 47), "end_epoch": et_epoch(21, 47, 3), "text": CAPTION_TEXT},
+            {"start_epoch": et_epoch(21, 48), "end_epoch": et_epoch(21, 48, 2), "text": CAPTION_TEXT})))
+        # A set that started before the window and overlaps it, and the session ledger (WAL, like production).
+        with (self.clips / "sets.jsonl").open("a") as fh:
+            fh.write(json.dumps({"type": "auto_set", "start_epoch": et_epoch(21, 20), "end_epoch": et_epoch(21, 35),
+                                 "duration_s": 900}) + "\n")
+        self.sessions_dir = self.tmp / "box2-sessions"
+        self.sessions_dir.mkdir()
+        con = sqlite3.connect(self.sessions_dir / "sessions.db")
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE sessions (id TEXT, kind TEXT, state TEXT, privacy TEXT, title TEXT, notes TEXT, "
+                    "subject TEXT, consent_ref TEXT, authorized_by TEXT, origin TEXT, created_epoch REAL, "
+                    "started_epoch REAL, ended_epoch REAL, planned_end_epoch REAL, end_reason TEXT, "
+                    "interrupted INTEGER, transcript_state TEXT)")
+        con.execute("INSERT INTO sessions VALUES ('prv-1', 'private_rehearsal', 'finished', 'private', "
+                    "'Jane Performer title', 'notes about jane@example.org', 'Jane Performer', 'consent-77', "
+                    "'Jane Performer', 'cli', ?, ?, ?, NULL, 'time up', 0, 'done')",
+                    (et_epoch(15, 10), et_epoch(15, 10), et_epoch(15, 25)))
+        con.commit()
+        con.close()
         seg = self.clips / "ring" / "seg_000100.ts"
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=2", "-f", "lavfi",
                "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
                "-f", "mpegts", str(seg))
         os.utime(seg, (et_epoch(21, 52), et_epoch(21, 52)))
-        self.before = (tree_digest(self.home), tree_digest(self.clips))
+        self.before = (tree_digest(self.home), tree_digest(self.clips), tree_digest(self.sessions_dir))
 
     def run_capture(self, **kw):
         args = argparse.Namespace(date="2026-12-07", from_="21:30", to="23:30", set_start="21:46",
                                   box2_home=str(self.home), clips="", out=str(self.tmp / "evidence"),
                                   speed_probe_s=0.0, copy_media=False, copy_private=False, analyse_media=True,
-                                  max_media=10)
+                                  max_media=10, gap=[])
         for k, v in kw.items():
             setattr(args, k, v)
         return cap.Capture(args).run()
 
     def test_read_only_redacted_and_measures_the_window(self):
         archive = self.run_capture(copy_media=True, copy_private=True)
-        self.assertEqual((tree_digest(self.home), tree_digest(self.clips)), self.before)  # nothing changed
+        self.assertEqual((tree_digest(self.home), tree_digest(self.clips), tree_digest(self.sessions_dir)),
+                         self.before)  # nothing changed, the session ledger included
         with tarfile.open(archive) as tar:
             names = tar.getnames()
             blob = "\n".join(tar.extractfile(m).read().decode(errors="replace") for m in tar.getmembers()
                              if m.isfile())
         for secret in (SECRET_KEY, NVR_PASS, "192.168.1.20", "Jane Performer", "jane@example.org", CAPTION_TEXT,
-                       "rtsp://admin"):
+                       "rtsp://admin", "consent-77", "notes about"):
             self.assertNotIn(secret, blob)
         self.assertFalse(any("private" in n for n in names), names)  # private material is never packed
         share = self.tmp / "evidence" / "shareable"
@@ -213,7 +236,17 @@ class CaptureTests(unittest.TestCase):
         facts = json.loads((share / "facts.json").read_text())
         self.assertEqual(facts["integrity"]["records"], 2)
         self.assertEqual(facts["integrity"]["mic_queue_full_fraction"], 0.5)
-        self.assertEqual(facts["caption_lines_in_window"], 1)
+        self.assertEqual(facts["caption_lines_in_window"], 2)
+        timing = [json.loads(x) for x in (share / "caption_timing_window.jsonl").read_text().splitlines()]
+        self.assertEqual([t["words"] for t in timing], [9, 9])  # word counts, never the words
+        self.assertEqual(facts["caption_gaps_over_20s"], [{"from": "21:47:03", "to": "21:48:00", "s": 57.0}])
+        sets = json.loads((share / "sets_window.json").read_text())
+        self.assertEqual(len(sets), 2)  # the set that began before the window and overlaps it is kept
+        ledger = json.loads((share / "sessions_recent.json").read_text())
+        self.assertEqual([s["id"] for s in ledger["sessions"]], ["prv-1"])
+        self.assertNotIn("title", ledger["sessions"][0])
+        self.assertEqual(facts["sessions"], {"created_since_48h_before_window": 1, "public_in_window": 0})
+        self.assertEqual(list((self.tmp / "evidence" / "private").glob(".ledger-copy*")), [])  # copy removed
         media = json.loads((share / "media_in_window.json").read_text())
         self.assertEqual([m["name"] for m in media], ["seg_000100.ts"])
         self.assertEqual(media[0]["audio"]["dropouts"], 0)
@@ -221,6 +254,21 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(oct(private.stat().st_mode & 0o777), "0o700")
         self.assertIn(CAPTION_TEXT, (private / "captions_window.jsonl").read_text())
         self.assertTrue((private / "media" / "ring" / "seg_000100.ts").exists())
+
+    def test_gap_correlation_from_the_capture(self):
+        journal = "\n".join([
+            "2026-12-07T21:44:00-0500 jetson python3[9]: Stage Director state: tracking, action: track_face, candidates: 1",
+            "2026-12-07T21:47:10-0500 jetson python3[9]: Stage Director state: lost, action: hold_wide, candidates: 0",
+        ])
+        with mock.patch.object(cap, "run_readonly", side_effect=lambda cmd, **kw:
+                               journal if cmd[0] == "journalctl" and "box2-stream.service" in cmd else ""):
+            self.run_capture(gap=["21:47:03-21:48:00"])
+        share = self.tmp / "evidence" / "shareable"
+        self.assertIn("Stage Director state: lost", (share / "journal_events.txt").read_text())
+        gaps = json.loads((share / "gaps.json").read_text())
+        self.assertEqual(gaps[0]["tracker"]["states_seen"], ["lost", "tracking"])
+        # "HH:MM:SS-HH:MM:SS" looks like a MAC address to the redactor, so the report writes "to"
+        self.assertIn("## 21:47:03 to 21:48:00", (share / "gaps.md").read_text())
 
     def test_private_material_is_copied_only_on_request(self):
         self.run_capture()
