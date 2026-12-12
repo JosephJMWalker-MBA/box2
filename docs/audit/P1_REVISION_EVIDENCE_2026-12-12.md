@@ -147,7 +147,8 @@ What the revision's tests cover:
 | `0001-p1-revision.patch` applied with `git am` to `5e74895` gives exactly the tree of `5feca6f` (`git diff --quiet`); `git bundle verify` exit 0 | PASS (by hand, once) |
 | The P1 and show-start tracks unchanged | 23 tests PASS |
 | Monitor: level bound (−400 ms passes the spread check and fails the level check; 150 passes, 151 fails), timing section, events | PASS |
-| Sync probe | 12 tests PASS |
+| Sync probe | 12 tests PASS; 8 of 8 module runs under FFmpeg 9.0.2 and 1 under 6.1.1 |
+| First CI run of the package (`8e8d2a0`, run 49040602293, FFmpeg 8.0.1 on x86) | FAIL: one sync-probe test. Its own recording command (overlay, then fps, ended by `-shortest`) sometimes did not end: 3 of 16 runs under FFmpeg 9 wrote about 14,326 s of video after 28 s of audio, so the card's last frame filled 99.8 % of the file and no flash could be found. Fixed in the test with `-t 28` (0 of 32 runs ran on); the test now asserts the verdict before reading the region. The probe and the candidate are unchanged: `make-card` gave the same 120.000 s file 12 of 12 times under FFmpeg 9. The live encoder does not use `-shortest`. |
 | CI also runs the candidate's own suite from the bundle | the run for this commit is linked in the Issue #10 comment of Dec 12 |
 
 ### 4.3 Offline bench: `5e74895` against the revision, the real stream code and the real encoder
@@ -313,7 +314,9 @@ To check a file: `git show <commit>:<path> | sha256sum`. Installed on the Jetson
   second after room audio is revoked, about 20 per change. If a revocation falls inside a monitored set, the
   in-set check counts them. Whether Dec 11's one in-set underrun was of this kind is not known.
 - **The encoded sync** depends on the phone's own screen-to-speaker timing (typically a few tens of
-  milliseconds) and is measured once per qualification.
+  milliseconds) and is measured once per qualification. The probe's `--roi auto` has been exercised only on
+  synthetic x86 recordings; on a real camera picture it may not find the card, which gives INCONCLUSIVE,
+  never a PASS. It also needs the card on screen for most of the analysed span.
 - **Unchanged and still open:** the watchdog stalls (M3); H1, the installer's unguarded `ROLLBACK.sh`; H2–H4.
 
 ## 8. Physical qualification (proposed; not authorized)

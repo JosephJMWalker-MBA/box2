@@ -199,7 +199,10 @@ python3 av_sync_probe.py analyse <VOD file>.mp4 --roi auto --frame-interval-ms 1
 ```
 
 Exit status: 0 PASS, 1 FAIL, 3 INCONCLUSIVE. INCONCLUSIVE is never acceptance: repeat the card at the next
-qualification. The window is ITU-R BT.1359's acceptability threshold: sound no more than 90 ms before the
+qualification. The card must be on screen for most of what is analysed: the probe sets its brightness and
+loudness thresholds from the whole span, so a long stretch without the card hides the flashes and gives
+INCONCLUSIVE, not a false PASS. Keep the CP7 clip to the card's 2 minutes plus a few seconds, and in CP9f give
+`--start` and `--end` around those 2 minutes. The window is ITU-R BT.1359's acceptability threshold: sound no more than 90 ms before the
 picture and no more than 185 ms after it. The probe judges a range that accounts for the 10 pictures per second.
 
 The phone's own screen and speaker are not perfectly simultaneous (typically a few tens of milliseconds).
