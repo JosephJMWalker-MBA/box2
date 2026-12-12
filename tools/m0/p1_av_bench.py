@@ -319,6 +319,10 @@ def run_child(args) -> None:
             "speed_60s_reported": stream.stats.get("speed_60s"),
             "render": stream.stats.get("render"),
             "audio_health": audio_health_delta(ah1, dict(stream.stats.get("audio_health") or {})),
+            # The same counters since the mixer started, warm-up included: a resync before the measured
+            # interval shows here and not in "audio_health" (the endurance monitor has the same blind spot).
+            "audio_health_whole_run": {k: v for k, v in dict(stream.stats.get("audio_health") or {}).items()
+                                       if k != "av_writer_offset_ms"},
         })
         report["result"] = "DONE"
     except Exception as exc:  # report, never hide

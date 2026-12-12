@@ -52,7 +52,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -73,7 +73,8 @@ STATUS_KEYS = ("state", "since", "updated", "restarts", "last_error", "operating
 CONFIG_KEYS = ("stream_mode", "output_width", "output_height", "output_fps", "bitrate", "bitrate_1080p",
                "nvr_channel", "nvr_stream", "enable_clip_buffer", "clip_segment_seconds", "clip_segment_wrap",
                "live_captions_enabled", "asr_model", "chessheat_enabled", "radio_control_enabled",
-               "stage_mic_enabled", "enable_live_optical_shot_moves", "gate_mic_offstage", "mic_gain",
+               "stage_mic_enabled", "enable_live_optical_shot_moves", "gate_mic_offstage", "offstage_mic_scale",
+               "mute_mic_in_privacy", "mic_gain",
                "scheduled_refresh_hours", "vod_refresh_hours", "show_start", "layouts")
 AUDIT_KEYS = {"ts_utc", "ts_local", "event", "mode", "reason", "previous", "previous_reason", "view", "command",
               "origin", "kind", "state", "verified", "problems", "latency_s", "changes"}
@@ -82,6 +83,9 @@ SET_KEYS = ("type", "start_epoch", "end_epoch", "duration_s")
 SESSION_COLUMNS = ("id", "kind", "state", "privacy", "origin", "created_epoch", "started_epoch", "ended_epoch",
                    "planned_end_epoch", "end_reason", "interrupted", "transcript_state")
 CAPTION_GAP_S = 20.0
+# ab97b31's defaults when config.json does not set them (box2_stream.py: clip_segment_seconds 15, wrap 2880).
+DEPLOYED_SEGMENT_S = 15.0
+ROOM_AUDIO_OFF_MODES = ("off", "private", "standby", "private_rehearsal")
 MEDIA_EXTS = (".ts", ".mp4", ".flv", ".mkv", ".m4a", ".wav")
 DROPOUT_DBFS = -75.0      # digital silence: what a mixer underrun or a lost audio packet leaves
 PRESENT_DBFS = -50.0      # audio around a dropout (a real room never sits below this for long)
@@ -166,7 +170,11 @@ def speed_between(a: Dict[str, Any], b: Dict[str, Any], wall_s: float) -> Option
 
 def ring_speed(segments: List[Dict[str, Any]], segment_s: float) -> Optional[float]:
     """Media per wall second from consecutive ring segments: each holds segment_s of media and is closed
-    when the next one starts, so the spacing of their modification times is the wall time it took."""
+    when the next one starts, so the spacing of their modification times is the wall time it took.
+
+    segment_s must be the deployed value (config, else ab97b31's default of 15 s): the Dec 12 capture
+    assumed 10 s and reported 0.665 for an encoder running at 1.0. A segment ends on the first keyframe
+    after its boundary (every 2 s at ab97b31), so single spans vary; their average does not."""
     times = sorted(s["mtime"] for s in segments if s.get("mtime"))
     if len(times) < 4 or segment_s <= 0:
         return None
@@ -177,6 +185,49 @@ def ring_speed(segments: List[Dict[str, Any]], segment_s: float) -> Optional[flo
 
 
 # ------------------------------------------------------------------------------------------ media analysis
+
+def mode_changes(path: Path) -> List[Tuple[float, str]]:
+    """(epoch, mode) for every mode the audit log records being entered, the service start included."""
+    out: List[Tuple[float, str]] = []
+    if not path.exists():
+        return out
+    with path.open(errors="replace") as fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(e, dict) or e.get("event") not in ("mode_change", "service_start"):
+                continue
+            if not isinstance(e.get("mode"), str) or not isinstance(e.get("ts_utc"), str):
+                continue
+            try:
+                out.append((datetime.fromisoformat(e["ts_utc"].replace("Z", "+00:00")).timestamp(), e["mode"]))
+            except ValueError:
+                continue
+    return sorted(out)
+
+
+def mode_at(changes: List[Tuple[float, str]], epoch: float) -> str:
+    """The mode in effect at an instant; a change stamped at that instant is already in effect."""
+    mode = "unknown"
+    for ts, m in changes:
+        if ts > epoch:
+            break
+        mode = m
+    return mode
+
+
+def status_by_mode(integ: List[Dict[str, Any]], changes: List[Tuple[float, str]]) -> Dict[str, Dict[str, int]]:
+    out: Dict[str, Dict[str, int]] = {}
+    for e in integ:
+        ts = e.get("timestamp_epoch")
+        mode = mode_at(changes, float(ts)) if isinstance(ts, (int, float)) else "unknown"
+        code = str(e.get("status_code") or e.get("status") or "?")
+        out.setdefault(mode, {})
+        out[mode][code] = out[mode].get(code, 0) + 1
+    return out
+
 
 def audio_dropouts(path: Path, max_seconds: Optional[float] = None) -> Dict[str, Any]:
     """Runs of digital silence (20 ms to 1 s) with audio on both sides: what choppy delivery leaves behind.
@@ -515,8 +566,14 @@ class Capture:
             for e in integ:
                 code = str(e.get("status_code") or e.get("status") or "?")
                 statuses[code] = statuses.get(code, 0) + 1
+            by_mode = status_by_mode(integ, mode_changes(self.home / "audit.jsonl"))
             self.facts["integrity"] = {
-                "records": len(integ), "status_codes": statuses,
+                "records": len(integ), "status_codes": statuses, "status_codes_by_authority_mode": by_mode,
+                # The authority turns room audio off in these modes, so the microphone is not taken and the
+                # monitor reports it as interrupted: expected there, a fault only in a public mode.
+                "mic_interrupted_while_room_audio_on": sum(n for m, codes in by_mode.items()
+                                                           if m not in ROOM_AUDIO_OFF_MODES and m != "unknown"
+                                                           for c, n in codes.items() if c == "STAGE_MIC_INTERRUPTED"),
                 # av_drift_ms in the deployed code is (mic queue chunks - 2) * 50: 150 means the 5-chunk queue was
                 # full, i.e. the mixer was not keeping up and microphone audio was being thrown away.
                 "mic_queue_full_fraction": round(sum(1 for d in drift if d >= 150) / len(drift), 3) if drift else None,
@@ -605,7 +662,8 @@ class Capture:
         roots = [("ring", self.clips / "ring"), ("saved", self.clips / "saved")]
         sess_dir = Path((self.cfg.get("sessions") or {}).get("dir") or (self.clips.parent / "box2-sessions"))
         roots.append(("sessions", sess_dir))
-        seg_s = float(self.cfg.get("clip_segment_seconds", 10) or 10)
+        seg_cfg = self.cfg.get("clip_segment_seconds")
+        seg_s = float(seg_cfg) if isinstance(seg_cfg, (int, float)) and seg_cfg > 0 else DEPLOYED_SEGMENT_S
         ring_all = []
         for kind, root in roots:
             if not root.is_dir():
@@ -619,11 +677,26 @@ class Capture:
                 # A file overlaps the window if it was written during it (or covers it: long files end later).
                 if not (self.start.timestamp() <= st.st_mtime <= self.end.timestamp() + 4 * 3600):
                     continue
-                found.append({"kind": kind, "path": p, "mtime": st.st_mtime, "bytes": st.st_size})
+                found.append({"kind": kind, "path": p, "mtime": st.st_mtime, "bytes": st.st_size,
+                              "when": "in" if st.st_mtime <= self.end.timestamp() else "after"})
         self.facts["ring_speed_recent"] = ring_speed(ring_all, seg_s)
+        self.facts["ring_segment_seconds"] = {"value": seg_s,
+                                              "source": "config" if isinstance(seg_cfg, (int, float)) and seg_cfg > 0
+                                              else "ab97b31 default"}
+        if ring_all:
+            oldest = min(r["mtime"] for r in ring_all)
+            # A segment's mtime is when it closed, so it holds media from about seg_s before that.
+            self.facts["ring_coverage"] = {
+                "oldest_segment_closed": datetime.fromtimestamp(oldest, _zone()).isoformat(timespec="seconds"),
+                "newest_segment_closed": datetime.fromtimestamp(max(r["mtime"] for r in ring_all),
+                                                                _zone()).isoformat(timespec="seconds"),
+                "window_start_still_in_ring": oldest - seg_s <= self.start.timestamp(),
+                "window_end_still_in_ring": oldest - seg_s <= self.end.timestamp()}
+        else:
+            self.facts["ring_coverage"] = None
         report = []
         for item in found[: self.args.max_media]:
-            entry = {"kind": item["kind"], "name": item["path"].name, "bytes": item["bytes"],
+            entry = {"kind": item["kind"], "name": item["path"].name, "bytes": item["bytes"], "when": item["when"],
                      "written": datetime.fromtimestamp(item["mtime"], _zone()).isoformat(timespec="seconds")}
             if self.args.analyse_media:
                 entry.update(analyse_file(item["path"]))
@@ -634,7 +707,8 @@ class Capture:
                 shutil.copy2(item["path"], dest)
                 os.chmod(dest, 0o600)
         self.write("media_in_window.json", report)
-        self.facts["media_files_in_window"] = len(found)
+        self.facts["media_files_written_in_window"] = sum(1 for x in found if x["when"] == "in")
+        self.facts["media_files_written_after_window"] = sum(1 for x in found if x["when"] == "after")
 
     def system(self) -> None:
         parts = [run_readonly(["uptime"]), run_readonly(["free", "-m"]), run_readonly(["df", "-h"]),
@@ -681,13 +755,16 @@ class Capture:
             "## Delivery measurements",
             "",
             f"- Encoder speed now (media s per wall s, 1.0 = real time): **{f.get('speed_now')}**",
-            f"- Ring-segment speed over the recent ring: {f.get('ring_speed_recent')}",
+            f"- Ring-segment speed over the recent ring: {f.get('ring_speed_recent')} (segments of "
+            f"{(f.get('ring_segment_seconds') or {}).get('value')} s, {(f.get('ring_segment_seconds') or {}).get('source')})",
+            f"- Ring coverage: {json.dumps(f.get('ring_coverage'))}",
             f"- Watchdog restarts (\"no new video\") in the window: {f.get('watchdog_restarts')}",
             f"- FFmpeg error lines: {f.get('ffmpeg_error_lines')}; tee output failures: {f.get('tee_slave_failures')}",
-            f"- Signal-integrity records: {json.dumps(f.get('integrity'))}",
+            f"- Signal-integrity records: {json.dumps({k: v for k, v in (f.get('integrity') or {}).items() if k != 'status_codes_by_authority_mode'} if isinstance(f.get('integrity'), dict) else f.get('integrity'))}",
+            f"- By authority mode: {json.dumps((f.get('integrity') or {}).get('status_codes_by_authority_mode') if isinstance(f.get('integrity'), dict) else None)}",
             f"- Sets in the window: {json.dumps(f.get('sets_in_window'))}",
-            f"- Local media files written in or after the window: {f.get('media_files_in_window')}"
-            " (`media_in_window.json`)",
+            f"- Local media files written in the window: {f.get('media_files_written_in_window')}; in the 4 h after it: "
+            f"{f.get('media_files_written_after_window')} (`media_in_window.json`, field `when`)",
             f"- Caption lines in the window: {f.get('caption_lines_in_window')} (text kept only in private/)",
             f"- Caption gaps of 20 s or more: {json.dumps(f.get('caption_gaps_over_20s'))}",
             f"- Session ledger: {json.dumps(f.get('sessions'))} (`sessions_recent.json`)",
@@ -697,6 +774,10 @@ class Capture:
             "",
             "- A speed below 1.000 means the broadcast falls behind real time; Twitch players then run out of",
             "  buffer. 0.985 (29.5 of 30 fps) loses about 54 s per hour.",
+            "- `STAGE_MIC_INTERRUPTED` in off, private, standby or private rehearsal is expected: the authority",
+            "  turns room audio off there. `mic_interrupted_while_room_audio_on` counts it in a public mode only.",
+            "- Ring speed needs the deployed segment length; if the window is no longer in the ring, the show's",
+            "  local recording has been overwritten and only the NVR and the Twitch VOD remain.",
             "- `mic_queue_full_fraction` is the share of integrity samples with the 5-chunk microphone queue full;",
             "  then the mixer is behind and microphone audio is being discarded (choppy speech).",
             "- In `media_in_window.json`, `audio.dropouts` counts short runs of digital silence inside audio,",

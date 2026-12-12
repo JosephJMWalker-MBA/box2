@@ -65,6 +65,26 @@ class HelperTests(unittest.TestCase):
         self.assertAlmostEqual(cap.ring_speed(segs, 10.0), 0.985, delta=0.001)
         self.assertIsNone(cap.ring_speed(segs[:3], 10.0))
 
+    def test_ring_speed_uses_the_deployed_segment_length_and_keyframe_rounding_averages_out(self):
+        # Dec 12 regression: ab97b31 writes 15 s segments that end on the first 2 s keyframe after each
+        # boundary (16, 14, 16, 14 ... s). Read as 10 s segments that is 0.665; at 15 s it is real time.
+        times, t = [], 1000.0
+        for i in range(40):
+            t += 16.0 if i % 2 == 0 else 14.0
+            times.append({"mtime": t})
+        self.assertAlmostEqual(cap.ring_speed(times, 10.0), 0.667, delta=0.002)   # the wrong length
+        self.assertAlmostEqual(cap.ring_speed(times, cap.DEPLOYED_SEGMENT_S), 1.0, delta=0.002)
+
+    def test_integrity_status_is_split_by_the_authority_mode_in_effect(self):
+        changes = [(100.0, "standby"), (200.0, "public_stage")]
+        integ = [{"timestamp_epoch": 150.0, "status_code": "STAGE_MIC_INTERRUPTED"},
+                 {"timestamp_epoch": 200.0, "status_code": "STAGE_MIC_INTERRUPTED"},  # at the change: public
+                 {"timestamp_epoch": 250.0, "status_code": "HEALTHY"}]
+        self.assertEqual(cap.status_by_mode(integ, changes),
+                         {"standby": {"STAGE_MIC_INTERRUPTED": 1},
+                          "public_stage": {"STAGE_MIC_INTERRUPTED": 1, "HEALTHY": 1}})
+        self.assertEqual(cap.mode_at(changes, 50.0), "unknown")
+
     def test_dropouts_are_holes_inside_audio_not_pauses(self):
         talk, quiet_room, hole = -20.0, -60.0, -120.0
         levels = [talk] * 100 + [hole] * 5 + [talk] * 100          # a 50 ms hole in speech: counted
@@ -175,9 +195,12 @@ class CaptureTests(unittest.TestCase):
                      {"timestamp_epoch": et_epoch(21, 51), "status_code": "HEALTHY", "av_drift_ms": 0},
                      {"timestamp_epoch": et_epoch(20, 0), "status_code": "HEALTHY", "av_drift_ms": 150}]  # outside
         (self.clips / "integrity.jsonl").write_text("".join(json.dumps(e) + "\n" for e in integrity))
-        (self.home / "audit.jsonl").write_text(json.dumps({
-            "ts_utc": "2026-12-08T02:46:00+00:00", "event": "set_started", "subject": "Jane Performer",
-            "email": "jane@example.org"}) + "\n")
+        (self.home / "audit.jsonl").write_text("".join(json.dumps(e) + "\n" for e in (
+            {"ts_utc": "2026-12-07T20:38:00+00:00", "event": "service_start", "mode": "standby"},
+            {"ts_utc": "2026-12-08T02:50:30+00:00", "event": "mode_change", "previous": "standby",
+             "mode": "public_stage", "reason": "nightly_live_window"},
+            {"ts_utc": "2026-12-08T02:46:00+00:00", "event": "set_started", "subject": "Jane Performer",
+             "email": "jane@example.org"})))
         (self.clips / "sets.jsonl").write_text(json.dumps({
             "type": "set", "start_epoch": et_epoch(21, 46), "end_epoch": et_epoch(21, 56), "duration_s": 600,
             "performer": "Jane Performer"}) + "\n")
@@ -236,6 +259,14 @@ class CaptureTests(unittest.TestCase):
         facts = json.loads((share / "facts.json").read_text())
         self.assertEqual(facts["integrity"]["records"], 2)
         self.assertEqual(facts["integrity"]["mic_queue_full_fraction"], 0.5)
+        self.assertEqual(facts["integrity"]["status_codes_by_authority_mode"],
+                         {"standby": {"HEALTHY": 1}, "public_stage": {"HEALTHY": 1}})
+        self.assertEqual(facts["integrity"]["mic_interrupted_while_room_audio_on"], 0)
+        self.assertEqual(facts["ring_segment_seconds"], {"value": 10.0, "source": "config"})
+        self.assertTrue(facts["ring_coverage"]["window_start_still_in_ring"] is False)  # one segment at 21:52
+        self.assertTrue(facts["ring_coverage"]["window_end_still_in_ring"])
+        self.assertEqual((facts["media_files_written_in_window"], facts["media_files_written_after_window"]),
+                         (1, 0))
         self.assertEqual(facts["caption_lines_in_window"], 2)
         timing = [json.loads(x) for x in (share / "caption_timing_window.jsonl").read_text().splitlines()]
         self.assertEqual([t["words"] for t in timing], [9, 9])  # word counts, never the words
@@ -362,6 +393,26 @@ class EnduranceJudgeTests(unittest.TestCase):
             self.assertEqual(res["sections"][key]["verdict"], "PASS", key)
         self.assertEqual(res["criteria"]["private_mode_isolated"]["result"], "INFO")  # not exercised; smoke does
         self.assertEqual(res["criteria"]["worst_minute_pictures"]["value"]["nominal_fps"], 15.0)
+
+    def test_a_startup_resync_and_a_fixed_offset_are_reported_apart_from_the_strict_criteria(self):
+        # Dec 12 regression: the CP7 counters covered only the monitored interval. A resync before monitoring
+        # is in every sample's absolute value (so its delta is 0); it is shown, and the strict criteria hold.
+        samples = fixed_samples(hours=0.5)
+        for i, x in enumerate(samples):
+            x["audio_health"]["mixer_resyncs"] = 1
+            x["audio_health"]["av_writer_offset_ms"] = -500 + (350 if i % 2 else 0)   # 350 ms spread, no trend
+        res = mon.judge(samples, [], RING, fixed_system(hours=0.5), 0.5)
+        crit = res["criteria"]
+        self.assertEqual(crit["mixer_resyncs"]["result"], "PASS")          # none during monitoring
+        self.assertIn("during monitoring", crit["mixer_resyncs"]["required"])
+        before = crit["audio_counters_before_monitoring"]
+        self.assertEqual(before["result"], "INFO")
+        self.assertEqual(before["value"][0]["mixer_resyncs"], 1.0)
+        drift = crit["av_offset_drift"]
+        self.assertEqual(drift["result"], "FAIL")                          # still strict: 350 > 100 ms
+        run = drift["value"]["runs"][0]
+        self.assertEqual((run["first_ms"], run["spread_ms"]), (-500.0, 350.0))
+        self.assertLess(abs(run["trend_ms_per_min"]), 1.0)                 # a spread, not a drift
 
     def test_the_december_speed_fails(self):
         # 0.985 of real time: about 270 s behind after five hours.

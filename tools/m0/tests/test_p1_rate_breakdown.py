@@ -94,6 +94,39 @@ class RateBreakdownTests(unittest.TestCase):
         t = rb.by_view(rb.load(self.dir / "samples.jsonl"))["public / stage"]
         self.assertAlmostEqual(t.rate("rendered"), 5.0, places=2)
 
+    def test_counters_are_labelled_as_monitored_and_the_first_sample_shows_what_came_before(self):
+        # Dec 12 regression: "mixer resyncs 0" covered only the monitored interval. A resync during
+        # start-up is in the first sample's absolute value and must be reported as before monitoring.
+        write_run(self.dir, [("stage", True, 5.0, 300)])
+        rows = [json.loads(x) for x in (self.dir / "samples.jsonl").read_text().splitlines()]
+        for r in rows:
+            r["audio_health"].update(mixer_resyncs=1, write_stalls=2, write_stall_s=0.61,
+                                     samples_written=48000 * 30)
+            r["audio_health"]["av_writer_offset_ms"] = -500
+        (self.dir / "samples.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        text, code = rb.report(self.dir)
+        self.assertEqual(code, 0)
+        self.assertIn("mixer resyncs during monitoring 0", self.line(text, "Whole run:"))
+        self.assertIn("cover the monitored time only", text)
+        first = self.line(text, "at the first sample:")
+        self.assertIn("mixer_resyncs 1", first)
+        self.assertIn("write_stalls 2", first)
+        self.assertIn('"audio_s": 30.0', first)
+        self.assertIn("first -500 ms, last -500 ms", self.line(text, "writer offset: first"))
+        self.assertIn("trend 0.00 ms/min", self.line(text, "writer offset: first"))
+
+    def test_offset_trend_tells_a_drift_from_a_fixed_offset(self):
+        write_run(self.dir, [("stage", True, 5.0, 600)])
+        rows = [json.loads(x) for x in (self.dir / "samples.jsonl").read_text().splitlines()]
+        for i, r in enumerate(rows):
+            r["audio_health"]["av_writer_offset_ms"] = -150 - 5 * i      # -5 ms every 5 s sample: -60 ms per minute
+        (self.dir / "samples.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        run = rb.lifetime(rb.load(self.dir / "samples.jsonl"))[0]
+        self.assertAlmostEqual(run["offset_trend_ms_per_min"], -60.0, places=1)
+        self.assertEqual((run["offset_first_ms"], run["offset_max_ms"]), (-150, -150))
+        text, _ = rb.report(self.dir)
+        self.assertIn("A/V ms", text)
+
     def test_reads_only(self):
         write_run(self.dir, [("stage", True, 5.0, 120)])
         before = self.snapshot()

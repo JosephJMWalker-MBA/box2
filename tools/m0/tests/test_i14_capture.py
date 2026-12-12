@@ -1,4 +1,4 @@
-"""Issue #14 incident capture: read-only, redacted, and it names the first failed transition."""
+"""Issue #14 capture: read-only, redacted; authority at the start and broadcast availability apart."""
 from __future__ import annotations
 
 import argparse
@@ -102,6 +102,101 @@ class IncidentCaptureTests(unittest.TestCase):
         self.out.mkdir()
         with self.assertRaises(FileExistsError):
             self.run_capture()
+
+
+# Sanitized records from the Dec 11, 2026 capture (box2-i14-evidence-20261212T171548Z): timestamps, modes,
+# reasons and commands as recorded; host, process id and addresses replaced.
+DEC11_AUDIT = [
+    audit("2026-12-11T20:38:46+00:00", "2026-12-11T15:38:46-05:00", "service_start", mode="standby",
+          reason="outside_nightly_window", view="privacy"),
+    audit("2026-12-12T02:00:00+00:00", "2026-12-11T21:00:00-05:00", "mode_change", previous="standby",
+          previous_reason="outside_nightly_window", mode="public_stage", reason="nightly_live_window", view="stage"),
+    audit("2026-12-12T02:00:00+00:00", "2026-12-11T21:00:00-05:00", "authority_change", mode="public_stage",
+          changes={"room_audio": {"from": False, "to": True}}),
+    audit("2026-12-12T02:00:00+00:00", "2026-12-11T21:00:00-05:00", "director_armed", mode="public_stage",
+          reason="nightly_live_window"),
+    audit("2026-12-12T02:02:17+00:00", "2026-12-11T21:02:17-05:00", "operator_command", command="on", origin="cli",
+          operator="owner"),
+    audit("2026-12-12T02:02:19+00:00", "2026-12-11T21:02:19-05:00", "operator_command", command="auto", origin="cli",
+          operator="owner"),
+]
+DEC11_JOURNAL = "\n".join([
+    "2026-12-11T15:38:46-05:00 host python3[1]: 2026-12-11 15:38:46 streaming (Stage Director live) from NVR at <IPv4>",
+    "2026-12-11T21:00:00-05:00 host python3[1]: 2026-12-11 21:00:00 Authority: standby -> public_stage "
+    "(nightly_live_window)",
+    "2026-12-11T21:00:00-05:00 host python3[1]: 2026-12-11 21:00:00 Stage Director view transition: privacy -> stage",
+])
+
+
+class Dec11RegressionTests(unittest.TestCase):
+    """The Dec 11 summary said the authority 'did not request the public stage' although the audit and the
+    journal both show standby -> public_stage at 21:00:00 exactly. A change stamped at the start instant is
+    the transition, and broadcast availability is reported separately from authority."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="box2-i14-dec11-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.box2 = self.tmp / "box2-stream"
+        self.box2.mkdir()
+        shutil.copy(REPO / "tools" / "jetson" / "box2_authority.py", self.box2)
+        (self.box2 / "config.json").write_text(json.dumps({"twitch_key": SECRET_KEY}))
+        (self.box2 / "state.json").write_text(json.dumps({"desired": "on", "view": "auto",
+                                                           "set": "2026-12-11 21:02:19"}))
+        (self.box2 / "ticker.json").write_text(json.dumps({"seasonal_theme": "black_friday"}))
+        (self.box2 / "status.json").write_text(json.dumps({
+            "state": "live", "since": "2026-12-11 15:38:53", "restarts": 0, "operating_mode": "standby",
+            "view": "privacy", "authority": {"mode": "standby", "reason": "outside_nightly_window"}}))
+        (self.box2 / "audit.jsonl").write_text("\n".join(DEC11_AUDIT) + "\n")
+        self.out = self.tmp / "evidence"
+
+    def run_capture(self):
+        def fake_readonly(cmd, timeout=None):
+            return DEC11_JOURNAL if cmd[:1] == ["journalctl"] and "box2-stream.service" in cmd else ""
+        real = cap.run_readonly
+        cap.run_readonly = fake_readonly
+        try:
+            cap.Capture(argparse.Namespace(box2_dir=str(self.box2), date="2026-12-11", start="15:30", end="22:30",
+                                           show_start="21:00", incident="", lookback_hours=36,
+                                           out=str(self.out))).run()
+        finally:
+            cap.run_readonly = real
+        return (self.out / "summary.md").read_text(), json.loads((self.out / "facts.json").read_text())
+
+    def test_a_transition_at_the_start_instant_is_reported_as_on_time(self):
+        summary, facts = self.run_capture()
+        self.assertIn("**Authority transition: ON TIME.** standby -> public_stage (nightly_live_window) at "
+                      "2026-12-11T21:00:00-05:00, 0 s before the scheduled start.", summary)
+        self.assertNotIn("did not request the public stage", summary)
+        self.assertNotIn("failed transition", summary)
+        self.assertEqual(facts["authority_at_start"]["result"], "on_time")
+
+    def test_owner_commands_after_the_start_changed_nothing(self):
+        summary, _ = self.run_capture()
+        self.assertIn("Owner commands in the 10 minutes after the start: 2026-12-11T21:02:17-05:00 on, "
+                      "2026-12-11T21:02:19-05:00 auto; no mode change followed them.", summary)
+
+    def test_broadcast_availability_is_a_separate_finding_with_its_limits(self):
+        summary, facts = self.run_capture()
+        b = facts["broadcast_at_start"]
+        self.assertEqual(b["stage_view_at_local"], "2026-12-11T21:00:00-05:00")
+        self.assertTrue(b["running_across_start"])
+        self.assertIn("## Broadcast availability (a separate question from authority)", summary)
+        self.assertIn("running since 2026-12-11T15:38:53-05:00 with 0 restarts, so it was running across the start",
+                      summary)
+        self.assertIn("what Twitch viewers received (the VOD at the start time)", summary)
+
+    def test_late_and_never_public_are_told_apart(self):
+        start = cap.datetime(2026, 12, 12, 2, 0, tzinfo=cap.timezone.utc)
+        late = [json.loads(DEC11_AUDIT[0]) | {"event": "mode_change", "mode": "standby"},
+                {"ts_utc": "2026-12-12T02:00:40+00:00", "ts_local": "2026-12-11T21:00:40-05:00",
+                 "event": "mode_change", "previous": "standby", "mode": "public_stage", "reason": "nightly_live_window"}]
+        self.assertEqual((cap.authority_at_start(late, start)["result"], cap.authority_at_start(late, start)["delay_s"]),
+                         ("late", 40.0))
+        self.assertEqual(cap.authority_at_start(late[:1], start)["result"], "not_public")
+        b = cap.broadcast_at_start([], {"state": "live", "since": "2026-12-11 21:05:00", "restarts": 0},
+                                   start.astimezone(cap._zone()))
+        self.assertFalse(b["running_across_start"])
+        self.assertIsNone(b["stage_view_at_local"])
 
 
 if __name__ == "__main__":

@@ -307,6 +307,16 @@ def encoder_runs(samples: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
     return out
 
 
+def trend_per_min(points: List[Tuple[float, float]]) -> Optional[float]:
+    """Least-squares slope per minute of (monotonic seconds, value) points; None with fewer than 3."""
+    if len(points) < 3:
+        return None
+    mx = sum(x for x, _ in points) / len(points)
+    my = sum(y for _, y in points) / len(points)
+    var = sum((x - mx) ** 2 for x, _ in points)
+    return None if var <= 0 else round(60.0 * sum((x - mx) * (y - my) for x, y in points) / var, 2)
+
+
 def pairs(samples: List[Dict[str, Any]]) -> Iterable[Tuple[Dict[str, Any], Dict[str, Any]]]:
     for run in encoder_runs(samples):
         yield from zip(run, run[1:])
@@ -443,15 +453,30 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
     put("pacing", "frame_clock_resets", (resets == 0) if fc_pairs else None,
         resets if fc_pairs else "not reported by this version",
         "0 schedule resets (each is a stall over 1 s: picture and sound skip ahead)")
-    spreads = []
+    spreads, offset_runs, before = [], [], []
     for run in encoder_runs(samples):
-        offs = [_num(s.get("audio_health"), "av_writer_offset_ms") for s in run]
-        offs = [o for o in offs if o is not None]
-        if len(offs) >= 2:
+        pts = [(float(s["mono"]), _num(s.get("audio_health"), "av_writer_offset_ms")) for s in run
+               if isinstance(s.get("mono"), (int, float))]
+        pts = [(m, o) for m, o in pts if o is not None]
+        if len(pts) >= 2:
+            offs = [o for _, o in pts]
             spreads.append(max(offs) - min(offs))
+            offset_runs.append({"since": run[0].get("since"), "first_ms": offs[0], "last_ms": offs[-1],
+                                "spread_ms": max(offs) - min(offs), "trend_ms_per_min": trend_per_min(pts)})
+        ah0 = run[0].get("audio_health")
+        if isinstance(ah0, dict):
+            # absolute counters at the first monitored sample: what happened between the process start
+            # (initialization included) and the start of monitoring
+            before.append({"since": run[0].get("since"),
+                           **{k: _num(ah0, k) for k in ("mixer_resyncs", "write_stalls", "write_stall_s",
+                                                        "mic_chunks_dropped", "mic_underruns")}})
+    # The criterion is unchanged and strict: the spread (max - min) of the writer offset per encoder run.
+    # The value also shows first, last and trend, because a spread is not a drift: the offset includes
+    # frames queued inside FFmpeg, and an offset set before monitoring is already in the first sample.
     put("pacing", "av_offset_drift", (max(spreads) <= MAX_AV_OFFSET_DRIFT_MS) if spreads else None,
-        {"worst_spread_ms": max(spreads) if spreads else None, "encoder_runs": len(spreads)},
-        f"sound and picture written in step: spread <= {MAX_AV_OFFSET_DRIFT_MS:.0f} ms per encoder run")
+        {"worst_spread_ms": max(spreads) if spreads else None, "encoder_runs": len(spreads), "runs": offset_runs},
+        f"sound and picture written in step: spread <= {MAX_AV_OFFSET_DRIFT_MS:.0f} ms per encoder run "
+        "(spread, with first, last and trend reported)")
 
     # ---- audio (repaired) --------------------------------------------------------------------------
     ah_pairs = [(a, b) for a, b in pairs(samples) if delta(a, b, "audio_health", "samples_written") is not None]
@@ -506,7 +531,11 @@ def judge(samples: List[Dict[str, Any]], journal_events: List[str], ring: List[D
          "every sample interval in which microphone audio was discarded, ran dry or lost its source (UTC)")
     resync = sum(delta(a, b, "audio_health", "mixer_resyncs") or 0 for a, b in ah_pairs)
     put("audio", "mixer_resyncs", (resync == 0) if ah_pairs else None,
-        int(resync) if ah_pairs else "not reported by this version", "0 (each skips 250 ms or more of sound)")
+        int(resync) if ah_pairs else "not reported by this version",
+        "0 during monitoring (each skips 250 ms or more of sound)")
+    info("audio", "audio_counters_before_monitoring", before or "not reported by this version",
+         "absolute counters at each encoder run's first sample: start-up events the interval criteria cannot "
+         "see; any non-zero value needs an explanation before acceptance")
     def ring_put(section, name, ok, value, need, result=None):
         """A recording criterion: INFO in the smoke test until analysed; NOT MEASURED with the reason otherwise."""
         if ok is None and result is None and ring_pending:
@@ -942,7 +971,7 @@ def status(args) -> int:
         f"schedule resets {fc.get('resets', '-')}, worst render {fc.get('worst_render_ms', '-')} ms",
         f"  render path        {render.get('size', '?')} at {render.get('fps', '?')} fps; "
         f"high-res ingest {render.get('high_res_ingest', '?')}",
-        f"  audio              mic discards {ah.get('mic_chunks_dropped', '-')}, underruns {ah.get('mic_underruns', '-')}, "
+        f"  audio (since start) mic discards {ah.get('mic_chunks_dropped', '-')}, underruns {ah.get('mic_underruns', '-')}, "
         f"mixer resyncs {ah.get('mixer_resyncs', '-')}, A/V writer offset {ah.get('av_writer_offset_ms', '-')} ms, "
         f"audio write stalls {ah.get('write_stalls', '-')} ({ah.get('write_stall_s', '-')} s)",
         f"  last 12 h          watchdog stalls {record['last_12h']['watchdog_stalls']} {journal['watchdog_classes'] or ''}; "

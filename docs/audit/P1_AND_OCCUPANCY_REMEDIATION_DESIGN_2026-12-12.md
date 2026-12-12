@@ -13,6 +13,7 @@ Production: `ab97b31` (rolled back Dec 11 at 3:39 PM). Nothing here was deployed
   - the Issue #14 show-start capture;
   - the mixer-resync and A/V-offset lines of the rate breakdown.
 - **What this document uses:** the owner's summary of the rate breakdown, and code at `ab97b31` and `5e74895`. The summary reports about 5 render passes/s in every view, about 10 frames/s sent, FFmpeg speed near 1.0, zero resets, and Box2 CPU changing between stage and privacy with no change in throughput.
+- **Later the same day:** all three files arrived. They are read in `DEC11_EVIDENCE_RECONCILIATION_2026-12-12.md`, and §6 below updates this design from them.
 
 ## 1. P1: where the time outside the render instrumentation goes
 
@@ -59,6 +60,8 @@ Result: about 5 passes/s, about 10 frames/s sent, speed about 1.0, no resets (th
 | FFmpeg 9, 600 ms stall + 60 ms render cost | 5.23 | 9.90 | 0.89 | 0 | 57.9 | 82/297 | 0.986 | 100 → −150 | 1 |
 | FFmpeg 9, 1.5 s mixer stall | 9.57 | 9.57 | 0.00 | 1 | 13.1 | 1/287 | 0.956 | 0 → −200 | 1 |
 | FFmpeg 9, 130 ms render cost, no stall | 6.80 | 9.97 | 0.47 | 0 | 2.3 | 0/299 | 1.006 | 200 → 300 | 0 |
+
+The "mixer resyncs" column counts only the 30 s measured interval, as the endurance monitor does. In the "audio starts … late" rows, the pause fell in the warm-up, so a resync there would not show. The bench now also reports whole-run counters (§6).
 
 **Reading the table:**
 - **The Jetson's signature appears in one case.** One mixer stall of 600 ms, under FFmpeg 7 or 9, reproduces it: about 5 passes/s, about 1 repeat per pass, about 10 frames/s sent, no resets, speed about 1.
@@ -137,10 +140,12 @@ The steady −50 to −100 ms offset under R3 is when it is sampled, right after
     - the unit, which `install_service.sh` writes and `5e74895` does not change;
   - **different only in `box2_stream.py`**.
 - **New this checkpoint:** `docs/hotfix/issue14/expected-after-c74ccbb.sha256`. It is the hotfix manifest with `box2_stream.py` replaced by its `c74ccbb` hash, `fb2f6225…647f`. The file's SHA-256 is `d08019ef…1a3b`.
-- **Remaining (offline, next step once approved):** a target in the guarded installer, `p1_install.py --target show-start`.
+- **Installer target (built offline Dec 12, later the same day; not installed):** `p1_install.py --target show-start`. The runbook is `docs/runbooks/SHOW_START_INSTALL.md`.
   - **What it checks:** the history `c74ccbb ← ab97b31`, the ab97b31 manifest before, the c74ccbb manifest after, and the bundle above.
   - **What it reuses:** the same checkpoints and the same refusals (window, root, clock, deadlines). Rollback goes to `ab97b31` with its metadata.
-  - **Tests:** like `tools/deploy/tests/test_p1_install.py`.
+  - **Its own records folder,** `~/box2-showstart-install`, so the P1 track's records are never mixed in.
+  - **After restart:** it requires the `show` status block and refuses if the P1 frame clock is reported (the wrong code).
+  - **Tests:** 8 in `tools/deploy/tests/test_showstart_install.py`, against a synthetic install and the real pins. The P1 track's tests are unchanged and pass.
 - **Physical proof:** an automatic 9 PM start on a show night with no manual command (Issue #14).
 - **Why it stays independent of P1:** after the show start is accepted, the P1 revision changes only `box2_stream.py`. Its rollback restores `c74ccbb`, not `ab97b31`, so the show-start fix survives a P1 rollback.
 
@@ -152,17 +157,12 @@ It replaces the withdrawn proposal to let speech hold the gate open (`DEC11_SHOW
 
 ## 4. Sequence (each step needs its own approval; offline first)
 
-0. **Owner, no physical test:**
-   - upload the two `.tar.gz` captures and `p1-rate-breakdown-dec11.txt`, never a `private/` folder;
-   - or paste the two summary lines (§1.2) and the FFmpeg version.
-1. **Developer:**
-   - confirm or refute H1 from those files;
-   - read `gaps.md` (caption gaps) and the Issue #14 capture;
-   - write up the result before changing code.
+0. **Owner, no physical test:** upload the captures. **Done** Dec 12. Remaining: the one read-only command for the smoke run's first and last sample (§6).
+1. **Developer:** read the files and write up the result before changing code. **Done:** `DEC11_EVIDENCE_RECONCILIATION_2026-12-12.md`. H1 is neither confirmed nor refuted (§6).
 2. **Show-start track (§2):**
-   - installer target and tests, offline;
+   - installer target and tests, offline: **done**;
    - owner-approved install outside 8:30 PM–2:30 AM;
-   - proof on a show night.
+   - proof on a show night, checked on the VOD.
 3. **P1 revision (§1.3), if H1 holds:**
    - implement and test offline, with the bench;
    - optional on-device bench, with approval;
@@ -189,9 +189,54 @@ It replaces the withdrawn proposal to let speech hold the gate open (`DEC11_SHOW
 | FFmpeg 6 does not lock under the same stall, but keeps the offset | the same, FFmpeg 6.1.1 | PASS (offline) |
 | R3 removes the lock without new drift in every scenario run | bench on a scratch prototype (table §1.3) | PASS (offline; prototype, not committed) |
 | R1 + R2 combined is unsafe | bench: audio ends 450 ms ahead | FAIL as expected, so rejected |
-| H1 holds on the Jetson | the rate breakdown's resync and offset lines, FFmpeg version | NOT RUN (files not uploaded) |
+| H1 holds on the Jetson | the rate breakdown's resync and offset lines, FFmpeg version (later the same day, §6) | NOT RUN: FFmpeg 8.0.1 and the negative offset are consistent; the zero resyncs cover only monitoring; the first sample's absolute counters are not uploaded |
 | Show-start manifest is derived correctly | 33 program entries hashed from git objects at `c74ccbb` and `5e74895`, one differs (`box2_stream.py`); the unit comes from an unchanged `install_service.sh` | PASS |
-| Show-start installer target | — | NOT RUN (design; next offline step) |
+| Show-start installer target | 8 tests in `tools/deploy/tests/test_showstart_install.py`, the full deploy suite 29/29 (later the same day) | PASS (offline; not installed) |
 | Occupancy policy meets O1–O7 | `python3 -m unittest tools.stage_occupancy.tests.test_policy`: 25 tests | PASS (offline, synthetic) |
 | Occupancy on the real stage | — | NOT RUN (gated: P1, geometry, calibration) |
 | Production code, hotfix manifests and program engine untouched | `git diff --quiet HEAD -- tools/jetson stage_director docs/hotfix/p1 tools/program_engine` | PASS |
+
+## 6. Update after the evidence arrived (Dec 12, later)
+
+The full reading is in `DEC11_EVIDENCE_RECONCILIATION_2026-12-12.md`. For this design:
+
+### 6.1 H1 on the Jetson: neither confirmed nor refuted
+
+| H1 prediction | Evidence | Status |
+|---|---|---|
+| FFmpeg 7 or later | n8.0.1 | consistent |
+| Writer offset about −200 ms or lower while locked | −500 to −150 ms | consistent |
+| About 1 repeat per pass while locked | 49.8 % repeats | consistent |
+| A resync, or a late audio start, at or before the onset | "mixer resyncs 0" covers **only the monitored interval**. The lock was already present in the first monitored minute, 4 minutes after the service started. | **open**: needs the first sample's absolute counters |
+
+- **What is ruled out:** a resync **during** monitoring as the trigger.
+- **What is still open:**
+  - a resync or late audio start **before** monitoring;
+  - another uninstrumented path.
+- **Counters agreeing is not proof.** The reproduced mechanism is **not the confirmed Jetson root cause**.
+
+### 6.2 New offline evidence
+
+- **Whole-run counters:** the bench now reports `audio_health_whole_run`.
+- **What it showed:** one 700 ms mixer stall in the warm-up locks `5e74895` for the rest of the run, at 3.5–5.3 passes/s with speed about 1.0, with:
+  - **zero resyncs in the measured interval;**
+  - **one in the whole run.**
+- **So:** the Jetson's zero counters do not rule out a start-up stall. The candidate catches the same stall up and does not lock.
+- **Scope:** x86 with FFmpeg 9.0.2, not the Jetson.
+
+### 6.3 Candidate module (offline only)
+
+- **What it is:** R3 and R1's decision logic as a pure module, `tools/p1_candidate/av_clock.py`.
+- **Tests:** 11 virtual-clock tests, now in CI. They include parity with the hotfix's wall-clock algorithm over 5,000 random steps.
+- **Not integrated or installed:** integration points and acceptance are in `tools/p1_candidate/README.md`.
+- **A known trade-off:** catching up a stall drains the microphone queue. The bench counted 11 microphone underruns against 1 for the hotfix.
+  - A stall during a set still fails the strict in-set audio criteria.
+  - No tolerance is added.
+
+### 6.4 What decides the next step
+
+- **The read-only command** for the smoke run's first and last monitored sample. No physical test.
+  - **If the first sample shows `mixer_resyncs` ≥ 1 with frame-clock resets 0:** the start-up variant of H1 is supported. Integrate the candidate plus per-phase timing, behind its own approval.
+  - **If `mixer_resyncs` is 0 and the audio written matches the video written at the first sample:** H1's resync path is refuted for this run. Add only the per-phase timing and measure, as §4 step 3 already says.
+  - **If `mixer_resyncs` is 0 but the audio is short of the video:** a late audio start. The candidate covers it as well, but the start-up order is reviewed first.
+- **The show-start track stays independent of all three outcomes.**

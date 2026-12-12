@@ -21,6 +21,16 @@ What it separates:
 
 "Pictures" are the renderer's completed render-loop passes (frame_clock.rendered), not distinct camera
 images; "repeats" are the frames the frame clock wrote again to keep the broadcast on time.
+
+Two kinds of counter, kept apart:
+  * changes between monitored samples (every rate, resets, resyncs and stalls in the tables): they cover
+    only the time the monitor was running;
+  * the absolute counters at a run's first and last monitored sample: the first sample's values are what
+    happened between the process start and the start of monitoring (initialization included).
+
+The A/V writer offset is audio written minus video written (rendered plus repeated frames), as the
+hotfix computes it. It includes frames still queued inside FFmpeg, so it cannot tell a media-time lead
+from a queue; an offset already present at the first sample was set before monitoring began.
 """
 import json
 import statistics
@@ -31,6 +41,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from p1_broadcast_capture import speed_between  # noqa: E402  (FFmpeg out_time per wall second)
 
 KEYS = ("rendered", "repeated", "overruns", "resets")
+AUDIO_LIFETIME_KEYS = ("mixer_resyncs", "write_stalls", "write_stall_s", "mic_chunks_dropped", "mic_underruns",
+                       "samples_written")
 
 
 def load(path):
@@ -72,11 +84,64 @@ def pairs(samples):
         yield a, b, wall, d
 
 
+def runs(samples):
+    """Live samples grouped by renderer run ('since'), in monitor order."""
+    out = {}
+    for s in samples:
+        if s.get("state") == "live" and isinstance(s.get("mono"), (int, float)):
+            out.setdefault(s.get("since"), []).append(s)
+    return out
+
+
+def slope_per_min(points):
+    """Least-squares slope (value per minute) of (mono seconds, value) points; None with fewer than 3."""
+    if len(points) < 3:
+        return None
+    xs = [x for x, _ in points]
+    ys = [y for _, y in points]
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    var = sum((x - mx) ** 2 for x in xs)
+    if var <= 0:
+        return None
+    return 60.0 * sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / var
+
+
+def lifetime(samples):
+    """Per renderer run: absolute counters at the first and last monitored sample, and the writer offset."""
+    out = []
+    for since, run in runs(samples).items():
+        first, last = run[0], run[-1]
+        offs = [(s["mono"], counter(s, "av_writer_offset_ms", "audio_health")) for s in run]
+        offs = [(m, o) for m, o in offs if o is not None]
+        fps = next((s["render"].get("fps") for s in run if isinstance(s.get("render"), dict)), None)
+
+        def absolute(rec):
+            d = {k: counter(rec, k, "audio_health") for k in AUDIO_LIFETIME_KEYS}
+            d.update({k: counter(rec, k) for k in KEYS})
+            return d
+        f_abs = absolute(first)
+        media = {}
+        if f_abs.get("samples_written") is not None:
+            media["audio_s"] = round(f_abs["samples_written"] / 48000.0, 1)
+        if fps and f_abs.get("rendered") is not None and f_abs.get("repeated") is not None:
+            media["video_s"] = round((f_abs["rendered"] + f_abs["repeated"]) / float(fps), 1)
+        out.append({
+            "since": since, "samples": len(run), "monitored_min": round((last["mono"] - first["mono"]) / 60.0, 1),
+            "first": f_abs, "last": absolute(last), "media_written_before_first_sample": media,
+            "offset_first_ms": offs[0][1] if offs else None, "offset_last_ms": offs[-1][1] if offs else None,
+            "offset_min_ms": min(o for _, o in offs) if offs else None,
+            "offset_max_ms": max(o for _, o in offs) if offs else None,
+            "offset_trend_ms_per_min": (round(slope_per_min(offs), 2) if slope_per_min(offs) is not None
+                                        else None),
+        })
+    return out
+
+
 class Tally:
     def __init__(self):
         self.wall, self.n = 0.0, {k: 0 for k in KEYS + ("mixer_resyncs", "write_stalls")}
         self.speed_media = self.speed_wall = 0.0
-        self.views, self.sys = set(), []
+        self.views, self.sys, self.offsets = set(), [], []
 
     def add(self, b, wall, d):
         self.wall += wall
@@ -87,6 +152,12 @@ class Tally:
             self.speed_media += d["speed"] * wall
             self.speed_wall += wall
         self.views.add(str(b.get("view")))
+        off = counter(b, "av_writer_offset_ms", "audio_health")
+        if off is not None:
+            self.offsets.append(off)
+
+    def offset(self):
+        return statistics.median(self.offsets) if self.offsets else None
 
     def rate(self, k):
         return self.n[k] / self.wall if self.wall else 0.0
@@ -147,14 +218,30 @@ def report(folder):
     paths = sorted({json.dumps(s["render"], sort_keys=True) for s in samples if isinstance(s.get("render"), dict)})
     lines.append("Render path: " + ("; ".join(paths) if paths else "not reported"))
     lines.append(f"Live time measured by the monitor: {total.wall / 60:.1f} min. Nominal frames/s: {fmt(nominal)}")
+    lines.append("Counters in the tables are changes between monitored samples: they cover the monitored time only.")
     lines.append(f"Whole run: pictures/s {total.rate('rendered'):.2f}; frames sent/s {total.sent():.2f}; "
                  f"repeats {total.repeat_pct():.1f} %; passes over a slot {total.overrun_pct():.1f} %; "
                  f"resets {total.n['resets']}; FFmpeg speed {fmt(total.speed(), 3)}; "
-                 f"mixer resyncs {total.n['mixer_resyncs']}; audio write stalls {total.n['write_stalls']}")
+                 f"mixer resyncs during monitoring {total.n['mixer_resyncs']}; audio write stalls during monitoring "
+                 f"{total.n['write_stalls']}")
     offs = [counter(s, "av_writer_offset_ms", "audio_health") for s in samples if s.get("state") == "live"]
     offs = [o for o in offs if o is not None]
     if offs:
         lines.append(f"A/V writer offset: min {min(offs):.0f} ms, max {max(offs):.0f} ms, spread {max(offs) - min(offs):.0f} ms")
+    lines += ["", "Each renderer run, absolute counters (the first sample's values happened before monitoring began):"]
+    for r in lifetime(samples):
+        f, la = r["first"], r["last"]
+
+        def few(d):
+            return ", ".join(f"{k} {fmt(d.get(k), 0) if k != 'write_stall_s' else fmt(d.get(k), 2)}"
+                             for k in ("mixer_resyncs", "write_stalls", "write_stall_s", "resets", "mic_chunks_dropped"))
+        lines.append(f"  run since {r['since']}: {r['samples']} samples over {r['monitored_min']} min")
+        lines.append(f"    at the first sample: {few(f)}; media written {json.dumps(r['media_written_before_first_sample'])}")
+        lines.append(f"    at the last sample:  {few(la)}")
+        lines.append(f"    writer offset: first {fmt(r['offset_first_ms'], 0)} ms, last {fmt(r['offset_last_ms'], 0)} ms, "
+                     f"range {fmt(r['offset_min_ms'], 0)} to {fmt(r['offset_max_ms'], 0)} ms, trend "
+                     f"{fmt(r['offset_trend_ms_per_min'], 2)} ms/min")
+    lines.append("  The offset includes frames queued inside FFmpeg; a spread is not a trend.")
     lines += ["", "By view (mode / view / set):",
               f"  {'view':40s} {'minutes':>7s} {'pictures/s':>10s} {'repeats %':>9s} {'sent/s':>7s} "
               f"{'over-slot %':>11s} {'resets':>6s} {'speed':>6s}"]
@@ -167,14 +254,14 @@ def report(folder):
         lines.append(f"  {key:16s} median {fmt(med(system, key), 2)}  min {fmt(min(vals, default=None), 2)}"
                      f"  max {fmt(max(vals, default=None), 2)}")
     lines += ["", "By minute (monitor clock):",
-              "  min  pictures/s  sent/s  over-slot %  resets  speed  views                 box2 CPU  FFmpeg CPU  clock"]
+              "  min  pictures/s  sent/s  over-slot %  resets  speed  views                 box2 CPU  FFmpeg CPU  clock  A/V ms"]
     for k, t in sorted(by_minute(samples, system).items()):
         if t.wall <= 0:
             continue
         lines.append(f"  {k:4d}  {t.rate('rendered'):9.2f}  {t.sent():6.2f}  {t.overrun_pct():11.1f}  {t.n['resets']:6d}"
                      f"  {fmt(t.speed(), 3):>5s}  {','.join(sorted(t.views)):20s}"
                      f"  {fmt(med(t.sys, 'box2_cpu_pct')):>8s}  {fmt(med(t.sys, 'ffmpeg_cpu_pct')):>10s}"
-                     f"  {fmt(med(t.sys, 'cpu_clock_ratio'), 2):>5s}")
+                     f"  {fmt(med(t.sys, 'cpu_clock_ratio'), 2):>5s}  {fmt(t.offset(), 0):>6s}")
     return "\n".join(lines), 0
 
 

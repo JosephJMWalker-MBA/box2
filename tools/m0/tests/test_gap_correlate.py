@@ -88,18 +88,24 @@ class GapCorrelationTests(unittest.TestCase):
         data = gc.load_folder(self.share)
         return gc.correlate(data, *gc.parse_gap(gap, datetime(2026, 12, 11).date()))
 
-    def test_speech_while_not_framed_points_at_the_tracking_gate(self):
+    def test_sound_while_not_framed_names_the_framed_test_and_what_is_not_recorded(self):
         r = self.run_gap()
-        self.assertIn("tracking gate", r["verdict"])
+        self.assertEqual(r["cause"], "not_framed_with_sound")
+        self.assertIn("not framed by the deployed test", r["verdict"])
+        self.assertIn("not recorded", r["verdict"])           # never "speech" or "on the stage"
+        self.assertNotIn("speech reached", r["verdict"])
+        self.assertTrue(any("physical stage occupancy" in n for n in r["not_recorded"]))
         self.assertEqual(r["tracker"]["at_start"]["state"], "lost")
         self.assertEqual(r["captions"], {"inside": 0, "last_before": "21:10:24", "first_after": "21:17:02"})
         self.assertLess(r["framed_s"], 60)
-        self.assertGreater(r["integrity"]["speech_samples"], 20)
+        self.assertGreater(r["framed_flag"]["off"], 20)
+        self.assertEqual(r["framed_flag"]["on"], 0)
+        self.assertGreater(r["integrity"]["sound_samples"], 20)
 
     def test_two_faces_are_reported_as_the_ambiguous_wait(self):
         self.journal[1] = jline(21, 10, 6, "Stage Director state: ambiguous, action: hold_wide, candidates: 2")
         r = self.run_gap()
-        self.assertIn("tracking gate", r["verdict"])
+        self.assertEqual(r["cause"], "not_framed_with_sound")
         self.assertTrue(any("AMBIGUOUS" in s for s in r["supports"]))
         self.assertEqual(r["tracker"]["max_candidates"], 2)
 
@@ -109,7 +115,7 @@ class GapCorrelationTests(unittest.TestCase):
         r = self.run_gap()
         self.assertIn("microphone check", r["verdict"])
         self.assertGreater(r["integrity"]["mic_not_verified"], 20)
-        self.assertEqual(r["integrity"]["speech_samples"], 0)  # a muted reading is not silence on stage
+        self.assertEqual(r["integrity"]["sound_samples"], 0)  # a muted reading is not quiet on stage
 
     def test_a_view_change_comes_first(self):
         self.journal.insert(1, jline(21, 9, 40, "Stage Director view transition: stage -> privacy"))
@@ -122,15 +128,40 @@ class GapCorrelationTests(unittest.TestCase):
         self.journal = [jline(21, 1, 0, "Stage Director state: tracking, action: track_face, candidates: 1")]
         self.integrity = every_15s(21, 9, 0, 21, 18, 0, asr=2500.0)
         r = self.run_gap()
+        self.assertEqual(r["cause"], "framed_captions_stalled")
         self.assertIn("caption engine", r["verdict"])
         self.assertEqual(r["integrity"]["asr_lag_ms_max"], 2500.0)
-        self.assertTrue(any("framed" in s for s in r["weakens"]))
+        self.assertEqual(r["framed_flag"]["caption_text_stale"], r["framed_flag"]["on"])
+        self.assertTrue(any("inside a set" in s for s in r["weakens"]))
 
     def test_framed_and_quiet_is_silence(self):
         self.sets = [{"type": "auto_set", "start_epoch": t(21, 1), "end_epoch": t(21, 40), "duration_s": 2340}]
-        self.integrity = every_15s(21, 9, 0, 21, 18, 0, level=-60.0)
+        self.integrity = every_15s(21, 9, 0, 21, 18, 0, level=-60.0, asr=800.0)
         r = self.run_gap("21:10:24-21:11:00")
-        self.assertIn("silence", r["verdict"])
+        self.assertEqual(r["cause"], "framed_quiet")
+        self.assertIn("quiet", r["verdict"])
+
+    def test_a_lost_tracker_with_a_zoomed_shot_still_counts_as_framed(self):
+        # ab97b31 counts a zoomed-in shot as framed: the flag (asr_lag_ms > 0) wins over the tracker state.
+        self.integrity = every_15s(21, 9, 0, 21, 18, 0, asr=1200.0)
+        r = self.run_gap()
+        self.assertEqual(r["tracker"]["at_start"]["state"], "lost")
+        self.assertGreater(r["tracker"]["lost_or_acquiring_s"], 300)
+        self.assertEqual(r["framed_flag"]["off"], 0)
+        self.assertNotIn("not framed", r["verdict"])
+        self.assertTrue(any("does not decide the flag" in s for s in r["supports"]))
+
+    def test_framing_on_and_off_inside_the_gap_is_intermittent(self):
+        self.integrity = [dict(x, asr_lag_ms=(0.0 if i % 2 else 900.0))
+                          for i, x in enumerate(every_15s(21, 9, 0, 21, 18, 0))]
+        r = self.run_gap()
+        self.assertEqual(r["cause"], "framing_intermittent")
+
+    def test_before_the_first_caption_the_flag_is_unknown_and_sets_decide(self):
+        self.captions = [{"start_epoch": t(21, 17, 2), "end_epoch": t(21, 17, 9), "words": 9}]
+        r = self.run_gap()
+        self.assertEqual(r["framed_flag"]["on"] + r["framed_flag"]["off"], 0)
+        self.assertEqual(r["cause"], "not_framed_with_sound")   # from sets.jsonl: < 2 % of the gap in a set
 
     def test_no_samples_is_insufficient_not_a_cause(self):
         self.integrity = []
@@ -158,6 +189,69 @@ class GapCorrelationTests(unittest.TestCase):
         self.assertNotIn("private line", out.getvalue())
         self.assertIn("## 21:10:24 to 21:17:02", out.getvalue())
         self.assertIn("## 21:48:19 to 21:49:25", out.getvalue())
+
+
+FIXTURE = M0_DIR / "tests" / "fixtures" / "dec11_caption_gaps_sanitized.json"
+
+
+class Dec11CaptionGapRegressionTests(unittest.TestCase):
+    """Sanitized Dec 11, 2026 records (numbers, states and times; no caption text, addresses or hosts).
+
+    The first summary called gaps 1 and 2 "speech reached the microphone while the performer was not framed",
+    which claims speech and presence that no record shows, and called gap 3 the caption engine on the basis of
+    sets.jsonl only. These tests pin what the records do show."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = json.loads(FIXTURE.read_text())
+        tmp = Path(tempfile.mkdtemp(prefix="box2-dec11-gaps-"))
+        cls.addClassCleanup(shutil.rmtree, tmp, True)
+        share = tmp / "shareable"
+        share.mkdir()
+        (share / "journal.txt").write_text("===== box2-stream.service\n" + "\n".join(cls.fx["journal"]) + "\n")
+        (share / "integrity_window.jsonl").write_text("".join(json.dumps(x) + "\n" for x in cls.fx["integrity"]))
+        (share / "sets_window.json").write_text(json.dumps(cls.fx["sets"]))
+        (share / "audit_window.jsonl").write_text("")
+        (share / "caption_timing_window.jsonl").write_text("".join(json.dumps(x) + "\n" for x in cls.fx["captions"]))
+        data = gc.load_folder(share)
+        day = datetime(2026, 12, 11).date()
+        cls.r = [gc.correlate(data, *gc.parse_gap(g, day)) for g in cls.fx["gaps"]]
+
+    def test_the_fixture_carries_no_identifiers_or_caption_text(self):
+        text = FIXTURE.read_text()
+        for needle in ("nvr://", "rtmp", "<IPv4>", '"text"', "camera_source_id", "mic_source_id", "room_id"):
+            self.assertNotIn(needle, text)
+
+    def test_gap1_flag_off_throughout_with_sound_and_no_speech_claim(self):
+        r = self.r[0]
+        self.assertEqual(r["cause"], "not_framed_with_sound")
+        self.assertEqual((r["framed_flag"]["on"], r["framed_flag"]["off"]), (2, 25))  # on only at both edges
+        self.assertGreaterEqual(r["integrity"]["sound_samples"], 15)
+        self.assertEqual(r["integrity"]["mic_not_verified"], 0)
+        self.assertIn("not recorded", r["verdict"])
+
+    def test_gap2_flag_off_in_the_middle_with_loud_sound(self):
+        r = self.r[1]
+        self.assertEqual(r["cause"], "not_framed_with_sound")
+        self.assertEqual((r["framed_flag"]["on"], r["framed_flag"]["off"]), (1, 4))
+        self.assertGreater(r["tracker"]["lost_or_acquiring_s"], 55)
+        self.assertGreaterEqual(r["integrity"]["level_dbfs_max"], -18.0)
+
+    def test_gap3_is_two_things_a_short_framing_loss_and_no_caption_text_while_framed(self):
+        # The first summary called this the caption engine alone; the flag was off in 2 of 5 samples
+        # (tracker lost about 6 s) and the caption text did not change in all 3 framed, loud samples.
+        r = self.r[2]
+        self.assertEqual(r["cause"], "framing_intermittent")
+        self.assertEqual((r["framed_flag"]["on"], r["framed_flag"]["off"]), (3, 2))
+        self.assertEqual(r["framed_flag"]["caption_text_stale"], 3)
+        self.assertIn("caption engine also produced no text", r["verdict"])
+        self.assertLessEqual(r["tracker"]["lost_or_acquiring_s"], 10)
+        self.assertEqual(r["captions"]["inside"], 1)
+
+    def test_every_verdict_lists_what_the_records_cannot_show(self):
+        for r in self.r:
+            self.assertEqual(len(r["not_recorded"]), 4)
+            self.assertNotIn("speech reached", r["verdict"])
 
 
 if __name__ == "__main__":

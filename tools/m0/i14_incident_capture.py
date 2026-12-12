@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Issue #14: read-only, redacted evidence for a show start that did not happen (run by the owner).
+"""Issue #14: read-only, redacted evidence about a scheduled show start (run by the owner).
 
 Run it on the Jetson BEFORE any restart, deployment or fix, so the evidence is preserved as it is:
 
@@ -8,8 +8,10 @@ Run it on the Jetson BEFORE any restart, deployment or fix, so the evidence is p
 
 It writes one folder and one .tar.gz in your home folder (``box2-i14-evidence-<UTC>``):
 
-* ``summary.md``: the first failed transition with timestamps and reason codes, what was requested, what
-  the authority kernel permitted and what the stream reported on air, and what is still uncertain;
+* ``summary.md``: what the authority did at the scheduled start (on time, late, or never public) with
+  timestamps and reason codes; separately, whether the stream was running and switched to the stage view
+  (broadcast availability, which the authority alone does not prove); what was requested, what the kernel
+  permitted and what the stream reported, and what is still uncertain;
 * ``timeline.jsonl``: audit events in the window (mode changes, authority changes, owner commands, session
   events), with names, consent references, titles and notes removed;
 * ``state.json`` / ``status.json`` / ``ticker_flags.json`` / ``schedule_config.json``: the fields that decide
@@ -52,6 +54,7 @@ STATUS_KEYS = ("state", "since", "updated", "restarts", "last_error", "operating
 JOURNAL_PATTERNS = ("Authority:", "view transition", "capture:", "problem:", "streaming", "SHOW START",
                     "Show start", "Traceback", "restarting", "ffmpeg exited", "recovered", "rollover",
                     "private rehearsal", "room camera")
+PUBLIC_MODES = ("public_stage", "public_rehearsal")
 DECIDING_COMMANDS = {"standby", "privacy", "brb", "private", "auto", "done", "stage", "showtime", "on", "off",
                      "test", "finish", "cancel", "restore-standby", "rehearse", "show_start", "show_hold",
                      "show_end", "show_arm"}
@@ -95,6 +98,67 @@ def parse_ts(entry: Dict[str, Any]) -> Optional[datetime]:
         return None
 
 
+def journal_ts(line: str) -> Optional[datetime]:
+    """The timestamp journalctl -o short-iso puts first on a line."""
+    try:
+        dt = datetime.fromisoformat(line.split(" ", 1)[0])
+    except (ValueError, IndexError):
+        return None
+    return dt if dt.tzinfo else None
+
+
+def authority_at_start(changes: List[Dict[str, Any]], start_u: datetime, grace_min: int = 10) -> Dict[str, Any]:
+    """What the authority did at the scheduled start, from mode_change audit rows (any order).
+
+    A change stamped exactly at the start counts as in effect at the start: the kernel decides at the start
+    instant, and audit timestamps have one-second resolution."""
+    rows = sorted((r for r in changes if parse_ts(r)), key=parse_ts)
+    before = [r for r in rows if parse_ts(r) <= start_u]
+    after = [r for r in rows if start_u < parse_ts(r) <= start_u + timedelta(minutes=grace_min)]
+    in_effect = before[-1] if before else None
+    out: Dict[str, Any] = {
+        "in_effect_at_start": ({"mode": in_effect.get("mode"), "reason": in_effect.get("reason"),
+                                "since_local": in_effect.get("ts_local")} if in_effect else None),
+        "changes_after": [{"at_local": r.get("ts_local"), "previous": r.get("previous"), "mode": r.get("mode"),
+                           "reason": r.get("reason")} for r in after]}
+    if in_effect and in_effect.get("mode") in PUBLIC_MODES:
+        public, result = in_effect, "on_time"
+    else:
+        public = next((r for r in after if r.get("mode") in PUBLIC_MODES), None)
+        result = "late" if public else "not_public"
+    out["result"] = result
+    if public:
+        out.update(at_local=public.get("ts_local"), previous=public.get("previous"), mode=public.get("mode"),
+                   reason=public.get("reason"), delay_s=round((parse_ts(public) - start_u).total_seconds(), 1))
+    return out
+
+
+def broadcast_at_start(journal_lines: List[str], status: Dict[str, Any], start: datetime,
+                       grace_min: int = 10) -> Dict[str, Any]:
+    """Whether the stream was running across the start and switched to the stage view (from the journal and
+    the stream's own status). Says nothing about what Twitch viewers received."""
+    stage = None
+    for ln in journal_lines:
+        ts = journal_ts(ln)
+        if ts and "view transition" in ln and "-> stage" in ln and start - timedelta(seconds=1) <= ts \
+                <= start + timedelta(minutes=grace_min):
+            stage = ts
+            break
+    since = None
+    try:
+        since = datetime.strptime(str(status.get("since")), "%Y-%m-%d %H:%M:%S").replace(tzinfo=start.tzinfo)
+    except (TypeError, ValueError):
+        pass
+    restarts = status.get("restarts")
+    running = (status.get("state") == "live" and since is not None and since <= start and restarts == 0)
+    return {"stage_view_at_local": stage.isoformat(timespec="seconds") if stage else None,
+            "stage_view_delay_s": round((stage - start).total_seconds(), 1) if stage else None,
+            "stream_state_now": status.get("state"), "stream_since_local": since.isoformat() if since else None,
+            "stream_restarts": restarts, "running_across_start": running,
+            "not_measured": ["what Twitch viewers received (the VOD at the start time)",
+                             "encoder delivery speed during the show (the P1 capture)"]}
+
+
 def redact_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     out = {k: v for k, v in entry.items() if k in SAFE_AUDIT_KEYS}
     dropped = sorted(k for k in entry if k not in SAFE_AUDIT_KEYS)
@@ -116,6 +180,7 @@ class Capture:
     def __init__(self, args):
         self.args = args
         self.box2 = Path(args.box2_dir).expanduser()
+        self.journal_lines: List[str] = []
         day = datetime.strptime(args.date, "%Y-%m-%d").date()
         zone = _zone()
         self.t0 = datetime.combine(day, datetime.strptime(args.start, "%H:%M").time(), zone)
@@ -217,6 +282,8 @@ class Capture:
             raw = run_readonly(["journalctl", "--user", "-u", unit, "--since", since, "--until", until,
                                 "-o", "short-iso", "--no-pager"], timeout=60)
             keep = [ln for ln in raw.splitlines() if any(p in ln for p in JOURNAL_PATTERNS) or ln.startswith("[")]
+            if unit == "box2-stream.service":
+                self.journal_lines = keep
             parts.append(f"=== {unit} ({len(keep)} matching lines of {len(raw.splitlines())})\n" + "\n".join(keep))
         self.write("journal.txt", "\n\n".join(parts))
 
@@ -262,31 +329,61 @@ class Capture:
             "window_open": bool(win), "caveat": "uses state.json as it is NOW; if it changed after the incident, "
                                                 "the timeline is the evidence"}
 
-    # -- the first failed transition --------------------------------------------------------------
+    # -- authority at the start, then broadcast availability (separate questions) ------------------
     def analyse(self) -> List[str]:
         start_u = self.show_start.astimezone(timezone.utc)
         rows = self.before + self.rows
         changes = [r for r in rows if r.get("event") == "mode_change" and parse_ts(r)]
-        before = [r for r in changes if parse_ts(r) <= start_u]
-        after = [r for r in changes if start_u < parse_ts(r) <= start_u + timedelta(minutes=10)]
         cmds = [r for r in rows if r.get("command") in DECIDING_COMMANDS or r.get("event") in (
             "private_rehearsal_expired", "service_start")]
-        lines = [f"# Issue #14 incident evidence ({self.show_start.date()})", "",
+        lines = [f"# Issue #14 show-start evidence ({self.show_start.date()})", "",
                  f"Captured {self.facts['captured_utc']} UTC, read-only. Window {self.t0:%H:%M}-{self.t1:%H:%M} ET.", ""]
-        lines.append("## The first failed transition")
-        if before:
-            last = before[-1]
-            lines.append(f"* Mode in effect at the scheduled start {self.show_start:%H:%M}: **{last.get('mode')}** "
-                         f"({last.get('reason')}), since {last.get('ts_local')}.")
+        a = authority_at_start(changes, start_u)
+        self.facts["authority_at_start"] = a
+        lines.append(f"## Authority at the scheduled start {self.show_start:%H:%M}")
+        ie = a["in_effect_at_start"]
+        if a["result"] == "on_time":
+            lines.append(f"* **Authority transition: ON TIME.** {a.get('previous')} -> {a['mode']} ({a['reason']}) "
+                         f"at {a['at_local']}, {abs(a['delay_s']):.0f} s "
+                         f"{'after' if a['delay_s'] > 0 else 'before'} the scheduled start.")
+        elif a["result"] == "late":
+            lines.append(f"* **Authority transition: LATE.** At the start the mode was {ie and ie['mode']} "
+                         f"({ie and ie['reason']}); {a.get('previous')} -> {a['mode']} ({a['reason']}) followed at "
+                         f"{a['at_local']}, {a['delay_s']:.0f} s after the start.")
         else:
-            lines.append(f"* No mode change was recorded in the {self.args.lookback_hours} h before the start: the "
-                         "mode in effect came from the service start or earlier (see services.txt).")
-        if after:
-            lines.append("* Mode changes in the 10 minutes after the start: " + "; ".join(
-                f"{r.get('ts_local')} {r.get('previous')}->{r.get('mode')} ({r.get('reason')})" for r in after))
+            if ie:
+                lines.append(f"* Mode in effect at the scheduled start {self.show_start:%H:%M}: **{ie['mode']}** "
+                             f"({ie['reason']}), since {ie['since_local']}.")
+            else:
+                lines.append(f"* No mode change was recorded in the {self.args.lookback_hours} h before the start: "
+                             "the mode in effect came from the service start or earlier (see services.txt).")
+            if a["changes_after"]:
+                lines.append("* **Authority transition: NOT PUBLIC.** Mode changes in the 10 minutes after the start, "
+                             "none to a public stage mode: " + "; ".join(
+                                 f"{c['at_local']} {c['previous']}->{c['mode']} ({c['reason']})" for c in a["changes_after"]))
+            else:
+                lines.append("* **Authority transition: NOT PUBLIC. No mode change was recorded in the 10 minutes after "
+                             "the start.** The authority did not request the public stage (a timer reaching zero is not "
+                             "permission to show the room).")
+        after_cmds = [r for r in cmds if parse_ts(r) and start_u < parse_ts(r) <= start_u + timedelta(minutes=10)
+                      and r.get("event") == "operator_command"]
+        if after_cmds:
+            followed = [c for c in a["changes_after"]]
+            lines.append("* Owner commands in the 10 minutes after the start: " + ", ".join(
+                f"{r.get('ts_local')} {r.get('command')}" for r in after_cmds) + (
+                "; no mode change followed them." if not followed else "; mode changes in that time are listed above."))
+
+        b = broadcast_at_start(self.journal_lines, self.facts.get("status", {}), self.show_start)
+        self.facts["broadcast_at_start"] = b
+        lines += ["", "## Broadcast availability (a separate question from authority)"]
+        lines.append(f"* Stage view selected: {b['stage_view_at_local'] + ' (journal: view transition to stage)' if b['stage_view_at_local'] else 'no view transition to the stage in the captured journal lines'}.")
+        if b["running_across_start"]:
+            lines.append(f"* Stream process: live now, running since {b['stream_since_local']} with "
+                         f"{b['stream_restarts']} restarts, so it was running across the start.")
         else:
-            lines.append("* **No mode change was recorded in the 10 minutes after the start.** The authority did "
-                         "not request the public stage (a timer reaching zero is not permission to show the room).")
+            lines.append(f"* Stream process: state now {b['stream_state_now']}, since {b['stream_since_local']}, "
+                         f"restarts {b['stream_restarts']}: running across the start is NOT established.")
+        lines.append("* Not measured by this capture: " + "; ".join(b["not_measured"]) + ".")
         blocked = [r for r in self.rows if r.get("event") in ("show_start_blocked", "show_start_not_verified",
                                                               "show_start_verified")]
         for r in blocked:

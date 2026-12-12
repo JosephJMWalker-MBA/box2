@@ -5,6 +5,10 @@
 - **Nothing changed in production.** Nothing was deployed, restarted or reconfigured, and no camera, NVR, Twitch or BOX 2 setting was touched.
 - **Unchanged:** hotfix `5e74895` and all earlier evidence. The standalone program engine (`tools/program_engine/`) is not touched.
 
+**Later on Dec 12:** the owner's captures arrived. They are read in `DEC11_EVIDENCE_RECONCILIATION_2026-12-12.md`, which is later than this record where the two differ. In particular:
+- **Show start:** the 9 PM authority transition was **on time**. Viewer-side availability is unmeasured.
+- **Caption gaps:** they are explained by the framed flag, not by recorded occupancy.
+
 Every finding below is read from `ab97b31`, the revision production was rolled back to on Dec 11 at 3:39 PM. Line numbers refer to that revision.
 
 ## 1. Evidence that is about to be lost

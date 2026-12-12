@@ -82,6 +82,75 @@ BEFORE = Manifest("docs/hotfix/p1/expected-before-ab97b31.sha256",
                   "e776f9a24e8c1587c0d7cd60884c56e21f2987028cb7384068f042e513529548", 34, "ab97b31")
 AFTER = Manifest("docs/hotfix/p1/expected-after-5e74895.sha256",
                  "944e994cf72df4c0446827aa0f84145ac906b1568807d014265c07fd69bcc889", 35, "5e74895")
+
+
+@dataclass(frozen=True)
+class Target:
+    """One install track. Both start from ab97b31 and roll back to it; each keeps its own records and worktree."""
+    name: str
+    title: str
+    commit: str
+    chain: Tuple[str, ...]
+    chain_text: str
+    bundle_rel: str
+    bundle_sha256: str
+    bundle_ref: str
+    after: Manifest
+    records_dir: str
+    hotfix_dir: str
+    reports_speed: bool          # the new code writes speed_60s to status.json
+    evidence_globs: Tuple[str, ...]
+    runbook: str
+    marker: str                  # what status.json shows when the new code is running
+
+
+TARGETS = {
+    "p1": Target("p1", "the P1 hotfix", HOTFIX_COMMIT, HOTFIX_CHAIN, "5e74895 <- c74ccbb <- ab97b31", BUNDLE_REL,
+                 BUNDLE_SHA256, BUNDLE_REF, AFTER, "box2-p1-install", "box2-p1-hotfix", True,
+                 ("box2-p1-evidence-*/shareable",), "P1_INSTALL_DAY.md", "frame clock"),
+    # Issue #14 alone: c74ccbb is ab97b31 plus the show-start fix. Its 35 installed files equal 5e74895's except
+    # box2_stream.py, so the same installer and file lists apply. It reports `show`, never `frame_clock`.
+    "show-start": Target("show-start", "the show-start fix", ISSUE14_COMMIT, (ISSUE14_COMMIT, DEPLOYED_COMMIT),
+                         "c74ccbb <- ab97b31", "docs/hotfix/issue14/issue14-hotfix.bundle",
+                         "24793e8a1e8a98afd906da883d6adac45b6a83bc3451abdeff8bed83b17878ff",
+                         "refs/heads/i14-hotfix-ab97b31",
+                         Manifest("docs/hotfix/issue14/expected-after-c74ccbb.sha256",
+                                  "d08019efac252330954e7c8d52b4819f951a338b3b2ddb071660efd17d001a3b", 35, "c74ccbb"),
+                         "box2-showstart-install", "box2-showstart-hotfix", False,
+                         ("box2-i14-evidence-*", "box2-p1-evidence-*/shareable"), "SHOW_START_INSTALL.md",
+                         "show-start status"),
+}
+TARGET = TARGETS["p1"]
+
+
+def select_target(name: str) -> Target:
+    """Point the pinned facts at one install track (the default, p1, leaves them exactly as they were)."""
+    global TARGET, HOTFIX_COMMIT, HOTFIX_CHAIN, BUNDLE_REL, BUNDLE_SHA256, BUNDLE_REF, AFTER, NEXT
+    TARGET = TARGETS[name]
+    HOTFIX_COMMIT, HOTFIX_CHAIN = TARGET.commit, TARGET.chain
+    BUNDLE_REL, BUNDLE_SHA256, BUNDLE_REF = TARGET.bundle_rel, TARGET.bundle_sha256, TARGET.bundle_ref
+    AFTER = TARGET.after
+    NEXT = next_steps(TARGET)
+    return TARGET
+
+
+def new_code_running(st: Dict[str, Any]) -> bool:
+    """Whether status.json was written by the target's code (each revision reports a block the others lack)."""
+    if TARGET.name == "p1":
+        return isinstance(st.get("frame_clock"), dict)
+    return isinstance(st.get("show"), dict) and not isinstance(st.get("frame_clock"), dict)
+
+
+def earlier_code_running(st: Dict[str, Any]) -> bool:
+    """Whether status.json was written by ab97b31 (p1 keeps its original test: no frame clock)."""
+    if TARGET.name == "p1":
+        return not isinstance(st.get("frame_clock"), dict)
+    return not isinstance(st.get("show"), dict) and not isinstance(st.get("frame_clock"), dict)
+
+
+def tool_cmd(command: str) -> str:
+    extra = "" if TARGET.name == "p1" else f" --target {TARGET.name}"
+    return f"python3 ~/box2-p1/tools/deploy/p1_install.py {command}{extra}"
 UNIT_NAME = "box2-stream.service"
 CONSOLE_UNIT = "box2-console.service"
 UNIT_REL = f"../.config/systemd/user/{UNIT_NAME}"
@@ -152,7 +221,7 @@ class Paths:
 
     @property
     def records(self) -> Path:
-        return self.home / "box2-p1-install"
+        return self.home / TARGET.records_dir
 
     @property
     def checkpoints(self) -> Path:
@@ -165,7 +234,7 @@ class Paths:
     def from_env(cls, hotfix: Optional[str] = None) -> "Paths":
         home = Path(os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir)
         return cls(home=home, tools=Path(__file__).resolve().parents[2],
-                   hotfix=Path(hotfix).expanduser() if hotfix else home / "box2-p1-hotfix")
+                   hotfix=Path(hotfix).expanduser() if hotfix else home / TARGET.hotfix_dir)
 
 
 def short(p: Path, home: Path) -> str:
@@ -387,16 +456,16 @@ def git(paths_dir: Path, *args: str, timeout: float = 60.0) -> Tuple[int, str, s
 
 
 def check_hotfix(paths: Paths) -> Check:
-    """The installer will copy exactly the 5e74895 files: HEAD, a clean tree, the sources and the lists."""
+    """The installer will copy exactly the target's files: HEAD, a clean tree, the sources and the lists."""
     name, where = "hotfix", short(paths.hotfix, paths.home)
     if not (paths.hotfix / ".git").exists():
-        return Check(FAIL, name, f"{where} does not exist yet: run `p1_install.py fetch-hotfix` (CP1)")
+        return Check(FAIL, name, f"{where} does not exist yet: run `{tool_cmd('fetch-hotfix')}` (CP1)")
     rc, head, err = git(paths.hotfix, "rev-parse", "HEAD")
     if rc != 0 or head.strip() != HOTFIX_COMMIT:
         return Check(FAIL, name, f"{where} is at {head.strip()[:12] or err.strip()[:60]}, not {HOTFIX_COMMIT[:12]}")
-    rc, chain, _ = git(paths.hotfix, "log", "-3", "--format=%H")
+    rc, chain, _ = git(paths.hotfix, "log", f"-{len(HOTFIX_CHAIN)}", "--format=%H")
     if rc != 0 or tuple(chain.split()) != HOTFIX_CHAIN:
-        return Check(FAIL, name, f"{where}: history is not 5e74895 <- c74ccbb <- ab97b31")
+        return Check(FAIL, name, f"{where}: history is not {TARGET.chain_text}")
     rc, dirty, err = git(paths.hotfix, "status", "--porcelain", "--untracked-files=all")
     if rc != 0:
         return Check(FAIL, name, f"{where}: git status failed ({err.strip()[:60]})")
@@ -410,7 +479,7 @@ def check_hotfix(paths: Paths) -> Check:
         return Check(FAIL, name, str(exc))
     problems = verify_files(entries, lambda rel: hotfix_source(paths, rel))
     if problems:
-        return Check(FAIL, name, f"{where}: {len(problems)} source files do not match the 5e74895 manifest: "
+        return Check(FAIL, name, f"{where}: {len(problems)} source files do not match the {AFTER.label} manifest: "
                      + "; ".join(problems[:5]))
     staged = sorted(str(p.relative_to(paths.hotfix)) for p in (paths.hotfix / "stage_director").rglob("*.py")
                     if "tests" not in p.relative_to(paths.hotfix).parts and "__pycache__" not in p.parts)
@@ -423,8 +492,8 @@ def check_hotfix(paths: Paths) -> Check:
         return Check(FAIL, name, f"{where}: installer unreadable ({exc})")
     if runtime != RUNTIME_FILES or refs != REFERENCE_FILES:
         return Check(FAIL, name, f"{where}: the installer's file lists are not the ones this tool restores")
-    return Check(PASS, name, f"{where} at {HOTFIX_COMMIT[:12]} (on c74ccbb, ab97b31), clean; "
-                 f"all {len(entries)} source files match the 5e74895 manifest")
+    return Check(PASS, name, f"{where} at {HOTFIX_COMMIT[:12]} ({TARGET.chain_text}), clean; "
+                 f"all {len(entries)} source files match the {AFTER.label} manifest")
 
 
 # ------------------------------------------------------------------------------------------ service
@@ -534,31 +603,69 @@ class Lock:
     def __enter__(self):
         Records(self.paths).ensure_dir()
         self.f = open(self.paths.records / ".lock", "w")
+        self.others = []
         try:
             fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # The other track's lock too, if that track has records: the two never run at once.
+            for t in TARGETS.values():
+                other = self.paths.home / t.records_dir
+                if other != self.paths.records and other.is_dir():
+                    f = open(other / ".lock", "a")
+                    self.others.append(f)
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            self.__exit__()
             raise Refused("another p1_install.py command is running")
         return self
 
     def __exit__(self, *exc):
+        for f in getattr(self, "others", []):
+            try:
+                fcntl.flock(f, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            f.close()
+        self.others = []
         if self.f:
-            fcntl.flock(self.f, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_UN)
+            except OSError:
+                pass
             self.f.close()
+            self.f = None
 
 
-NEXT = {
-    "new": "CP1  python3 ~/box2-p1/tools/deploy/p1_install.py fetch-hotfix",
-    "hotfix": "CP2  the Dec 7 evidence and the camera presets (P1_INSTALL_DAY.md, CP2), then CP3 preserve",
-    "preserved": "CP4  python3 ~/box2-p1/tools/deploy/p1_install.py stage",
-    "staged": "CP5  python3 ~/box2-p1/tools/deploy/p1_install.py install",
-    "installed": "CP6  python3 ~/box2-p1/tools/deploy/p1_install.py restart   (now: do not leave it installed "
-                 "but not running)",
-    "restarted": "CP7  the smoke test (P1_INSTALL_DAY.md, CP7)",
-    "restart_failed": "R    python3 ~/box2-p1/tools/deploy/p1_install.py rollback   (or send the output)",
-    "rolled_back": "send the output; the hotfix is not installed",
-    "inconsistent": "STOP: production files are not in a verified state. Do not restart anything. Send the output "
-                    "and ~/box2-p1-install/checkpoints.jsonl",
-}
+def next_steps(t: "Target") -> Dict[str, str]:
+    if t.name == "p1":
+        return {
+            "new": "CP1  python3 ~/box2-p1/tools/deploy/p1_install.py fetch-hotfix",
+            "hotfix": "CP2  the Dec 7 evidence and the camera presets (P1_INSTALL_DAY.md, CP2), then CP3 preserve",
+            "preserved": "CP4  python3 ~/box2-p1/tools/deploy/p1_install.py stage",
+            "staged": "CP5  python3 ~/box2-p1/tools/deploy/p1_install.py install",
+            "installed": "CP6  python3 ~/box2-p1/tools/deploy/p1_install.py restart   (now: do not leave it installed "
+                         "but not running)",
+            "restarted": "CP7  the smoke test (P1_INSTALL_DAY.md, CP7)",
+            "restart_failed": "R    python3 ~/box2-p1/tools/deploy/p1_install.py rollback   (or send the output)",
+            "rolled_back": "send the output; the hotfix is not installed",
+            "inconsistent": "STOP: production files are not in a verified state. Do not restart anything. Send the "
+                            "output and ~/box2-p1-install/checkpoints.jsonl",
+        }
+    cmd = "python3 ~/box2-p1/tools/deploy/p1_install.py {} --target " + t.name
+    return {
+        "new": "CP1  " + cmd.format("fetch-hotfix"),
+        "hotfix": f"CP2  the captures and the camera presets ({t.runbook}, CP2), then CP3 preserve",
+        "preserved": "CP4  " + cmd.format("stage"),
+        "staged": "CP5  " + cmd.format("install"),
+        "installed": "CP6  " + cmd.format("restart") + "   (now: do not leave it installed but not running)",
+        "restarted": f"CP7  the checks in {t.runbook}, CP7; the proof is the next show night's automatic start",
+        "restart_failed": "R    " + cmd.format("rollback") + "   (or send the output)",
+        "rolled_back": f"send the output; {t.title} is not installed",
+        "inconsistent": "STOP: production files are not in a verified state. Do not restart anything. Send the output "
+                        f"and ~/{t.records_dir}/checkpoints.jsonl",
+    }
+
+
+NEXT = next_steps(TARGET)
 
 
 # ------------------------------------------------------------------------------------------ CP0 diagnose
@@ -589,6 +696,22 @@ def preflight(code: Path, paths: Paths) -> Tuple[Optional[bool], str]:
     if rc != 0 or fails:
         return False, f"FAIL: {', '.join(map(str, fails)) or f'exit {rc}'}"
     return True, f"PASS ({len(results)} checks)"
+
+
+def evidence_folders(paths: Paths) -> List[Path]:
+    found: List[Path] = []
+    for g in TARGET.evidence_globs:
+        found += [p for p in paths.home.glob(g) if p.is_dir()]
+    return sorted(found, key=lambda p: (p.name if p.name != "shareable" else p.parent.name))
+
+
+def presets_record(paths: Paths) -> Optional[Path]:
+    """The camera-preset probe record: this track's own, else (show start) the one kept for P1."""
+    for d in [paths.records] + [paths.home / t.records_dir for t in TARGETS.values() if t is not TARGET]:
+        p = d / "camera-presets-before.json"
+        if p.is_file():
+            return p
+    return None
 
 
 def diagnose_checks(paths: Paths) -> Tuple[List[Check], str]:
@@ -652,7 +775,7 @@ def diagnose_checks(paths: Paths) -> Tuple[List[Check], str]:
                           "files, the unit included" + ("" if pre else " (but the records say the hotfix is "
                                                         "installed)")))
             elif which == AFTER.label:
-                add(Check(FAIL if pre else PASS, "production", f"~/box2-stream matches the hotfix 5e74895: all "
+                add(Check(FAIL if pre else PASS, "production", f"~/box2-stream matches the hotfix {AFTER.label}: all "
                           f"{AFTER.count} files" + (" (already installed, but not by this tool's records)" if pre
                                                     else "")))
             else:
@@ -678,7 +801,7 @@ def diagnose_checks(paths: Paths) -> Tuple[List[Check], str]:
             add(Check(FAIL, "preflight", str(exc)))
         if pre and (paths.hotfix / "tools" / "jetson" / "box2_stream.py").exists():
             ok, why = preflight(paths.hotfix / "tools" / "jetson" / "box2_stream.py", paths)
-            add(Check(PASS if ok else FAIL, "preflight 5e74895", f"hotfix against production settings: {why}"))
+            add(Check(PASS if ok else FAIL, f"preflight {AFTER.label}", f"hotfix against production settings: {why}"))
         size = tree_size(paths.box2)
         free = shutil.disk_usage(paths.home).free
         need = 3 * size + (1 << 30)
@@ -696,13 +819,13 @@ def diagnose_checks(paths: Paths) -> Tuple[List[Check], str]:
               f"service {'active' if active else 'NOT active'}; state {st.get('state') or 'unknown'}; status "
               f"{'%.0f s old' % age if age is not None else 'missing'}"
               + ("" if live else ": the change starts only from a live, healthy broadcast")))
-    hotfix_running = isinstance(st.get("frame_clock"), dict)
-    add(Check(INFO, "running code", "the hotfix (frame clock reported)" if hotfix_running else
-              "the earlier code (no frame clock reported)"))
+    hotfix_running = new_code_running(st)
+    add(Check(INFO, "running code", f"{TARGET.title} ({TARGET.marker} reported)" if hotfix_running else
+              f"not {TARGET.title} (no {TARGET.marker} reported)"))
     add(Check(INFO, "console", f"{CONSOLE_UNIT} {'active: restarted with the stream at CP6' if is_active(CONSOLE_UNIT) else 'not active (left alone)'}"))
 
-    evidence = sorted(paths.home.glob("box2-p1-evidence-*/shareable"))
-    add(Check(INFO if evidence else WARN, "Dec 7 evidence",
+    evidence = evidence_folders(paths)
+    add(Check(INFO if evidence else WARN, "Dec 7 evidence" if TARGET.name == "p1" else "evidence",
               f"captured: {short(evidence[-1].parent, paths.home)}" if evidence else
               "not captured yet (CP2; CP3 preserve requires it)"))
     add(Check(INFO, "records", f"{short(paths.records, paths.home)}: state '{state}'"
@@ -864,12 +987,14 @@ def cmd_preserve(paths: Paths, args) -> int:
         details: Dict[str, Any] = {"stamp": stamp}
 
         # Dec 7 evidence and the camera presets must already be kept (CP2).
-        evidence = sorted(paths.home.glob("box2-p1-evidence-*/shareable"))
-        checks.append(Check(PASS if evidence else FAIL, "Dec 7 evidence",
-                            f"{short(evidence[-1].parent, paths.home)}" if evidence else
-                            "no ~/box2-p1-evidence-<UTC>/ folder: run the CP2 capture first"))
-        presets = rec / "camera-presets-before.json"
-        probe = read_json_object(presets) if presets.exists() else None
+        evidence = evidence_folders(paths)
+        checks.append(Check(PASS if evidence else FAIL, "Dec 7 evidence" if TARGET.name == "p1" else "evidence",
+                            f"{short(evidence[-1].parent if evidence[-1].name == 'shareable' else evidence[-1], paths.home)}"
+                            if evidence else "no capture folder (" + ", ".join("~/" + g.split("/")[0] for g in
+                                                                               TARGET.evidence_globs)
+                            + "): run the CP2 capture first"))
+        presets = presets_record(paths)
+        probe = read_json_object(presets) if presets is not None else None
         if probe is not None:
             checks.append(Check(PASS, "camera presets", f"{short(presets, paths.home)} recorded"))
         elif args.presets_screenshot:
@@ -1268,7 +1393,7 @@ def cmd_install(paths: Paths, args) -> int:
         log = paths.records / f"install-{stamp}.log"
         env = dict(os.environ)
         env.setdefault("USER", pwd.getpwuid(os.getuid()).pw_name)
-        print("Running the 5e74895 installer WITHOUT --restart (the broadcast keeps running the old code):")
+        print(f"Running the {AFTER.label} installer WITHOUT --restart (the broadcast keeps running the old code):")
         records.append("install", "STARTED", None, {"log": str(log)})
         rc, out = run_logged(["bash", str(paths.hotfix / "tools" / "jetson" / "install_service.sh")], log,
                              cwd=paths.hotfix, env=env, timeout=1800)
@@ -1293,7 +1418,7 @@ def cmd_install(paths: Paths, args) -> int:
         if rc == 0:
             problems_after = verify_files(load_manifest(paths, AFTER), lambda rel: production_path(paths, rel))
             checks.append(Check(PASS if not problems_after else FAIL, "files",
-                                f"all {AFTER.count} files match 5e74895, the unit included" if not problems_after else
+                                f"all {AFTER.count} files match {AFTER.label}, the unit included" if not problems_after else
                                 f"{len(problems_after)} differ: " + "; ".join(problems_after[:6])))
             rev = installed_from(paths)
             checks.append(Check(PASS if rev == HOTFIX_COMMIT else FAIL, "metadata",
@@ -1361,7 +1486,7 @@ def wait_live(paths: Paths, old_pid: Optional[int], t0: float, hotfix: bool, hol
         pid = main_pid()
         st, age, mtime = read_status(paths)
         fresh = mtime is not None and mtime > t0 and age is not None and age <= STATUS_FRESH_S
-        code_ok = isinstance(st.get("frame_clock"), dict) == hotfix
+        code_ok = new_code_running(st) if hotfix else earlier_code_running(st)
         if not active:
             why, live_since = "service not active", None
             continue
@@ -1372,8 +1497,8 @@ def wait_live(paths: Paths, old_pid: Optional[int], t0: float, hotfix: bool, hol
             why, live_since = "status.json not written by the new process", None
             continue
         if not code_ok:
-            why = ("the new process does not report the frame clock (not the hotfix code)" if hotfix else
-                   "the new process reports the frame clock (still the hotfix code)")
+            why = (f"the new process does not report the {TARGET.marker} (not {TARGET.title})" if hotfix else
+                   f"the new process reports the {TARGET.marker} (still {TARGET.title})")
             live_since = None
             continue
         if st.get("state") != "live":
@@ -1386,6 +1511,9 @@ def wait_live(paths: Paths, old_pid: Optional[int], t0: float, hotfix: bool, hol
             continue
         if not hotfix:
             return True, f"live for {held:.0f} s on the earlier code", st
+        if not TARGET.reports_speed:
+            return True, (f"live for {held:.0f} s on {TARGET.title} (this code does not report its speed; the "
+                          f"checks in {TARGET.runbook} CP7 cover it)"), st
         speed = st.get("speed_60s")
         if isinstance(speed, (int, float)) and SPEED_RANGE[0] <= speed <= SPEED_RANGE[1]:
             return True, f"live for {held:.0f} s; speed over the last 60 s {speed:.3f}", st
@@ -1402,7 +1530,7 @@ def cmd_restart(paths: Paths, args) -> int:
             raise Refused(f"restart runs after a passing install (CP5); the records say '{state}'")
         problems = verify_files(load_manifest(paths, AFTER), lambda rel: production_path(paths, rel))
         if problems or installed_from(paths) != HOTFIX_COMMIT:
-            raise Refused("the installed files no longer match 5e74895: " + "; ".join(problems[:6] or [METADATA]))
+            raise Refused(f"the installed files no longer match {AFTER.label}: " + "; ".join(problems[:6] or [METADATA]))
         console = is_active(CONSOLE_UNIT)
         old_pid = main_pid()
         checks: List[Check] = []
@@ -1436,10 +1564,10 @@ def cmd_restart(paths: Paths, args) -> int:
         if failed:
             print(f"\nFAIL: {', '.join(c.name for c in failed)}. The hotfix is installed and may be running but did "
                   f"not verify. Watch the channel. Before {hm(LATEST_START['rollback'])}:\n"
-                  f"    python3 ~/box2-p1/tools/deploy/p1_install.py rollback\n"
+                  f"    {tool_cmd('rollback')}\n"
                   "After that time, leave it until 2:30 AM and send this output.")
             return 1
-        print(f"\nPASS. The broadcast runs 5e74895. Next: {NEXT['restarted']}")
+        print(f"\nPASS. The broadcast runs {AFTER.label}. Next: {NEXT['restarted']}")
         return 0
 
 
@@ -1532,10 +1660,14 @@ COMMANDS = {"diagnose": cmd_diagnose, "fetch-hotfix": cmd_fetch_hotfix, "preserv
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="P1 install day: guarded, fail-closed checkpoints (see the module doc)")
     ap.add_argument("command", choices=tuple(COMMANDS))
+    ap.add_argument("--target", choices=tuple(TARGETS), default="p1",
+                    help="the install track: p1 (5e74895, the default) or show-start (c74ccbb, Issue #14 alone)")
     ap.add_argument("--json", action="store_true", help="diagnose: print the checks as JSON")
     ap.add_argument("--presets-screenshot", action="store_true",
                     help="preserve: the camera-probe record is missing and you took the Reolink preset screenshot")
     args = ap.parse_args(argv)
+    if args.target != TARGET.name:      # the default track keeps its pinned facts exactly as loaded
+        select_target(args.target)
     paths = Paths.from_env()
     try:
         return COMMANDS[args.command](paths, args)

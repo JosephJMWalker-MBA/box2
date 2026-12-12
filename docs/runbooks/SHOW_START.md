@@ -74,10 +74,11 @@ venue network.**
 
 ## 3. Installing the fix (owner approval needed at steps 3 and 4)
 
-> **Superseded on 2026-12-08.** The Issue #14 fix is now installed together with the P1 broadcast
-> hotfix (`5e74895`, built on top of it). Use `docs/runbooks/P1_INSTALL_DAY.md`. Do **not** install the
-> Issue #14 commit (`c74ccbb`) on its own after that: it would remove the P1 fix. The steps below are
-> kept as the record of the original plan.
+> **Superseded on 2026-12-08, and again on 2026-12-12.** P1 (`5e74895`) failed CP7 on Dec 11 and was
+> rolled back to `ab97b31`. The Issue #14 fix now has its own guarded install track:
+> `docs/runbooks/SHOW_START_INSTALL.md` (`p1_install.py --target show-start`). That tool refuses unless
+> production is `ab97b31`, so it never removes a P1 fix. The steps below are kept as the record of the
+> original plan; do not use them.
 
 The fix is one commit, "Issue #14 hotfix", on top of `ab97b31` (the revision believed to be deployed).
 The branch `claude/practical-gates-mq8k03` carries it in two forms, under `docs/hotfix/issue14/`:
