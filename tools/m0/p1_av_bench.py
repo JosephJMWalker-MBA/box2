@@ -19,6 +19,17 @@ fast development machine can stand in for a slower one; say so whenever you quot
 
     python3 tools/m0/p1_av_bench.py --checkout . --seconds 90 --label branch
     python3 tools/m0/p1_av_bench.py --checkout /path/to/ab97b31 --frame-cost-ms 40 --label deployed-40ms
+    python3 tools/m0/p1_av_bench.py --checkout /path/to/5e74895 --ffmpeg /path/to/ffmpeg-7 --label hf-ff7
+
+``--ffmpeg`` runs the stream's encoder command with another FFmpeg build. FFmpeg 7 and later schedule inputs
+together: an input whose stream is more than about 100 ms ahead of the others is paused, so a pipe write can
+wait for the other input. ``stdin_writes`` in the report times every video pipe write (count, total, worst),
+which the stream's own counters do not: its render time stops after the first write of a pass.
+
+``--audio-pause S:MS`` pauses the audio mixer thread for MS milliseconds, S seconds after it starts (repeatable),
+as a busy host stalls it. A pause past the mixer's resync threshold drops that audio time.
+
+    python3 tools/m0/p1_av_bench.py --checkout /path/to/5e74895 --ffmpeg /path/to/ffmpeg-7 --audio-pause 15:600
 """
 from __future__ import annotations
 
@@ -199,6 +210,47 @@ def run_child(args) -> None:
             stats["mic_chunks_pushed"] += 1
 
     b2s.BroadcastAudioMixer._mic_reader_worker = synthetic_mic
+    if args.ffmpeg:
+        b2s.FFMPEG = str(Path(args.ffmpeg).resolve())
+
+    class TimedPipe:
+        """Times each video pipe write; everything else passes through."""
+
+        def __init__(self, raw):
+            self.raw, self.n, self.total, self.worst = raw, 0, 0.0, 0.0
+            self.hist = {"<10ms": 0, "10-50ms": 0, "50-90ms": 0, "90-150ms": 0, ">=150ms": 0}
+
+        def write(self, data):
+            t0 = time.monotonic()
+            r = self.raw.write(data)
+            dt = time.monotonic() - t0
+            self.n += 1
+            self.total += dt
+            self.worst = max(self.worst, dt)
+            ms = dt * 1000.0
+            key = ("<10ms" if ms < 10 else "10-50ms" if ms < 50 else "50-90ms" if ms < 90 else
+                   "90-150ms" if ms < 150 else ">=150ms")
+            self.hist[key] += 1
+            return r
+
+        def __getattr__(self, name):
+            return getattr(self.raw, name)
+
+    if args.audio_pause:
+        # Pause the mixer thread once per entry: S:MS pauses it MS milliseconds, S seconds after it starts.
+        # A pause past the mixer's 0.25 s resync threshold drops that audio time for good, as a stalled
+        # mixer thread does on a busy host. 0:MS starts the audio MS milliseconds after the video.
+        pauses = sorted((float(a), float(b) / 1000.0) for a, b in (x.split(":") for x in args.audio_pause))
+        original_poll = b2s.BroadcastAudioMixer._poll_live_controls
+
+        def pausing_poll(self, force=False):
+            if not force:  # only the mixer loop's own call; the forced call at start-up is not the mixer
+                t0 = self.__dict__.setdefault("_bench_t0", time.monotonic())
+                while pauses and time.monotonic() - t0 >= pauses[0][0]:
+                    time.sleep(pauses.pop(0)[1])
+            return original_poll(self, force=force)
+
+        b2s.BroadcastAudioMixer._poll_live_controls = pausing_poll
 
     frame_no = [0]
     if args.frame_cost_ms or args.heavy_ms:
@@ -222,8 +274,13 @@ def run_child(args) -> None:
         stream = b2s.DirectorStream(str(work / "synthetic_source.mp4"), str(work / "out.flv"), [], cfg,
                                     cam2_url=None, ip=None, token=None)
         report["stream_fps_setting"] = stream.fps
+        report["ffmpeg"] = b2s.FFMPEG
+        timed = TimedPipe(stream.proc.stdin)
+        stream.proc.stdin = timed
         t_start = time.monotonic()
         time.sleep(args.warmup)
+        fc1 = dict(stream.stats.get("frame_clock") or {})
+        wn1, wt1, wh1 = timed.n, timed.total, dict(timed.hist)
         def out_s():
             v = str(stream.stats.get("out_time") or "00:00:00")
             try:
@@ -251,6 +308,13 @@ def run_child(args) -> None:
             "mic_chunks_pushed": stats["mic_chunks_pushed"] - p1,
             "mic_chunks_dropped": stats["mic_chunks_dropped"] - d1,
             "frame_clock": dict(stream.stats.get("frame_clock") or {}),
+            "frame_clock_measured": {k: (v - fc1.get(k, 0)) for k, v in (stream.stats.get("frame_clock") or {}).items()
+                                     if isinstance(v, (int, float)) and k != "worst_render_ms"},
+            "stdin_writes": {"count": timed.n - wn1, "total_s": round(timed.total - wt1, 2),
+                             "share_of_wall": round((timed.total - wt1) / wall, 3) if wall > 0 else None,
+                             "mean_ms": round(1000.0 * (timed.total - wt1) / max(1, timed.n - wn1), 1),
+                             "worst_ms_whole_run": round(1000.0 * timed.worst, 1),
+                             "histogram": {k: v - wh1.get(k, 0) for k, v in timed.hist.items()}},
             # The P1 counters, over the measured interval (absent in code before the fix).
             "speed_60s_reported": stream.stats.get("speed_60s"),
             "render": stream.stats.get("render"),
@@ -275,6 +339,20 @@ def audio_health_delta(first: dict, last: dict) -> dict:
     return out
 
 
+def child_passthrough(args) -> list:
+    """The arguments the measuring child process gets (everything that shapes the run)."""
+    out = ["--checkout", args.checkout, "--seconds", str(args.seconds), "--warmup", str(args.warmup),
+           "--frame-cost-ms", str(args.frame_cost_ms), "--heavy-every", str(args.heavy_every),
+           "--heavy-ms", str(args.heavy_ms)]
+    if args.ffmpeg:
+        out += ["--ffmpeg", args.ffmpeg]
+    for pause in args.audio_pause:
+        a, _, b = pause.partition(":")
+        float(a), float(b)  # refuse a malformed S:MS before anything starts
+        out += ["--audio-pause", pause]
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--checkout", default=str(Path(__file__).resolve().parents[2]))
@@ -290,6 +368,9 @@ def main(argv=None) -> int:
     ap.add_argument("--heavy-every", type=int, default=0)
     ap.add_argument("--heavy-ms", type=float, default=0.0)
     ap.add_argument("--cpus", default="", help="taskset CPU list, e.g. 0,1")
+    ap.add_argument("--ffmpeg", default="", help="FFmpeg binary for the stream's encoder (default: the stream's own)")
+    ap.add_argument("--audio-pause", action="append", default=[], metavar="S:MS",
+                    help="pause the audio mixer MS ms at S s after it starts (repeatable; 0:MS delays its start)")
     ap.add_argument("--label", default="")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--json", default="", help="also write the report here")
@@ -299,9 +380,7 @@ def main(argv=None) -> int:
     if args.child:
         run_child(args)
         return 0
-    args.passthrough = ["--checkout", args.checkout, "--seconds", str(args.seconds), "--warmup", str(args.warmup),
-                        "--frame-cost-ms", str(args.frame_cost_ms), "--heavy-every", str(args.heavy_every),
-                        "--heavy-ms", str(args.heavy_ms)]
+    args.passthrough = child_passthrough(args)
     report = run_parent(args)
     text = json.dumps(report, indent=1)
     print(text)

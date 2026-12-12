@@ -109,9 +109,7 @@ The P1 render rate links to the tracking rows; see §2.
 4. **Evidence retention**, bundled with step 3:
    - keep `captions.jsonl` for at least 14 days instead of 24 h;
    - state the ring's 12 h limit in the runbooks.
-5. **Microphone and caption gate, only if step 2 confirms the tracking cause:**
-   - **Change:** while a public set is running, speech at the verified stage microphone holds the gate open for a bounded time, even when the face is lost. Add a console and status alarm for "speech gated".
-   - **Your decision:** this trades privacy against reliability. The gate exists so that off-stage room audio never leaks.
+5. **Microphone and caption gate: WITHDRAWN (Dec 12, later the same day).** This step proposed that speech hold the gate open. The owner's requirement now rules that out: speech alone never establishes stage occupancy or authorizes broadcasting. The replacement is stage occupancy as the microphone boundary, with faces used only for composition: `docs/design/STAGE_OCCUPANCY.md` and `docs/audit/P1_AND_OCCUPANCY_REMEDIATION_DESIGN_2026-12-12.md`. Speech may still raise an operator alert ("speech while the stage is vacant or unknown"), but it never opens the microphone.
 6. **Tracking robustness, according to the evidence:** an exclusion zone for any stage display, and reacquisition that fits the actual detection rate.
 7. **Session capture:**
    - **Wording:** "public capture allowed; nothing records until `record start`".
