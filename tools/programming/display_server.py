@@ -14,8 +14,14 @@ Rules:
   every loop, before the next tick writes the state), and when it misses the heartbeat for 3 s;
 * performer notes (prepared segments only) are off unless ``--notes``: the stage screen may be in a camera's
   shot, and notes are never on air;
-* it binds to 127.0.0.1 by default and every request needs the display key; serving it on the venue network
-  needs the owner's approval (``--bind`` with ``--allow-lan``).
+* it binds to 127.0.0.1 by default and every request needs a display key; serving it on the venue network
+  needs the owner's approval (``--bind`` with ``--allow-lan``);
+* each screen is a named **endpoint** with its own key (``display_endpoints.json``, mode 600), so a lost or
+  replaced device is revoked on its own; a revoked key is refused at once, even mid-stream.
+
+Protocol (version 1, ``docs/design/PERFORMER_DISPLAY_PROTOCOL.md``): ``GET /hello``, ``GET /events`` (server-sent
+``view`` and ``beat`` events), ``GET /p/<token>.jpg``, ``POST /ack`` after the picture is on screen, and
+``GET /health`` for the console. The browser page, the Python reference client and the tvOS client speak it.
 
 Measurement: the page reports each paint (``/ack``); ``latency()`` gives the delay from the state write to the
 paint on this path. That is the software path only (state write -> render -> HTTP -> browser paint): screen
@@ -45,8 +51,96 @@ from .panels import PanelRenderer, video_position
 
 POLL_S = 0.05
 HEARTBEAT_S = 1.0
+BLANK_AFTER_S = 3.0
+PROTOCOL = 1
 SIZE = (1280, 720)
 PAGE = Path(__file__).resolve().parent / "stage" / "index.html"
+ENDPOINT_KINDS = ("browser", "tvos", "linux-hdmi", "other")
+ENDPOINTS_FILE = "display_endpoints.json"
+
+
+class EndpointError(ValueError):
+    pass
+
+
+class EndpointRegistry:
+    """Named display endpoints, each with its own key. The file is re-read when it changes, so ``revoke``
+    takes effect without a restart. ``legacy_key`` (the Phase I ``display.key``) is the endpoint "default"."""
+
+    def __init__(self, path: Optional[Path] = None, legacy_key: Optional[str] = None):
+        self.path = Path(path) if path else None
+        self.legacy_key = legacy_key
+        self._mtime: Optional[int] = None
+        self._rows: List[Dict[str, str]] = []
+
+    def _load(self) -> List[Dict[str, str]]:
+        if self.path is None:
+            return []
+        try:
+            m = self.path.stat().st_mtime_ns
+        except OSError:
+            self._rows, self._mtime = [], None
+            return self._rows
+        if m != self._mtime:
+            try:
+                rows = json.loads(self.path.read_text()).get("endpoints", [])
+                self._rows = [r for r in rows if isinstance(r, dict) and r.get("name") and r.get("key")]
+            except (OSError, ValueError, AttributeError):
+                self._rows = []                         # a damaged file admits nobody but the legacy key
+            self._mtime = m
+        return self._rows
+
+    def _save(self, rows: List[Dict[str, str]]) -> None:
+        assert self.path is not None
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = self.path.with_name(f".{self.path.name}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"endpoints": rows}, fh, indent=1)
+        os.replace(tmp, self.path)
+        self._mtime = None
+
+    def add(self, name: str, kind: str = "other") -> str:
+        import re
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name or "") or name == "default":
+            raise EndpointError("a name is lowercase letters, digits and '-' (not 'default')")
+        if kind not in ENDPOINT_KINDS:
+            raise EndpointError(f"kind is one of {', '.join(ENDPOINT_KINDS)}")
+        rows = list(self._load())
+        if any(r["name"] == name for r in rows):
+            raise EndpointError(f"{name} exists: revoke it first to issue a new key")
+        key = secrets.token_urlsafe(24)
+        rows.append({"name": name, "kind": kind, "key": key, "created": round(time.time(), 3)})
+        self._save(rows)
+        return key
+
+    def revoke(self, name: str) -> bool:
+        rows = list(self._load())
+        keep = [r for r in rows if r["name"] != name]
+        if len(keep) == len(rows):
+            return False
+        self._save(keep)
+        return True
+
+    def listing(self) -> List[Dict[str, Any]]:
+        out = [{"name": r["name"], "kind": r.get("kind", "other"), "created": r.get("created")} for r in self._load()]
+        if self.legacy_key:
+            out.insert(0, {"name": "default", "kind": "browser", "created": None})
+        return out
+
+    def kind_of(self, name: str) -> str:
+        return next((r.get("kind", "other") for r in self._load() if r["name"] == name),
+                    "browser" if name == "default" else "other")
+
+    def identify(self, key: str) -> Optional[str]:
+        """The endpoint a key belongs to, or None. Every key is compared in constant time."""
+        found = None
+        for r in self._load():
+            if secrets.compare_digest(str(key), str(r["key"])):
+                found = r["name"]
+        if self.legacy_key and secrets.compare_digest(str(key), self.legacy_key):
+            found = found or "default"
+        return found if key else None
 
 
 class StageFeed:
@@ -70,7 +164,9 @@ class StageFeed:
         self._key: Any = None
         self._state: Optional[E.State] = None
         self._mtime: Optional[float] = None
-        self.acks: List[Dict[str, float]] = []
+        self.acks: List[Dict[str, Any]] = []
+        self.streams: Dict[str, int] = {}               # endpoint -> open event streams
+        self.seen: Dict[str, float] = {}                # endpoint -> last request or event sent
         self._stop = threading.Event()
 
     # ---------------------------------------------------------------------------------------- inputs
@@ -155,18 +251,22 @@ class StageFeed:
             self.cond.notify_all()
 
     # --------------------------------------------------------------------------------- measurement
-    def ack(self, version: int, received: float) -> None:
+    def ack(self, version: int, received: float, endpoint: str = "default") -> None:
         with self.cond:
+            self.seen[endpoint] = received
             if version != self.current.get("v"):
                 return
             self.acks.append({"v": version, "state_updated": self.current.get("state_updated"),
-                              "published": self.current.get("published"), "painted": received})
+                              "published": self.current.get("published"), "painted": received,
+                              "endpoint": endpoint})
+            del self.acks[:-2000]
 
-    def latency(self, since: Optional[float] = None) -> Dict[str, Any]:
+    def latency(self, since: Optional[float] = None, endpoint: Optional[str] = None) -> Dict[str, Any]:
         """Paint delays for state changes made at or after ``since`` (a page that connects later paints an
         older state; that is a connection delay, not the display's)."""
         d = sorted(a["painted"] - a["state_updated"] for a in self.acks
-                   if a.get("state_updated") and (since is None or a["state_updated"] >= since))
+                   if a.get("state_updated") and (since is None or a["state_updated"] >= since)
+                   and (endpoint is None or a.get("endpoint") == endpoint))
         if not d:
             return {"n": 0}
         pct = lambda q: d[min(len(d) - 1, int(round(q * (len(d) - 1))))]
@@ -174,8 +274,38 @@ class StageFeed:
                 "max_ms": round(d[-1] * 1000, 1)}
 
 
-def make_handler(feed: StageFeed, key: str):
+    def health(self, registry: "EndpointRegistry", now: Optional[float] = None) -> Dict[str, Any]:
+        """For the console: each endpoint's connection and whether it is showing the current picture. The
+        state is what the endpoints report (their acks), not proof of what a camera would see."""
+        now = time.time() if now is None else now
+        with self.cond:
+            cur_v, published = self.current.get("v"), self.current.get("published") or 0.0
+            acked = {}
+            for a in self.acks:
+                acked[a["endpoint"]] = a
+            rows = []
+            for e in registry.listing():
+                n = e["name"]
+                last = acked.get(n)
+                showing = bool(last and last["v"] == cur_v)
+                streams = self.streams.get(n, 0)
+                status = ("disconnected" if not streams else "showing" if showing else
+                          "behind" if now - published > 2.0 else "updating")
+                rows.append({"name": n, "kind": e["kind"], "status": status, "streams": streams,
+                             "last_seen_s": round(now - self.seen[n], 1) if n in self.seen else None,
+                             "latency": self.latency(endpoint=n)})
+        return {"protocol": PROTOCOL, "version": cur_v, "visible": bool(self.current.get("visible")),
+                "endpoints": rows}
+
+
+def _as_registry(key: Any) -> EndpointRegistry:
+    return key if isinstance(key, EndpointRegistry) else EndpointRegistry(None, legacy_key=str(key))
+
+
+def make_handler(feed: StageFeed, key: Any):
+    """``key``: an EndpointRegistry, or one key (the Phase I single-key form)."""
     page = PAGE.read_bytes()
+    registry = _as_registry(key)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -183,9 +313,15 @@ def make_handler(feed: StageFeed, key: str):
         def log_message(self, *a):            # no request logs (they would carry the key)
             pass
 
-        def _authorized(self, url) -> bool:
-            k = parse_qs(url.query).get("k", [""])[0] or self.headers.get("X-Display-Key", "")
-            return secrets.compare_digest(k, key)
+        def _key(self, url) -> str:
+            return self.headers.get("X-Display-Key", "") or parse_qs(url.query).get("k", [""])[0]
+
+        def _authorized(self, url) -> Optional[str]:
+            name = registry.identify(self._key(url))
+            if name:
+                with feed.cond:
+                    feed.seen[name] = time.time()
+            return name
 
         def _send(self, code: int, body: bytes, ctype: str) -> None:
             self.send_response(code)
@@ -194,13 +330,23 @@ def make_handler(feed: StageFeed, key: str):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Box2-Display", str(PROTOCOL))
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self):
             url = urlparse(self.path)
-            if not self._authorized(url):
+            name = self._authorized(url)
+            if not name:
                 return self._send(403, b"forbidden\n", "text/plain")
+            if url.path == "/hello":
+                body = {"protocol": PROTOCOL, "endpoint": name, "heartbeat_s": HEARTBEAT_S,
+                        "blank_after_s": BLANK_AFTER_S, "size": list(feed.size)}
+                return self._send(200, json.dumps(body).encode(), "application/json")
+            if url.path == "/health":                     # for the console on this machine, not for screens
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    return self._send(403, b"forbidden\n", "text/plain")
+                return self._send(200, json.dumps(feed.health(registry)).encode(), "application/json")
             if url.path == "/":
                 return self._send(200, page, "text/html; charset=utf-8")
             if url.path.startswith("/p/") and url.path.endswith(".jpg"):
@@ -211,32 +357,38 @@ def make_handler(feed: StageFeed, key: str):
                     return self._send(404, b"gone\n", "text/plain")
                 return self._send(200, body, "image/jpeg")
             if url.path == "/events":
-                return self._events()
+                return self._events(url, name)
             if url.path == "/latency":
                 return self._send(200, json.dumps(feed.latency()).encode(), "application/json")
             return self._send(404, b"not found\n", "text/plain")
 
         def do_POST(self):
             url = urlparse(self.path)
-            if not self._authorized(url) or url.path != "/ack":
+            name = self._authorized(url)
+            if not name or url.path != "/ack":
                 return self._send(403, b"forbidden\n", "text/plain")
             n = min(int(self.headers.get("Content-Length", "0") or 0), 256)
             try:
                 v = int(json.loads(self.rfile.read(n) or b"{}").get("v", -1))
             except (ValueError, AttributeError):
                 v = -1
-            feed.ack(v, time.time())
+            feed.ack(v, time.time(), name)
             self._send(204, b"", "text/plain")
 
-        def _events(self):
+        def _events(self, url, name: str):
+            key = self._key(url)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "keep-alive")
             self.end_headers()
             last = -1
+            with feed.cond:
+                feed.streams[name] = feed.streams.get(name, 0) + 1
             try:
                 while not feed._stop.is_set():
+                    if registry.identify(key) != name:
+                        return                              # revoked: the stream ends, the screen blanks
                     with feed.cond:
                         if feed.version == last:
                             feed.cond.wait(HEARTBEAT_S)
@@ -247,13 +399,19 @@ def make_handler(feed: StageFeed, key: str):
                     else:
                         self.wfile.write(f"event: beat\ndata: {json.dumps({'t': round(time.time(), 3)})}\n\n".encode())
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+                    with feed.cond:
+                        feed.seen[name] = time.time()
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 return
+            finally:
+                with feed.cond:
+                    feed.streams[name] = max(0, feed.streams.get(name, 1) - 1)
+                self.close_connection = True
 
     return Handler
 
 
-def serve(feed: StageFeed, host: str, port: int, key: str) -> ThreadingHTTPServer:
+def serve(feed: StageFeed, host: str, port: int, key: Any) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer((host, port), make_handler(feed, key))
     srv.daemon_threads = True
     threading.Thread(target=feed.run, daemon=True).start()
@@ -261,7 +419,39 @@ def serve(feed: StageFeed, host: str, port: int, key: str) -> ThreadingHTTPServe
     return srv
 
 
+def endpoints_main(argv) -> int:
+    from .runtime import default_root
+    ap = argparse.ArgumentParser(prog="python3 -m tools.programming.display_server endpoint",
+                                 description="Named stage-display endpoints, each with its own key")
+    ap.add_argument("--root", default=str(default_root()))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a_ = sub.add_parser("add", help="issue a key for a new screen (printed once)")
+    a_.add_argument("name")
+    a_.add_argument("--kind", default="other", choices=ENDPOINT_KINDS)
+    sub.add_parser("list")
+    r_ = sub.add_parser("revoke", help="refuse a screen's key from now on (open streams end within 1 s)")
+    r_.add_argument("name")
+    a = ap.parse_args(argv)
+    reg = EndpointRegistry(Path(a.root) / ENDPOINTS_FILE)
+    try:
+        if a.cmd == "add":
+            key = reg.add(a.name, a.kind)
+            print(f"endpoint {a.name} ({a.kind}) added. Its key, shown only now; enter it on the device:\n{key}")
+        elif a.cmd == "list":
+            for e in reg.listing():
+                print(f"{e['name']:<20} {e['kind']}")
+        else:
+            print("revoked" if reg.revoke(a.name) else "no such endpoint")
+    except EndpointError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["endpoint"]:
+        return endpoints_main(argv[1:])
     from .runtime import FileContext, ProgramRuntime, default_root
     from . import media
     ap = argparse.ArgumentParser(prog="python3 -m tools.programming.display_server",
@@ -287,9 +477,9 @@ def main(argv=None) -> int:
         fd = os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write(secrets.token_urlsafe(18))
-    key = keyfile.read_text().strip()
+    registry = EndpointRegistry(root / ENDPOINTS_FILE, legacy_key=keyfile.read_text().strip())
     feed = StageFeed(rt.state_path, rt.show, rt.context, renderer, notes=a.notes)
-    serve(feed, a.bind, a.port, key)
+    serve(feed, a.bind, a.port, registry)
     print(f"stage display on http://{a.bind}:{a.port}/?k=<key in {keyfile}>  (Ctrl-C stops it)")
     try:
         while True:

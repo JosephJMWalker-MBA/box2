@@ -1,0 +1,23 @@
+# XcodeGen project for the Box2 stage screen (tvOS). Generate with: xcodegen generate
+# Change PRODUCT_BUNDLE_IDENTIFIER to one under your own Apple developer team before building.
+name: Box2Stage
+options:
+  deploymentTarget:
+    tvOS: "16.0"
+targets:
+  Box2Stage:
+    type: application
+    platform: tvOS
+    sources:
+      - path: Box2Stage
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        INFOPLIST_FILE: Box2Stage/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.box2stage
+        PRODUCT_NAME: Box2 Stage
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "3"
