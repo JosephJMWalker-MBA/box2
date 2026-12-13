@@ -55,92 +55,8 @@ BLANK_AFTER_S = 3.0
 PROTOCOL = 1
 SIZE = (1280, 720)
 PAGE = Path(__file__).resolve().parent / "stage" / "index.html"
-ENDPOINT_KINDS = ("browser", "tvos", "linux-hdmi", "other")
-ENDPOINTS_FILE = "display_endpoints.json"
-
-
-class EndpointError(ValueError):
-    pass
-
-
-class EndpointRegistry:
-    """Named display endpoints, each with its own key. The file is re-read when it changes, so ``revoke``
-    takes effect without a restart. ``legacy_key`` (the Phase I ``display.key``) is the endpoint "default"."""
-
-    def __init__(self, path: Optional[Path] = None, legacy_key: Optional[str] = None):
-        self.path = Path(path) if path else None
-        self.legacy_key = legacy_key
-        self._mtime: Optional[int] = None
-        self._rows: List[Dict[str, str]] = []
-
-    def _load(self) -> List[Dict[str, str]]:
-        if self.path is None:
-            return []
-        try:
-            m = self.path.stat().st_mtime_ns
-        except OSError:
-            self._rows, self._mtime = [], None
-            return self._rows
-        if m != self._mtime:
-            try:
-                rows = json.loads(self.path.read_text()).get("endpoints", [])
-                self._rows = [r for r in rows if isinstance(r, dict) and r.get("name") and r.get("key")]
-            except (OSError, ValueError, AttributeError):
-                self._rows = []                         # a damaged file admits nobody but the legacy key
-            self._mtime = m
-        return self._rows
-
-    def _save(self, rows: List[Dict[str, str]]) -> None:
-        assert self.path is not None
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = self.path.with_name(f".{self.path.name}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump({"endpoints": rows}, fh, indent=1)
-        os.replace(tmp, self.path)
-        self._mtime = None
-
-    def add(self, name: str, kind: str = "other") -> str:
-        import re
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name or "") or name == "default":
-            raise EndpointError("a name is lowercase letters, digits and '-' (not 'default')")
-        if kind not in ENDPOINT_KINDS:
-            raise EndpointError(f"kind is one of {', '.join(ENDPOINT_KINDS)}")
-        rows = list(self._load())
-        if any(r["name"] == name for r in rows):
-            raise EndpointError(f"{name} exists: revoke it first to issue a new key")
-        key = secrets.token_urlsafe(24)
-        rows.append({"name": name, "kind": kind, "key": key, "created": round(time.time(), 3)})
-        self._save(rows)
-        return key
-
-    def revoke(self, name: str) -> bool:
-        rows = list(self._load())
-        keep = [r for r in rows if r["name"] != name]
-        if len(keep) == len(rows):
-            return False
-        self._save(keep)
-        return True
-
-    def listing(self) -> List[Dict[str, Any]]:
-        out = [{"name": r["name"], "kind": r.get("kind", "other"), "created": r.get("created")} for r in self._load()]
-        if self.legacy_key:
-            out.insert(0, {"name": "default", "kind": "browser", "created": None})
-        return out
-
-    def kind_of(self, name: str) -> str:
-        return next((r.get("kind", "other") for r in self._load() if r["name"] == name),
-                    "browser" if name == "default" else "other")
-
-    def identify(self, key: str) -> Optional[str]:
-        """The endpoint a key belongs to, or None. Every key is compared in constant time."""
-        found = None
-        for r in self._load():
-            if secrets.compare_digest(str(key), str(r["key"])):
-                found = r["name"]
-        if self.legacy_key and secrets.compare_digest(str(key), self.legacy_key):
-            found = found or "default"
-        return found if key else None
+from .endpoints import (ENDPOINT_KINDS, ENDPOINTS_FILE, EndpointError, EndpointRegistry,  # noqa: F401
+                        Pairing, PairingError)
 
 
 class StageFeed:
@@ -302,8 +218,9 @@ def _as_registry(key: Any) -> EndpointRegistry:
     return key if isinstance(key, EndpointRegistry) else EndpointRegistry(None, legacy_key=str(key))
 
 
-def make_handler(feed: StageFeed, key: Any):
-    """``key``: an EndpointRegistry, or one key (the Phase I single-key form)."""
+def make_handler(feed: StageFeed, key: Any, pairing: Optional[Pairing] = None):
+    """``key``: an EndpointRegistry, or one key (the Phase I single-key form). ``pairing``: answers ``/pair``
+    while the owner has the pairing window open (see :mod:`tools.programming.endpoints`)."""
     page = PAGE.read_bytes()
     registry = _as_registry(key)
 
@@ -334,8 +251,20 @@ def make_handler(feed: StageFeed, key: Any):
             self.end_headers()
             self.wfile.write(body)
 
+        def _length(self) -> Optional[int]:
+            raw = self.headers.get("Content-Length", "0") or "0"
+            if not raw.isdigit() or self.headers.get("Transfer-Encoding"):
+                return None                          # a malformed or chunked body: refused, never guessed
+            return int(raw)
+
+        def _json(self, code: int, body: Dict[str, Any]) -> None:
+            self._send(code, json.dumps(body).encode(), "application/json")
+
         def do_GET(self):
             url = urlparse(self.path)
+            if url.path == "/pair/status" and pairing is not None:
+                rid = parse_qs(url.query).get("id", [""])[0][:64]
+                return self._json(200, pairing.status(rid, self.headers.get("X-Pair-Token", "")[:128]))
             name = self._authorized(url)
             if not name:
                 return self._send(403, b"forbidden\n", "text/plain")
@@ -364,10 +293,31 @@ def make_handler(feed: StageFeed, key: Any):
 
         def do_POST(self):
             url = urlparse(self.path)
+            n = self._length()
+            if n is None:
+                self.close_connection = True
+                return self._send(400, b"bad length\n", "text/plain")
+            if url.path == "/pair" and pairing is not None:
+                if n > 512:
+                    self.close_connection = True
+                    return self._json(413, {"error": "too_large"})
+                try:
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    body = body if isinstance(body, dict) else {}
+                    got = pairing.request(str(body.get("kind", "")), str(body.get("label", "")),
+                                          self.client_address[0])
+                except (ValueError, UnicodeDecodeError) as exc:
+                    code = getattr(exc, "code", "bad_request")
+                    return self._json(403 if code == "pairing_closed" else 429 if code == "busy" else 400,
+                                      {"error": code, "message": str(exc)})
+                return self._json(201, {**got, "protocol": PROTOCOL})
             name = self._authorized(url)
             if not name or url.path != "/ack":
+                self.close_connection = True              # the body is not read: never reuse the connection
                 return self._send(403, b"forbidden\n", "text/plain")
-            n = min(int(self.headers.get("Content-Length", "0") or 0), 256)
+            if n > 256:
+                self.close_connection = True
+                return self._send(413, b"too large\n", "text/plain")
             try:
                 v = int(json.loads(self.rfile.read(n) or b"{}").get("v", -1))
             except (ValueError, AttributeError):
@@ -411,8 +361,8 @@ def make_handler(feed: StageFeed, key: Any):
     return Handler
 
 
-def serve(feed: StageFeed, host: str, port: int, key: Any) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer((host, port), make_handler(feed, key))
+def serve(feed: StageFeed, host: str, port: int, key: Any, pairing: Optional[Pairing] = None) -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer((host, port), make_handler(feed, key, pairing))
     srv.daemon_threads = True
     threading.Thread(target=feed.run, daemon=True).start()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -460,7 +410,7 @@ def main(argv=None) -> int:
     ap.add_argument("--context-file")
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--allow-lan", action="store_true", help="needed to bind anything but 127.0.0.1")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=8766)  # 8765 is the Director Console
     ap.add_argument("--notes", action="store_true", help="show performer notes (prepared segments only)")
     a = ap.parse_args(argv)
     if a.bind not in ("127.0.0.1", "localhost", "::1") and not a.allow_lan:
@@ -479,7 +429,7 @@ def main(argv=None) -> int:
             fh.write(secrets.token_urlsafe(18))
     registry = EndpointRegistry(root / ENDPOINTS_FILE, legacy_key=keyfile.read_text().strip())
     feed = StageFeed(rt.state_path, rt.show, rt.context, renderer, notes=a.notes)
-    serve(feed, a.bind, a.port, registry)
+    serve(feed, a.bind, a.port, registry, Pairing(root, registry))
     print(f"stage display on http://{a.bind}:{a.port}/?k=<key in {keyfile}>  (Ctrl-C stops it)")
     try:
         while True:

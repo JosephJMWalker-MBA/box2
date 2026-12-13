@@ -303,9 +303,10 @@ class Settings:
     bind: str = "127.0.0.1"
     tls: bool = False
     password_file: Optional[Path] = None
-    display_port: int = 8765
+    display_port: int = 8766
     captions: Optional[Path] = None
     timezone: str = "America/New_York"
+    ticker_file: Optional[Path] = None     # the Control Center passes the installed folder's ticker.json
 
     @property
     def auth_path(self) -> Path:
@@ -325,7 +326,7 @@ class Settings:
 
     @property
     def ticker_path(self) -> Path:
-        return self.home / "box2-stream" / "ticker.json"
+        return self.ticker_file or (self.home / "box2-stream" / "ticker.json")
 
     @property
     def captions_path(self) -> Path:
@@ -583,7 +584,7 @@ class ConsoleApp:
                 "<button>Arm</button></form>"
                 + self._button(ws, "/control", "Disarm", {"cmd": "disarm"}, "danger", "/control") +
                 f"<h2>Start a segment</h2><form method='post' action='/control'>{f}"
-                f"<input type='hidden' name='cmd' value='start'><select name='segment'>{opts}</select>"
+                f"<input type='hidden' name='cmd' value='start'><select name='segment' aria-label='Segment to start'>{opts}</select>"
                 "<label>From number (optional) <input type='number' name='number' min='1' max='500'></label>"
                 "<button>Start</button></form>"
                 f"<h2>During a segment</h2><div class='grid'>{simple}</div>"
@@ -1055,7 +1056,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--insecure-lan", action="store_true", help="with --allow-lan: serve the network without TLS")
     ap.add_argument("--tls-cert")
     ap.add_argument("--tls-key")
-    ap.add_argument("--display-port", type=int, default=8765)
+    ap.add_argument("--display-port", type=int, default=8766)
     ap.add_argument("--captions", help="captions.jsonl for exports (default: ~/clips/captions.jsonl)")
     a = ap.parse_args(argv)
     st = Settings(Path(a.root), Path(a.home), a.port, a.bind, bool(a.tls_cert),

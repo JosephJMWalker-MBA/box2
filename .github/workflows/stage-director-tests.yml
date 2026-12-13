@@ -46,3 +46,26 @@ jobs:
           git fetch -q docs/hotfix/p1r/p1r-revision.bundle "refs/heads/p1r-revision:refs/heads/p1r-revision"
           git worktree add -q --detach "$RUNNER_TEMP/p1r" p1r-revision
           cd "$RUNNER_TEMP/p1r" && git log --format='%h %s' -4 && python tools/ci/run_tests.py
+
+  swift-core:
+    # The Apple TV stage screen's protocol code (Foundation only), its app model code (type-check with
+    # stand-ins for Apple-only APIs) and the same code against the real stage-screen server. The tvOS app's
+    # views need Xcode and are not built here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: swift:6.1.2-noble
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python for the server side of the interop check
+        run: |
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 python3-venv
+          python3 -m venv /opt/venv && /opt/venv/bin/pip install -q -r tools/jetson/requirements-ci.txt
+      - name: Stage-screen core (build and tests)
+        run: swift test --package-path clients/tvos/Box2StageCore
+      - name: Apple TV app model code (type-check)
+        run: swift build --package-path clients/tvos/AppModelCheck
+      - name: The core against the real stage-screen server
+        run: |
+          swift build --package-path clients/tvos/Box2StageCore --product box2-stage-probe
+          /opt/venv/bin/python -m tools.programming.stage_probe_interop \
+            --probe clients/tvos/Box2StageCore/.build/debug/box2-stage-probe

@@ -14,9 +14,10 @@ follows are tested here first:
 The screen never draws anything but the picture it was sent: no title, no next item, no status text.
 
 Run as a Linux HDMI kiosk (offline prototype; serving the display on the venue network needs the owner's
-approval)::
+approval). Pair it once (the owner opens pairing in the Control Center and types the code it prints), then run::
 
-    BOX2_DISPLAY_KEY_FILE=~/.box2-display.key python3 -m tools.programming.display_client http://127.0.0.1:8765
+    python3 -m tools.programming.display_client pair http://127.0.0.1:8766 --key-out ~/.box2-display.key
+    BOX2_DISPLAY_KEY_FILE=~/.box2-display.key python3 -m tools.programming.display_client http://127.0.0.1:8766
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple
@@ -237,10 +239,77 @@ def _read_key(path: Optional[str]) -> str:
     return k
 
 
+class PairingRefused(Exception):
+    """Pairing is closed, busy, expired or refused: the message says which, in owner language."""
+
+
+def _pair_json(req: urllib.request.Request, timeout: float = FETCH_TIMEOUT_S) -> Tuple[int, Dict[str, Any]]:
+    try:
+        with _OPENER.open(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read(4096) or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read(4096) or b"{}")
+        except ValueError:
+            return e.code, {}
+
+
+def pair(server: str, key_out: Path, kind: str = "linux-hdmi", label: str = "", poll_s: float = 1.0,
+         show: Callable[[str], None] = print, timeout_s: float = 600.0) -> str:
+    """Asks to be paired, shows the six-digit code, waits for the owner to approve it in the Control Center,
+    then writes the key to ``key_out`` (mode 600, never overwritten). Returns the endpoint name."""
+    key_out = Path(key_out).expanduser()
+    if key_out.exists():
+        raise PairingRefused(f"{key_out} already exists; remove it first (a key is never overwritten)")
+    body = json.dumps({"kind": kind, "label": label or socket.gethostname()[:40]}).encode()
+    status, got = _pair_json(urllib.request.Request(server.rstrip("/") + "/pair", data=body, method="POST",
+                                                    headers={"Content-Type": "application/json"}))
+    if status != 201 or not str(got.get("code", "")).isdigit():
+        raise PairingRefused(got.get("message") or f"the server refused (HTTP {status})")
+    code = str(got["code"])
+    show(f"Pairing code: {code[:3]} {code[3:]}  (type it in the Control Center, Stage screens)")
+    deadline = time.time() + min(float(got.get("expires_in", 600)), timeout_s)
+    query = urllib.parse.urlencode({"id": got["id"]})
+    while time.time() < deadline:
+        time.sleep(poll_s)
+        status, st = _pair_json(urllib.request.Request(f"{server.rstrip('/')}/pair/status?{query}",
+                                                       headers={"X-Pair-Token": got["poll"]}))
+        if status != 200:
+            continue
+        if st.get("state") == "approved" and len(str(st.get("key", ""))) >= 16:
+            fd = os.open(key_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(str(st["key"]) + "\n")
+            return str(st.get("endpoint", ""))
+        if st.get("state") != "pending":
+            raise PairingRefused("the request expired, was refused or was already collected; start again")
+    raise PairingRefused("nobody approved the code in time; start again")
+
+
+def pair_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="python3 -m tools.programming.display_client pair",
+                                 description="pair this screen with the Control Center (no key to type)")
+    ap.add_argument("server", help="for example http://127.0.0.1:8766")
+    ap.add_argument("--key-out", required=True, help="where to keep this screen's key (mode 600)")
+    ap.add_argument("--kind", default="linux-hdmi")
+    ap.add_argument("--label", default="")
+    a = ap.parse_args(argv)
+    try:
+        name = pair(a.server, Path(a.key_out), a.kind, a.label)
+    except (PairingRefused, OSError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 3
+    print(f"paired as {name}; the key is in {a.key_out}")
+    return 0
+
+
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["pair"]:
+        return pair_main(argv[1:])
     ap = argparse.ArgumentParser(prog="python3 -m tools.programming.display_client",
                                  description="Box2 stage screen: reference client (protocol 1)")
-    ap.add_argument("server", help="for example http://127.0.0.1:8765")
+    ap.add_argument("server", help="for example http://127.0.0.1:8766")
     ap.add_argument("--key-file", default=os.environ.get("BOX2_DISPLAY_KEY_FILE"))
     ap.add_argument("--headless", action="store_true", help="print what would be shown instead of drawing it")
     a = ap.parse_args(argv)

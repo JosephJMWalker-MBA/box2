@@ -1,63 +1,41 @@
 // Box2 stage screen: performer display protocol, version 1 (docs/design/PERFORMER_DISPLAY_PROTOCOL.md).
-// The same rules as tools/programming/display_client.py, which CI runs against the real server.
+// The protocol rules (event parsing, which pictures to fetch, reconnection delays, addresses) live in
+// Box2StageCore, which is compiled and tested on Linux and run against the real server in CI. This file only
+// connects them to the screen.
 //
 // The screen shows only the picture it was sent, or black. It goes black when the view says not visible,
 // when nothing has arrived for blank_after_s, when the stream ends or fails, when a picture cannot be
 // fetched or decoded, and when the key is refused. It acknowledges a picture only after handing it to the
 // display, and it never sends the key in a URL.
 
+import Box2StageCore
+import Combine               // ObservableObject and @Published
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking  // only where Foundation is split (the Linux type-check)
+#endif
 import UIKit
-
-enum StageError: Error {
-    case refused        // 403: the key was revoked or is wrong
-    case incompatible   // the server speaks another protocol version
-    case malformed
-}
-
-struct Hello: Decodable {
-    let `protocol`: Int
-    let endpoint: String
-    let blank_after_s: Double?
-}
-
-struct ViewMessage: Decodable {  // not "View": that would hide SwiftUI.View in this module
-    let v: Int
-    let visible: Bool
-    let src: String?
-}
 
 @MainActor
 final class StageModel: ObservableObject {
-    static let protocolVersion = 1
-    private static let backoff: [Double] = [0.5, 1, 2, 4, 5]
-
     @Published private(set) var image: UIImage?
     @Published private(set) var connected = false
+    @Published private(set) var refused = false
 
     private var server: URL?
     private var key = ""
-    private var blankAfter: Double = 3
+    private var blankAfter = StageProtocol.defaultBlankAfter
     private var lastEvent = Date.distantPast
     private var shown = -1
     private var loopTask: Task<Void, Never>?
     private var watchTask: Task<Void, Never>?
-
-    private lazy var session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        c.urlCache = nil
-        c.httpCookieStorage = nil
-        c.connectionProxyDictionary = [:]          // a stage screen never uses a proxy
-        c.timeoutIntervalForRequest = 3            // also the idle timeout of the event stream
-        c.waitsForConnectivity = false
-        return URLSession(configuration: c)
-    }()
+    private let session = StageSession.make()
 
     func start(server: URL, key: String) {
         stop()
         self.server = server
         self.key = key
+        refused = false
         loopTask = Task { [weak self] in await self?.loop() }
         watchTask = Task { [weak self] in await self?.watch() }
     }
@@ -76,10 +54,9 @@ final class StageModel: ObservableObject {
     }
 
     private func request(_ path: String, body: Data? = nil) throws -> URLRequest {
-        guard let server, let url = URL(string: path, relativeTo: server)?.absoluteURL,
-              url.host == server.host, url.port == server.port else { throw StageError.malformed }
+        guard let server, let url = StageRules.url(path, on: server) else { throw StageError.malformed }
         var r = URLRequest(url: url)
-        r.setValue(key, forHTTPHeaderField: "X-Display-Key")
+        r.setValue(key, forHTTPHeaderField: StageProtocol.keyHeader)
         r.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         if let body {
             r.httpMethod = "POST"
@@ -98,64 +75,42 @@ final class StageModel: ObservableObject {
     private func hello() async throws {
         let (data, response) = try await session.data(for: request("/hello"))
         try check(response)
-        let h = try JSONDecoder().decode(Hello.self, from: data)
-        guard h.protocol == Self.protocolVersion else { throw StageError.incompatible }
-        blankAfter = h.blank_after_s ?? 3
+        blankAfter = StageRules.blankAfter(try StageRules.decode(hello: data))
     }
 
     // MARK: - loop
 
     private func loop() async {
-        var attempt = 0
+        var backoff = Backoff()
         while !Task.isCancelled {
-            var streamed = false
             do {
                 try await hello()
                 shown = -1                          // a restarted server counts versions from 1 again
                 let (bytes, response) = try await session.bytes(for: request("/events"))
                 try check(response)
-                streamed = true
+                backoff.reset()
+                refused = false
                 connected = true
                 lastEvent = Date()
-                var name = "message"
-                var data = ""
-                var line: [UInt8] = []
-                // Read bytes, not .lines: an event ends at an empty line, which a line sequence may skip.
+                var parser = EventParser()
+                // Bytes, not .lines: an event ends at an empty line, which a line sequence may skip.
                 for try await b in bytes {
                     if Task.isCancelled { break }
-                    if b != 0x0A {
-                        line.append(b)
-                        if line.count > 65_536 { throw StageError.malformed }
-                        continue
-                    }
-                    var text = String(decoding: line, as: UTF8.self)
-                    if text.hasSuffix("\r") { text.removeLast() }
-                    line.removeAll(keepingCapacity: true)
-                    if text.isEmpty {
-                        if !data.isEmpty { await dispatch(name, data) }
-                        name = "message"
-                        data = ""
-                    } else if text.hasPrefix("event:") {
-                        name = text.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                    } else if text.hasPrefix("data:") {
-                        data += (data.isEmpty ? "" : "\n") + text.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                    }
+                    if let event = try parser.feed(byte: b) { await dispatch(event) }
                 }
                 blank()                             // the stream ended
             } catch StageError.refused {
                 blank()
-                attempt = Self.backoff.count - 1
+                refused = true
+                backoff.longest()
             } catch StageError.incompatible {
                 blank()
-                attempt = Self.backoff.count - 1
+                backoff.longest()
             } catch {
                 blank()
             }
             connected = false
-            if streamed { attempt = 0 }
-            let wait = Self.backoff[min(attempt, Self.backoff.count - 1)]
-            attempt += 1
-            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(backoff.next() * 1_000_000_000))
         }
     }
 
@@ -168,34 +123,33 @@ final class StageModel: ObservableObject {
         }
     }
 
-    private func dispatch(_ name: String, _ data: String) async {
+    private func dispatch(_ event: ServerEvent) async {
         lastEvent = Date()
-        guard name == "view", let raw = data.data(using: .utf8),
-              let view = try? JSONDecoder().decode(ViewMessage.self, from: raw) else { return }
-        if view.v < shown { return }
-        if !view.visible {
-            blank()
-            shown = view.v
-            await ack(view.v)
-            return
-        }
-        guard let src = view.src, src.hasPrefix("/p/"), src.hasSuffix(".jpg") else {
+        guard let view = EventParser.view(event) else { return }
+        switch StageRules.decide(view, shown: shown) {
+        case .ignore:
+            return                                  // older than the picture on screen
+        case .blankNoAck:
             blank()                                 // an unexpected address is never fetched or acknowledged
-            return
-        }
-        do {
-            let (body, response) = try await session.data(for: request(src))
-            try check(response)
-            guard let picture = UIImage(data: body), view.v >= shown else {
-                blank()
-                return
-            }
-            image = picture
-            shown = view.v
-            await nextFrame()
-            await ack(view.v)
-        } catch {
+        case .blankAndAck(let v):
             blank()
+            shown = v
+            await ack(v)
+        case .fetch(let path, let v):
+            do {
+                let (body, response) = try await session.data(for: request(path))
+                try check(response)
+                guard let picture = UIImage(data: body), v >= shown else {
+                    blank()
+                    return
+                }
+                image = picture
+                shown = v
+                await nextFrame()
+                await ack(v)
+            } catch {
+                blank()
+            }
         }
     }
 

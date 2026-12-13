@@ -1,0 +1,31 @@
+# Box2 Control Center: a user service on the Jetson (candidate; NOT installed by any installer).
+# It listens on the Jetson only (127.0.0.1:8780); the office reaches it through an SSH tunnel
+# (tools/control_center/kiosk/box2-control-kiosk.sh). It drives the installed ~/box2-stream; it never
+# restarts or installs the broadcast service. Install by hand only with the owner's approval:
+#   docs/runbooks/CONTROL_CENTER.md
+[Unit]
+Description=BOX2 Control Center (owner controls on 127.0.0.1:8780; not started by the installer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# %h/box2-programming-src is the checkout (PROGRAMMABLE_TICKER.md setup) of the branch that carries tools/control_center (not the installed folder).
+WorkingDirectory=%h/box2-programming-src
+Environment=PYTHONPATH=%h/box2-programming-src
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -u -m tools.control_center serve --code %h/box2-stream --root %h/box2-programming
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+# No PrivateTmp=: in a user service it needs user namespaces, which some systems (Ubuntu 24.04's
+# AppArmor default) refuse, and the service would then fail to start. The limits below are ignored,
+# not fatal, where the user manager has no such controller.
+# The broadcast comes first: this service yields CPU and I/O to it and cannot grow without bound.
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryMax=300M
+TasksMax=64
+
+[Install]
+WantedBy=default.target

@@ -4,6 +4,9 @@ name: Box2Stage
 options:
   deploymentTarget:
     tvOS: "16.0"
+packages:
+  Box2StageCore:
+    path: ../Box2StageCore        # the protocol rules, tested on Linux and against the real server in CI
 targets:
   Box2Stage:
     type: application
@@ -12,6 +15,9 @@ targets:
       - path: Box2Stage
         excludes:
           - Info.plist
+    dependencies:
+      - package: Box2StageCore
+        product: Box2StageCore
     settings:
       base:
         INFOPLIST_FILE: Box2Stage/Info.plist

@@ -57,8 +57,10 @@ struct StageView: View {
                     .aspectRatio(contentMode: .fit)
                     .ignoresSafeArea()
             }
+            // Green: connected. Orange: the key was refused (revoked): pair again. Red: no connection.
             Circle()
-                .fill(model.connected ? Color(red: 0.1, green: 0.6, blue: 0.2) : Color(red: 0.6, green: 0.1, blue: 0.1))
+                .fill(model.connected ? Color(red: 0.1, green: 0.6, blue: 0.2)
+                      : model.refused ? Color(red: 0.8, green: 0.45, blue: 0.0) : Color(red: 0.6, green: 0.1, blue: 0.1))
                 .frame(width: 10, height: 10)
                 .opacity(0.6)
                 .padding(12)
