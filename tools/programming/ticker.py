@@ -1,8 +1,10 @@
 """Box2 programmable ticker: kinds of lines, rotation, evergreen fallback, and a compiler for the deployed ticker.
 
-Storage is the dev branch's owner-message file (``box2_presentation.MessageStore``, ``messages.json``, mode
-600), so the Director Console's "Ticker lines" and ``box2-stream message`` keep working on it. This module adds
-*kinds* as extra keys that older readers ignore (an older reader shows every active line once per cycle):
+Storage is the dev branch's owner-message format (``box2_presentation.MessageStore``, ``messages.json``, mode
+600), so the Director Console's "Ticker lines" and ``box2-stream message`` can work on the same file once the
+dev branch is deployed. Until then the CLI keeps it in ``~/box2-programming/messages.json``, outside the
+broadcast service's folder (the guarded installer checks that folder). This module adds *kinds* as extra keys
+that older readers ignore (an older reader shows every active line once per cycle):
 
 =============  ==========================================================================================
 kind           rule
@@ -145,6 +147,15 @@ class TickerContext:
     performer_lines: List[str] = field(default_factory=list)  # box2_promo lines (website opt-in), if any
 
 
+def kind_of(row: Dict[str, Any]) -> str:
+    """A row written by the existing console or ``box2-stream message`` has no kind: with an expiry it is an
+    announcement, without one an evergreen line (exactly how those tools present it today)."""
+    k = row.get("kind")
+    if k is None:
+        return "evergreen" if row.get("end_epoch") is None else "announcement"
+    return str(k)
+
+
 def _active_rows(rows: Sequence[Dict[str, Any]], now: float, ctx: TickerContext) -> List[Dict[str, Any]]:
     out = []
     for r in sorted(rows, key=lambda r: (int(r.get("order", 0) or 0), str(r.get("id")))):
@@ -162,7 +173,7 @@ def _active_rows(rows: Sequence[Dict[str, Any]], now: float, ctx: TickerContext)
             continue
         if r.get("end_epoch") is not None and now >= float(r["end_epoch"]):
             continue
-        kind = r.get("kind", "announcement")
+        kind = kind_of(r)
         if kind not in KINDS or (kind in EXPIRING and r.get("end_epoch") is None):
             continue                                            # a hand-edited row cannot bypass expiry
         if kind == "performer" and not r.get("consent_ref"):
@@ -171,7 +182,7 @@ def _active_rows(rows: Sequence[Dict[str, Any]], now: float, ctx: TickerContext)
             r = dict(r, text=T.line(r.get("text", ""), "stored line"))
         except T.ContentError:
             continue
-        out.append(r)
+        out.append(dict(r, kind=kind))
     return out
 
 
@@ -179,7 +190,7 @@ def compose(rows: Sequence[Dict[str, Any]], now: float, ctx: TickerContext, max_
     """The ticker's lines at ``now``: programming first, then the rotation (evergreen, announcements, the
     promos of this cycle, performer lines), with sponsor lines every N. Never empty."""
     act = _active_rows(rows, now, ctx)
-    by = {k: [r for r in act if r.get("kind", "announcement") == k] for k in KINDS}
+    by = {k: [r for r in act if r["kind"] == k] for k in KINDS}
     lead: List[str] = []
     if ctx.program_segment and ctx.now_title:
         lead.append(T.line(f"NOW: {ctx.now_title.upper()}", "now line"))
@@ -354,10 +365,12 @@ def _window(args, tz: ZoneInfo, now: float) -> Tuple[Optional[float], Optional[f
 def main(argv: Optional[Sequence[str]] = None) -> int:
     home = Path(os.environ.get("BOX2_HOME_DIR", str(Path.home())))
     box2 = home / "box2-stream"
+    own = home / "box2-programming"           # the tool's own files: never inside box2-stream (installer checks)
     ap = argparse.ArgumentParser(prog="python3 -m tools.programming.ticker",
                                  description="Box2 programmable ticker (offline tool; writes only the files named)")
-    ap.add_argument("--store", default=str(box2 / "messages.json"))
-    ap.add_argument("--schedule", default=str(box2 / "program_schedule.json"))
+    ap.add_argument("--store", default=str(own / "messages.json"))
+    ap.add_argument("--schedule", default=str(own / "program_schedule.json"))
+    ap.add_argument("--config", default=str(box2 / "config.json"), help="read only: show nights and overrides")
     ap.add_argument("--timezone", default="America/New_York")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
@@ -393,6 +406,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
     tz = ZoneInfo(args.timezone)
     now = time.time()
+    if args.cmd in KINDS + ("remove", "expire"):
+        Path(args.store).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     store = TickerStore(Path(args.store))
     backups = home / "box2-programming" / "ticker-backups"
     try:
@@ -403,7 +418,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 state = ("expired" if end is not None and now >= float(end) else
                          "scheduled" if r.get("start_epoch") and now < float(r["start_epoch"]) else "active")
                 until = datetime.fromtimestamp(float(end), tz).strftime("%Y-%m-%d %H:%M") if end else "no expiry"
-                print(f"{r['id']:>3}  {r.get('kind', 'announcement'):<12} {state:<9} {until:<16} "
+                print(f"{r['id']:>3}  {kind_of(r):<12} {state:<9} {until:<16} "
                       f"{','.join(r.get('phases') or [])}  {r.get('text', '')}")
             if not rows:
                 print("no lines yet")
@@ -430,14 +445,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.cmd == "expire":
             print("expired" if store.expire(args.id, now) else "no such line")
             return 0
-        guide = _guide(Path(args.schedule), now)
+        guide = _guide(Path(args.schedule), now, Path(args.config))
         if args.cmd == "preview":
             at = _local_epoch(args.at, tz) if args.at else now
             if args.legacy:
-                lines = legacy_lines(store.load(), at, _guide(Path(args.schedule), at))
+                lines = legacy_lines(store.load(), at, _guide(Path(args.schedule), at, Path(args.config)))
             else:
                 lines = compose(store.load(), at, TickerContext(phase=args.phase, program_segment=args.segment,
-                                                                guide=_guide(Path(args.schedule), at)))
+                                                                guide=_guide(Path(args.schedule), at,
+                                                                             Path(args.config))))
             for i, t in enumerate(lines, 1):
                 print(f"{i:>2}. {t}")
             return 0
@@ -459,7 +475,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 1
 
 
-def _guide(path: Path, now: float) -> List[str]:
+def _guide(path: Path, now: float, config: Optional[Path] = None) -> List[str]:
     if not path.exists():
         return []
     from .schedule import ProgramSchedule
@@ -467,7 +483,7 @@ def _guide(path: Path, now: float) -> List[str]:
         show = None
         try:
             from tools.jetson import box2_authority
-            cfg = path.parent / "config.json"
+            cfg = config if config is not None else path.parent / "config.json"
             show = box2_authority.ShowSchedule.from_config(json.loads(cfg.read_text()) if cfg.exists() else {})
         except Exception:
             show = None

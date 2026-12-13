@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from tools.jetson import box2_presentation
 from tools.programming import schedule, ticker as K
 from tools.programming import testkit
 from tools.programming import text as T
@@ -83,6 +84,13 @@ class TickerTests(unittest.TestCase):
                 {"id": "3", "text": "NOW ON STAGE: Sam", "phases": list(K.PHASES), "kind": "evergreen",
                  "start_epoch": None, "end_epoch": None, "order": 30}]
         self.assertEqual(K.compose(rows, NOW, K.TickerContext()), list(K.FALLBACK))
+
+    def test_rows_from_the_existing_console_keep_working(self):
+        legacy = box2_presentation.MessageStore(self.home / "box2-stream" / "messages.json")
+        legacy.add("Box 2 comedy every night but Tuesday", now=NOW)
+        legacy.add("Holiday show Dec 19", end=NOW + 3600, now=NOW)
+        self.assertEqual(self.lines(), ["Holiday show Dec 19", "Box 2 comedy every night but Tuesday"])
+        self.assertEqual(self.lines(at=NOW + 3600), ["Box 2 comedy every night but Tuesday"])
 
     def test_promos_rotate_two_per_cycle(self):
         for k in range(4):
