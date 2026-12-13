@@ -53,6 +53,7 @@ GRAMMAR: Tuple[Tuple[Tuple[str, ...], str, Any], ...] = (
     (("score up", "plus one", "point", "give her a point", "give him a point", "give them a point"), "score", 1),
     (("score down", "minus one", "take a point"), "score", -1),
     (("mark", "mark that", "mark it", "highlight", "clip that", "save that"), "highlight", None),
+    (("laughs", "laugh track", "cue the laughs"), "laugh", None),
 )
 
 
@@ -96,8 +97,16 @@ class VoiceGate:
 
     # -------------------------------------------------------------------- Box 2's own sound
     def note_synthetic(self, start: float, end: float, text: str = "") -> None:
-        """Register a window when Box 2 itself makes sound (announcement, sound effect, a clip's audio)."""
-        self.synthetic.append((float(start), float(end), normalize(text)))
+        """Register a window when Box 2 itself makes sound (announcement, sound effect, a clip's audio).
+        A window that continues the latest one (same words, starting within 0.25 s of its end) extends it, so
+        the program audio can report a playing sound block by block without flooding the history."""
+        words = normalize(text)
+        if self.synthetic:
+            s0, e0, w0 = self.synthetic[-1]
+            if w0 == words and s0 <= float(start) <= e0 + 0.25:
+                self.synthetic[-1] = (s0, max(e0, float(end)), w0)
+                return
+        self.synthetic.append((float(start), float(end), words))
 
     def _self_sound(self, u: Utterance) -> Optional[str]:
         norm = normalize(u.text)

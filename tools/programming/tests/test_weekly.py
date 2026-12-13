@@ -174,6 +174,41 @@ class WeeklyTests(unittest.TestCase):
         with self.assertRaises(P.PackageError):
             W.remove_item(self.folder, "roasts", 2)
 
+    def test_sounds_are_prepared_and_replaced(self):
+        self.build()
+        src = self.src / "sting.wav"
+        testkit.write_wav(src, 0.5, 500, rate=44100, channels=1)            # not yet the prepared format
+        rel = W.add_sound(self.folder, "roasts", "intro", src, "generated")
+        self.assertEqual(rel, "sounds/roasts/01.wav")
+        rel2 = W.add_sound(self.folder, "roasts", "intro", src, "generated")
+        self.assertFalse((self.folder / rel).exists())                       # the replaced sting is removed
+        W.add_sound(self.folder, "roasts", "laughter", src, "generated")
+        W.add_sound(self.folder, "picture-this", "intro", src, "generated")
+        seg = P.load(self.folder).segments["roasts"]
+        self.assertEqual(seg.sounds["intro"].file, rel2)
+        self.assertEqual(len(seg.sounds["laughter"]), 1)
+        self.assertTrue(P.load(self.folder).segments["picture-this"].sounds["intro"].file.endswith("/01.wav"))
+        before = (self.folder / P.MANIFEST).read_text()
+        bad = self.src / "not-audio.png"
+        bad.write_bytes(b"\x89PNG\r\n\x1a\nnot audio")
+        with self.assertRaises(P.PackageError):
+            W.add_sound(self.folder, "roasts", "closing", bad, "generated")
+        self.assertEqual((self.folder / P.MANIFEST).read_text(), before)
+        self.assertEqual(sorted(p.name for p in (self.folder / "sounds/roasts").iterdir()), ["02.wav", "03.wav"])
+
+    def test_video_with_its_sound_track(self):
+        import subprocess
+        self.build()
+        vid = self.src / "clip.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=160x90:rate=10:duration=2", "-f", "lavfi", "-i", "sine=frequency=330:duration=2",
+                        "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", str(vid)], check=True)
+        nums = W.add_images(self.folder, "roasts", [vid], "generated", video_duration=2.0, with_sound=True)
+        item = P.load(self.folder).segments["roasts"].items[-1]
+        self.assertEqual((item.kind, item.sound.file), ("video", f"roasts/{nums[0]:02d}.wav"))
+        W.remove_item(self.folder, "roasts", nums[0])
+        self.assertFalse((self.folder / f"roasts/{nums[0]:02d}.wav").exists())
+
     def test_cli_check_exit_codes(self):
         self.build()
         with contextlib.redirect_stdout(io.StringIO()) as out:

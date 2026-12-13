@@ -41,7 +41,7 @@ MAX_TICK_STEPS = 500
 State = Dict[str, Any]
 Record = Dict[str, Any]
 COMMANDS = ("arm", "disarm", "start", "next", "prev", "goto", "hold", "resume", "hide", "show", "skip", "end",
-            "score", "deeper", "topic")
+            "score", "deeper", "topic", "laugh")
 BROADCAST, PERFORMER = "broadcast", "performer"
 
 
@@ -367,6 +367,14 @@ def apply(state: State, show: Show, command: str, now: float, ctx: Context, sour
             raise CommandRefused("score: no character is showing")
         s["scores"][key] = int(s["scores"].get(key, 0)) + arg
         return done("score", _rec(s, now, "scored", item=key, delta=arg, total=s["scores"][key]))
+    if command == "laugh":
+        # Canned laughter is optional and off unless the package gives this segment laughter sounds. The
+        # engine only records the request; the program audio plays it, and only in a gap in the speech.
+        if not seg.sounds.get("laughter"):
+            raise CommandRefused("laugh: this segment has no laughter sounds")
+        if not ctx.presentable or s["hidden"] or s["ended"]:
+            raise CommandRefused("laugh: the panel is not on air")
+        return done("laugh", _rec(s, now, "laugh_requested"))
     if command == "deeper":
         key, _item, topic = ent[s["index"]]
         if seg.format != "improv" or not seg.angles or topic is None:

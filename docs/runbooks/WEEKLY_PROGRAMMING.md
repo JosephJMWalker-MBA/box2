@@ -63,10 +63,23 @@ In the commands below, `W` stands for `python3 -m tools.programming.weekly`, run
    ```
 
 5. **Videos** (a short generated clip or a fictional commercial) go into a visual segment one at a time, with
-   their length in seconds. Video sound is not part of this release; see the program audio design.
+   their length in seconds. `--with-sound` also prepares the video's sound track (48 kHz WAV, loudness-
+   normalised), which plays on the program clock with the picture, under the stage microphone.
 
    ```bash
-   W video ~/Box2/2026-12-18 picture-this ~/Downloads/clip.mp4 --duration 24 --rights generated
+   W video ~/Box2/2026-12-18 picture-this ~/Downloads/clip.mp4 --duration 24 --rights generated --with-sound
+   ```
+
+6. **Sounds** (optional): an intro, transition or closing sting for a segment, or canned laughter. Each is
+   prepared and checked like any other file. Laughter plays only when asked for ("Box Two, laughs", or the
+   host), only in a gap in the performer's speech, and stops the moment the performer speaks.
+
+   ```bash
+   W sound ~/Box2/2026-12-18 roasts intro ~/Downloads/roasts-intro.wav --rights owned
+   ```
+
+   ```bash
+   W sound ~/Box2/2026-12-18 roasts laughter ~/Downloads/laugh-1.wav --rights licensed --license "Library name, licence terms"
    ```
 
 Every command checks the segment it changed with the same rules the show uses, and a refused change leaves the
@@ -74,7 +87,7 @@ folder as it was. `W remove FOLDER SEGMENT NUMBER` takes an item out.
 
 ## Thursday: timing and rights
 
-6. Timing. The defaults are a 3-second numbered card, then 117 seconds of picture, so 15 pictures fill a
+7. Timing. The defaults are a 3-second numbered card, then 117 seconds of picture, so 15 pictures fill a
    30-minute slot. The Newsroom advances by hand. Improv Arena never has a timer (a topic holds while it works).
 
    ```bash
@@ -87,7 +100,7 @@ folder as it was. `W remove FOLDER SEGMENT NUMBER` takes an item out.
 
    `--manual` makes a segment advance only by command.
 
-7. Record your publication-rights clearance. The package doesn't load without it:
+8. Record your publication-rights clearance. The package doesn't load without it:
 
    ```bash
    W clear ~/Box2/2026-12-18 --by "Your name" --statement "Generated for Box 2; cleared for broadcast and recording"
@@ -95,7 +108,7 @@ folder as it was. `W remove FOLDER SEGMENT NUMBER` takes an item out.
 
 ## Friday morning: check
 
-8. The full check, and how each segment fits its slot in the program schedule:
+9. The full check, and how each segment fits its slot in the program schedule:
 
    ```bash
    W check ~/Box2/2026-12-18
@@ -104,15 +117,15 @@ folder as it was. `W remove FOLDER SEGMENT NUMBER` takes an item out.
    **PASS:** the last line is `READY: the package loads with every check the show runs`. Notes about a segment
    that ends early or runs long don't block it. Exit code 2 and `NOT READY: ...` name what to fix.
 
-9. The contact sheet (the curator, or the performer only if Picture This is not in it):
+10. The contact sheet (the curator, or the performer only if Picture This is not in it):
 
    ```bash
    W preview ~/Box2/2026-12-18 ~/Box2/2026-12-18-contact.jpg
    ```
 
-10. Re-verify each reported story the morning of the show. If a story changed, remove it and add it again.
+11. Re-verify each reported story the morning of the show. If a story changed, remove it and add it again.
 
-11. Copy the folder to the Jetson. Its checksums detect any damage in transit:
+12. Copy the folder to the Jetson. Its checksums detect any damage in transit:
 
     ```bash
     scp -r ~/Box2/2026-12-18 jetson:~/box2-packages/
@@ -137,7 +150,7 @@ python3 -m tools.programming.convert_dec11 ~/Box2Media_Dec11 ~/Box2/2026-12-18 -
 - Picture This keeps its numbers; nothing else from its file names is kept.
 - The output folder must not exist; the converter writes nothing if any check fails.
 
-Then continue from step 6 (`W timing`, `W check`) on the converted folder.
+Then continue from step 7 (`W timing`, `W check`) on the converted folder.
 
 ## Undo
 

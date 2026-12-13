@@ -37,7 +37,8 @@ NOTICE = ("Times record when material was performed on this Box 2 broadcast. The
           "a first performance, copyright or theft.")
 WORDS_ORIGIN = "live stage captions: unedited automatic speech recognition of the stage microphone"
 CLOSING_EVENTS = {"item_ended", "segment_ended", "program_ended", "presentation_lost", "segment_paused"}
-COMMAND_EVENTS = {"held", "resumed", "scored", "angle_shown", "armed", "disarmed"}
+COMMAND_EVENTS = {"held", "resumed", "scored", "angle_shown", "armed", "disarmed", "laugh_requested"}
+PROGRAM_AUDIO_EVENT = "program_audio"        # {start, end, kind}: Box 2's own sound was on air
 MAX_NOTE = 120
 
 
@@ -184,6 +185,13 @@ def export(records: Sequence[Mapping[str, Any]], show: Any, captions: Sequence[M
     recs = [r for r in records if r.get("session") in (None, session)]
     ivs = intervals(recs, until)
     caps = sorted(captions, key=lambda c: c["start_epoch"])
+    sounds = [(float(r["start"]), float(r["end"]), str(r.get("kind", ""))) for r in recs
+              if r.get("event") == PROGRAM_AUDIO_EVENT and "start" in r and "end" in r]
+
+    def overlaps(c: Mapping[str, Any]) -> List[str]:
+        """Program sounds playing during a caption: its words may include Box 2's own audio."""
+        return sorted({k for s0, e0, k in sounds if c["start_epoch"] < e0 and c["end_epoch"] > s0})
+
     entries = []
     for iv in ivs:
         mine = [c for c in caps if iv["start"] <= (c["start_epoch"] + c["end_epoch"]) / 2.0 < iv["end"]]
@@ -193,10 +201,21 @@ def export(records: Sequence[Mapping[str, Any]], show: Any, captions: Sequence[M
         e["prompt"] = _prompt(show, iv["segment"], iv["item"])
         e["commands"] = iv["commands"]
         e["highlights"] = iv["highlights"]
-        e["transcript_refs"] = [{"start_epoch": c["start_epoch"], "end_epoch": c["end_epoch"]} for c in mine]
+        e["transcript_refs"] = []
+        for c in mine:
+            ref = {"start_epoch": c["start_epoch"], "end_epoch": c["end_epoch"]}
+            if overlaps(c):
+                ref["program_audio"] = overlaps(c)
+            e["transcript_refs"].append(ref)
+        e["program_audio"] = [{"kind": k, "start": s0, "end": e0} for s0, e0, k in sounds
+                              if s0 < iv["end"] and e0 > iv["start"]]
         if words:
-            e["performer_words"] = [{"start_epoch": c["start_epoch"], "end_epoch": c["end_epoch"],
-                                     "text": c["text"]} for c in mine]
+            e["performer_words"] = []
+            for c in mine:
+                w = {"start_epoch": c["start_epoch"], "end_epoch": c["end_epoch"], "text": c["text"]}
+                if overlaps(c):
+                    w["program_audio"] = overlaps(c)       # may include Box 2's own sound, not the performer's
+                e["performer_words"].append(w)
         entries.append(e)
     pkg = show.package if show is not None else None
     return {

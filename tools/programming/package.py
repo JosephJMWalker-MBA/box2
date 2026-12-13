@@ -41,8 +41,12 @@ MODES = ("prepared", "blind")
 ITEM_KINDS = ("image", "video", "text", "story")       # visual segments; story = image with a caption line
 STILL_EXT = (".jpg", ".jpeg", ".png")
 VIDEO_EXT = (".mp4",)
+AUDIO_EXT = (".wav",)
 MAX_STILL = 25 * 1024 * 1024
 MAX_VIDEO = 400 * 1024 * 1024
+MAX_AUDIO = 50 * 1024 * 1024
+SOUND_ROLES = ("intro", "transition", "closing")     # one each; "laughter" is a list
+MAX_LAUGHTER = 8
 MAX_FILES = 400
 MAX_ITEMS = 200
 MAX_MANIFEST = 1024 * 1024
@@ -50,7 +54,7 @@ RIGHTS = ("generated", "owned", "licensed", "public_domain")
 VISUAL_FORBIDDEN = {"notes", "note", "prompt", "prompts", "punchline", "punchlines", "jokes", "joke", "caption_hint",
                     "suggestion", "suggestions", "answer"}
 CONCEALED_ID = re.compile(r"[A-Za-z]{0,6}-?\d{1,3}")
-CONCEALED_FILE = re.compile(r"(?:[A-Za-z0-9_-]+/)*(card)?-?\d{1,3}\.(jpg|jpeg|png|mp4)", re.IGNORECASE)
+CONCEALED_FILE = re.compile(r"(?:[A-Za-z0-9_-]+/)*(card)?-?\d{1,3}\.(jpg|jpeg|png|mp4|wav)", re.IGNORECASE)
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -72,7 +76,7 @@ class Asset:
     sha256: str
     rights: str
     generated: bool
-    kind: str                       # still or video
+    kind: str                       # still, video or audio (48 kHz stereo 16-bit WAV, made by audio.prepare)
     license: str = ""
 
 
@@ -91,6 +95,7 @@ class Item:
     notes: Tuple[str, ...] = ()     # performer display only, prepared segments only (never on air)
     origin: str = "curated"         # reported, satire, generated, curated: for the material export
     meta: Mapping[str, Any] = field(default_factory=dict)   # export-only facts (source url, verification)
+    sound: Optional[Asset] = None   # a video's sound track, prepared as WAV (played on the program clock)
 
 
 @dataclass(frozen=True)
@@ -106,6 +111,8 @@ class Segment:
     topics: int = 0                 # improv: how many topics a session draws
     angles: bool = False            # improv: "deeper" shows the topic's next angle
     tags: Tuple[str, ...] = ()      # improv: draw only topics with one of these tags (empty: any)
+    sounds: Mapping[str, Any] = field(default_factory=dict)  # intro/transition/closing: Asset; laughter: tuple
+    announce: bool = False          # improv: a synthetic voice announces each topic (prepared in advance)
 
     def item_count(self) -> int:
         return sum(1 for i in self.items if i.role == "item")
@@ -168,6 +175,8 @@ def _magic_ok(path: Path, kind: str) -> bool:
         head = f.read(12)
     if kind == "video":
         return head[4:8] == b"ftyp"
+    if kind == "audio":
+        return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
     return head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n"
 
 
@@ -196,9 +205,10 @@ class _Parser:
     def asset(self, raw: Any, what: str, concealed: bool) -> Asset:
         a = _keys(raw, {"file", "sha256", "rights", "license", "generated", "kind"}, what)
         kind = str(a.get("kind", "still"))
-        if kind not in ("still", "video"):
-            raise PackageError(f"{what}: kind is still or video")
-        rel = _rel(a.get("file"), what, VIDEO_EXT if kind == "video" else STILL_EXT)
+        if kind not in ("still", "video", "audio"):
+            raise PackageError(f"{what}: kind is still, video or audio")
+        exts = {"still": STILL_EXT, "video": VIDEO_EXT, "audio": AUDIO_EXT}[kind]
+        rel = _rel(a.get("file"), what, exts)
         if concealed and not CONCEALED_FILE.fullmatch(rel):
             raise PackageError(f"{what}: in a concealed segment a file name is numbers only (e.g. pt/07.jpg)")
         sha = str(a.get("sha256", ""))
@@ -210,9 +220,10 @@ class _Parser:
         lic = str(a.get("license", "") or "")
         if rights == "licensed" and not lic.strip():
             raise PackageError(f"{what}: a licensed asset names its licence")
-        path = _real(self.root, rel, what, MAX_VIDEO if kind == "video" else MAX_STILL)
+        path = _real(self.root, rel, what, {"still": MAX_STILL, "video": MAX_VIDEO, "audio": MAX_AUDIO}[kind])
         if not _magic_ok(path, kind):
-            raise PackageError(f"{what}: not a real {'MP4' if kind == 'video' else 'JPEG or PNG'} file")
+            raise PackageError(f"{what}: not a real {({'still': 'JPEG or PNG', 'video': 'MP4', 'audio': 'WAV'})[kind]} "
+                               "file")
         actual = sha256_file(path)
         if actual != sha:
             raise PackageError(f"{what}: SHA-256 does not match the file")
@@ -235,9 +246,9 @@ class _Parser:
         fmt = str(raw.get("format", "")) if isinstance(raw, Mapping) else ""
         if fmt not in FORMATS:
             raise PackageError(f"{what}: format must be one of {', '.join(FORMATS)}")
-        common = {"id", "format", "title", "mode", "concealed", "intro", "closing", "advance"}
+        common = {"id", "format", "title", "mode", "concealed", "intro", "closing", "advance", "sounds"}
         extra = {"newsroom": {"stories"}, "visual": {"items", "card_s", "scoring"},
-                 "improv": {"topics", "tags", "angles"}}[fmt]
+                 "improv": {"topics", "tags", "angles", "announce"}}[fmt]
         s = _keys(raw, common | extra, what)
         sid = str(s.get("id", ""))
         if not _ID.fullmatch(sid):
@@ -284,7 +295,26 @@ class _Parser:
         if len(items) > MAX_ITEMS:
             raise PackageError(f"{what}: more than {MAX_ITEMS} items")
         return Segment(sid, fmt, title, mode, concealed, tuple(items), card_s, scoring, topics,
-                       bool(s.get("angles", fmt == "improv")), tags)
+                       bool(s.get("angles", fmt == "improv")), tags, self.sounds(s.get("sounds"), what, concealed),
+                       bool(s.get("announce", False)) if fmt == "improv" else False)
+
+    def sounds(self, raw: Any, what: str, concealed: bool) -> Mapping[str, Any]:
+        """Program sounds for a segment: intro, transition and closing stings, and optional canned laughter.
+        Each is a prepared WAV with its rights, like any other asset."""
+        if not raw:
+            return {}
+        r = _keys(raw, set(SOUND_ROLES) | {"laughter"}, f"{what} sounds")
+        out: Dict[str, Any] = {}
+        for role in SOUND_ROLES:
+            if r.get(role):
+                out[role] = self.asset(dict(r[role], kind="audio"), f"{what} sound {role}", concealed)
+        laughs = r.get("laughter") or []
+        if not isinstance(laughs, list) or len(laughs) > MAX_LAUGHTER:
+            raise PackageError(f"{what} sounds laughter: a list of at most {MAX_LAUGHTER} sounds")
+        if laughs:
+            out["laughter"] = tuple(self.asset(dict(x, kind="audio"), f"{what} laughter {k}", concealed)
+                                    for k, x in enumerate(laughs, 1))
+        return out
 
     def stories(self, raw: Any, what: str, mode: str, pkg_date: date, dwell: Optional[float]) -> List[Item]:
         if not isinstance(raw, list) or not raw:
@@ -372,7 +402,7 @@ class _Parser:
     def visual_item(self, it: Any, w: str, k: int, concealed: bool, dwell: Optional[float], seen: set) -> Item:
         if isinstance(it, Mapping) and VISUAL_FORBIDDEN & set(it):
             raise PackageError(f"{w}: notes, prompts and punchlines are never part of a visual deck")
-        i = _keys(it, {"id", "kind", "visual", "text", "caption", "duration_s", "dwell_s", "label"}, w)
+        i = _keys(it, {"id", "kind", "visual", "text", "caption", "duration_s", "dwell_s", "label", "sound"}, w)
         iid = str(i.get("id", ""))
         pattern = CONCEALED_ID if concealed else _ITEM_ID
         if not pattern.fullmatch(iid) or iid in seen:
@@ -399,7 +429,12 @@ class _Parser:
         if kind == "video" and d is not None:
             d = max(d, dur)
         origin = "generated" if (asset and asset.generated) else "curated"
-        return Item(iid, k, kind, "item", asset, text, sub, label, d, dur, (), origin)
+        sound = None
+        if i.get("sound"):
+            if kind != "video":
+                raise PackageError(f"{w}: only a video item has a sound track")
+            sound = self.asset(dict(i["sound"], kind="audio"), f"{w} sound", concealed)
+        return Item(iid, k, kind, "item", asset, text, sub, label, d, dur, (), origin, sound=sound)
 
 
 def _canonical(data: Any) -> bytes:

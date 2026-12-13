@@ -201,8 +201,57 @@ def add_story(folder: Path, headline: str, kind: str, *, source: str = "", url: 
     return holder["id"]
 
 
+def _prepared_sound(src: Path, folder: Path, rel: str, prepare: Optional[Any] = None) -> Tuple[Path, str]:
+    """A sound (or a video's sound track) prepared into the package as 48 kHz stereo WAV."""
+    from . import audio as A
+    dst = folder / rel
+    if dst.exists():
+        raise WeeklyError("the package already has a sound with that number")
+    try:
+        sha = (prepare or A.prepare)(Path(src), dst)
+    except A.AudioError as exc:
+        raise WeeklyError(f"sound refused: {exc}") from None
+    return dst, sha
+
+
+def add_sound(folder: Path, sid: str, role: str, src: Path, rights: str, license_: str = "",
+              prepare: Optional[Any] = None) -> str:
+    """An intro, transition or closing sting, or one more canned laughter, prepared and added to a segment.
+    A sting replaces the one before it (its file is removed once the change is kept)."""
+    if role not in P.SOUND_ROLES + ("laughter",):
+        raise WeeklyError(f"role is one of {', '.join(P.SOUND_ROLES + ('laughter',))}")
+    new_files: List[Path] = []
+    old_files: List[Path] = []
+    holder: Dict[str, str] = {}
+
+    def fn(data):
+        seg = _segment(data, sid)
+        sounds = seg.setdefault("sounds", {})
+        used = {int(Path(a["file"]).stem) for a in ([v for k, v in sounds.items() if k != "laughter"]
+                                                    + list(sounds.get("laughter") or []))
+                if Path(a["file"]).stem.isdigit()}
+        n = max(used | {0}) + 1
+        rel = f"sounds/{sid}/{n:02d}.wav"
+        dst, sha = _prepared_sound(src, folder, rel, prepare)
+        new_files.append(dst)
+        a = _asset(rel, sha, rights, license_, rights == "generated")
+        if role == "laughter":
+            sounds.setdefault("laughter", []).append(a)
+        else:
+            if sounds.get(role):
+                old_files.append(folder / sounds[role]["file"])
+            sounds[role] = a
+        holder["rel"] = rel
+
+    _change(folder, sid, fn, new_files)
+    for f in old_files:
+        f.unlink(missing_ok=True)
+    return holder["rel"]
+
+
 def add_images(folder: Path, sid: str, paths: Sequence[Path], rights: str, license_: str = "",
-               shuffle: bool = False, label: str = "", video_duration: Optional[float] = None) -> List[int]:
+               shuffle: bool = False, label: str = "", video_duration: Optional[float] = None,
+               with_sound: bool = False, prepare: Optional[Any] = None) -> List[int]:
     """Add stills (or one video with ``video_duration``) to a visual segment. Returns the new numbers."""
     paths = list(paths)
     if not paths:
@@ -227,6 +276,11 @@ def add_images(folder: Path, sid: str, paths: Sequence[Path], rights: str, licen
                                     "visual": _asset(rel, sha, rights, license_, rights == "generated", kind)}
             if kind == "video":
                 item["duration_s"] = video_duration
+                if with_sound:
+                    srel = f"{sid}/{n:02d}.wav"
+                    sdst, ssha = _prepared_sound(Path(path), folder, srel, prepare)
+                    added.append(sdst)
+                    item["sound"] = _asset(srel, ssha, rights, license_, rights == "generated")
             if label and not concealed:
                 item["label"] = label
             seg.setdefault("items", []).append(item)
@@ -246,8 +300,9 @@ def remove_item(folder: Path, sid: str, number: int) -> None:
         keep = []
         for it in seg.get(key) or []:
             if str(it.get("id", "")).split("-")[-1].isdigit() and int(str(it["id"]).split("-")[-1]) == number:
-                if it.get("visual"):
-                    removed.append(it["visual"]["file"])
+                for k in ("visual", "sound"):
+                    if it.get(k):
+                        removed.append(it[k]["file"])
                 continue
             keep.append(it)
         if len(keep) == len(seg.get(key) or []):
@@ -451,6 +506,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--duration", required=True, type=float, help="its length in seconds")
     p.add_argument("--rights", required=True, choices=P.RIGHTS)
     p.add_argument("--license", default="")
+    p.add_argument("--with-sound", action="store_true", help="prepare and keep the video's sound track")
+    p = sub.add_parser("sound", help="add a sting (intro, transition, closing) or canned laughter to a segment")
+    p.add_argument("folder", type=Path)
+    p.add_argument("segment")
+    p.add_argument("role", choices=P.SOUND_ROLES + ("laughter",))
+    p.add_argument("file", type=Path)
+    p.add_argument("--rights", required=True, choices=P.RIGHTS)
+    p.add_argument("--license", default="")
     p = sub.add_parser("remove", help="remove an item by number")
     p.add_argument("folder", type=Path)
     p.add_argument("segment")
@@ -490,8 +553,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             files = a.files if a.cmd == "images" else [a.file]
             nums = add_images(a.folder, a.segment, files, a.rights, a.license,
                               shuffle=getattr(a, "shuffle", False), label=getattr(a, "label", ""),
-                              video_duration=a.duration if a.cmd == "video" else None)
+                              video_duration=a.duration if a.cmd == "video" else None,
+                              with_sound=getattr(a, "with_sound", False))
             print(f"added {len(nums)} item(s) to {a.segment}: numbers {nums[0]:02d} to {nums[-1]:02d}")
+        elif a.cmd == "sound":
+            rel = add_sound(a.folder, a.segment, a.role, a.file, a.rights, a.license)
+            print(f"added the {a.role} sound to {a.segment} ({Path(rel).name})")
         elif a.cmd == "remove":
             remove_item(a.folder, a.segment, a.number)
             print(f"removed {a.segment} {a.number:02d}")

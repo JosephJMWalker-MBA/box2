@@ -60,6 +60,26 @@ def write_video(path: Path, seconds: float = 2.0, real: bool = False) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def write_wav(path: Path, seconds: float = 1.0, freq: float = 440.0, amp: float = 0.5, rate: int = 48000,
+              channels: int = 2) -> str:
+    """A test tone as a 16-bit PCM WAV (the prepared format by default)."""
+    import wave
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t = np.arange(int(seconds * rate)) / rate
+    mono = (amp * np.sin(2 * np.pi * freq * t) * 32767).astype("<i2")
+    data = np.repeat(mono[:, None], channels, axis=1)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(data.tobytes())
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sound(root: Path, rel: str, seconds: float = 1.0, freq: float = 440.0) -> Dict[str, Any]:
+    return {"file": rel, "sha256": write_wav(root / rel, seconds, freq), "rights": "generated"}
+
+
 def _asset(root: Path, rel: str, img_text: str, n: int, rights: str = "generated") -> Dict[str, Any]:
     sha = write_still(root / rel, card(img_text, "TEST CARD", COLORS[n % len(COLORS)]))
     return {"file": rel, "sha256": sha, "rights": rights}
