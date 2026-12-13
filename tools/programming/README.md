@@ -1,9 +1,11 @@
-# tools/programming: Box2 programming platform, Phase I (offline)
+# tools/programming: Box2 programming platform, Phases I and II (offline)
 
 One program clock for Yurrmom Newsroom, visual decks (Yurrmom Roasts, Picture This, later formats) and Improv
 Arena; a program schedule; a programmable ticker; a program-event ledger with a material export; spoken
 commands; and a vendor-neutral performer display. Design record:
-`docs/design/PROGRAMMING_PLATFORM_PHASE1.md`. Ticker runbook: `docs/runbooks/PROGRAMMABLE_TICKER.md`.
+`docs/design/PROGRAMMING_PLATFORM_PHASE1.md` and `docs/design/PROGRAMMING_PLATFORM_PHASE2.md`. Runbooks:
+`docs/runbooks/PROGRAMMABLE_TICKER.md`, `docs/runbooks/WEEKLY_PROGRAMMING.md`. Stage screens:
+`docs/design/PERFORMER_DISPLAY_PROTOCOL.md`.
 
 Not wired into the broadcast renderer and not installed anywhere. The renderer integration is gated on P1
 physical acceptance (Issue #18).
@@ -19,7 +21,13 @@ physical acceptance (Issue #18).
 | `voice.py` | spoken commands gated on microphone eligibility, occupancy and context |
 | `ticker.py`, `text.py` | programmable ticker and the guarded `ticker.json` compiler |
 | `panels.py`, `media.py` | panel pictures for every item kind; videos as timestamped stills |
-| `display_server.py`, `stage/index.html` | the performer display (one JPEG per change, loopback by default) |
+| `display_server.py`, `stage/index.html` | the performer display: named endpoints with their own keys, protocol 1, loopback by default |
+| `display_client.py` | reference stage-screen client (also a Linux HDMI kiosk); the tvOS source is in `clients/tvos/Box2Stage` |
+| `console.py` | the owner's programming console (ticker, packages, schedule, control, exports, screens) |
+| `convert_dec11.py` | Dec 11 `MANIFEST.json` packages to `PACKAGE.json` |
+| `weekly.py` | the weekly content workflow (`docs/runbooks/WEEKLY_PROGRAMMING.md`) |
+| `audio.py` | program audio model and preparation (intros, video sound, announcements, laughter) |
+| `content/ticker_proposal.json` | the evergreen ticker lines proposed for the owner's approval |
 | `testkit.py`, `bench.py` | synthetic packages; offline benchmark |
 
 ```bash
