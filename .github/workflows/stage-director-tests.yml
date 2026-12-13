@@ -26,6 +26,14 @@ jobs:
           python-version: "3.12"
       - name: System packages
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - name: Git without background maintenance
+        # Tests make throw-away repositories and delete them. Automatic maintenance after a fetch can still be
+        # writing commit-graphs into one while it is deleted (two intermittent failures, 5dc103b and 59c0ef0).
+        run: |
+          git config --global maintenance.auto false
+          git config --global maintenance.autoDetach false
+          git config --global gc.auto 0
+          git config --global fetch.writeCommitGraph false
       - uses: shivammathur/setup-php@v2  # the website Director add-on is tested against the real booking site
         with:
           php-version: "8.3"
