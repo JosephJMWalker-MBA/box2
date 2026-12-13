@@ -1,0 +1,1086 @@
+{
+ "format": "box2-improv-topics",
+ "version": 1,
+ "topics": [
+  {
+   "id": "moving-apartments",
+   "text": "Moving apartments",
+   "tags": [
+    "home"
+   ],
+   "angles": [
+    "Packing the kitchen",
+    "Friends who say they will help",
+    "The last box that fits nowhere"
+   ]
+  },
+  {
+   "id": "neighbors",
+   "text": "Neighbors",
+   "tags": [
+    "home"
+   ],
+   "angles": [
+    "The neighbor's lawn mower schedule",
+    "Package theft",
+    "Borrowing a ladder"
+   ]
+  },
+  {
+   "id": "home-repairs",
+   "text": "Home repairs",
+   "tags": [
+    "home"
+   ],
+   "angles": [
+    "YouTube tutorials",
+    "The hardware store aisle",
+    "Calling a professional too late"
+   ]
+  },
+  {
+   "id": "smart-home-devices",
+   "text": "Smart home devices",
+   "tags": [
+    "home"
+   ],
+   "angles": [
+    "Talking to a speaker",
+    "The thermostat war",
+    "Lights that won't turn off"
+   ]
+  },
+  {
+   "id": "roommates",
+   "text": "Roommates",
+   "tags": [
+    "home"
+   ],
+   "angles": [
+    "Labeled food in the fridge",
+    "The dish pile",
+    "Splitting the bills"
+   ]
+  },
+  {
+   "id": "laundry",
+   "text": "Laundry",
+   "tags": [
+    "home"
+   ],
+   "angles": [
+    "The missing sock",
+    "Folding fitted sheets",
+    "The shared laundromat"
+   ]
+  },
+  {
+   "id": "snow-days-in-ohio",
+   "text": "Snow days in Ohio",
+   "tags": [
+    "home"
+   ],
+   "angles": [
+    "Shoveling the driveway",
+    "Bread and milk runs",
+    "School closing announcements"
+   ]
+  },
+  {
+   "id": "grocery-shopping",
+   "text": "Grocery shopping",
+   "tags": [
+    "food"
+   ],
+   "angles": [
+    "Self-checkout",
+    "The sample counter",
+    "Shopping hungry"
+   ]
+  },
+  {
+   "id": "fast-food-drive-thrus",
+   "text": "Fast food drive-thrus",
+   "tags": [
+    "food"
+   ],
+   "angles": [
+    "The speaker box",
+    "Getting home and the bag is wrong",
+    "Secret menus"
+   ]
+  },
+  {
+   "id": "cooking-for-a-date",
+   "text": "Cooking for a date",
+   "tags": [
+    "food"
+   ],
+   "angles": [
+    "Following a recipe",
+    "Smoke alarms",
+    "Ordering takeout and pretending"
+   ]
+  },
+  {
+   "id": "coffee",
+   "text": "Coffee",
+   "tags": [
+    "food"
+   ],
+   "angles": [
+    "Coffee shop names on cups",
+    "Office coffee",
+    "Giving up caffeine"
+   ]
+  },
+  {
+   "id": "diets",
+   "text": "Diets",
+   "tags": [
+    "food"
+   ],
+   "angles": [
+    "Cheat days",
+    "Reading nutrition labels",
+    "Explaining your diet at parties"
+   ]
+  },
+  {
+   "id": "buffets",
+   "text": "Buffets",
+   "tags": [
+    "food"
+   ],
+   "angles": [
+    "Plate strategy",
+    "The dessert section",
+    "Going back a third time"
+   ]
+  },
+  {
+   "id": "potlucks",
+   "text": "Potlucks",
+   "tags": [
+    "food"
+   ],
+   "angles": [
+    "The mystery casserole",
+    "Who brings napkins",
+    "Taking leftovers home"
+   ]
+  },
+  {
+   "id": "restaurants",
+   "text": "Restaurants",
+   "tags": [
+    "food"
+   ],
+   "angles": [
+    "Splitting the check",
+    "Waiters who say enjoy",
+    "The kids' menu"
+   ]
+  },
+  {
+   "id": "job-interviews",
+   "text": "Job interviews",
+   "tags": [
+    "work"
+   ],
+   "angles": [
+    "Greatest weakness",
+    "The video interview",
+    "Following up"
+   ]
+  },
+  {
+   "id": "meetings",
+   "text": "Meetings",
+   "tags": [
+    "work"
+   ],
+   "angles": [
+    "The meeting that could be an email",
+    "Reply all",
+    "Camera off"
+   ]
+  },
+  {
+   "id": "coworkers",
+   "text": "Coworkers",
+   "tags": [
+    "work"
+   ],
+   "angles": [
+    "The office microwave",
+    "Birthday cards",
+    "The coworker who knows everything"
+   ]
+  },
+  {
+   "id": "bosses",
+   "text": "Bosses",
+   "tags": [
+    "work"
+   ],
+   "angles": [
+    "Performance reviews",
+    "Being called in",
+    "The new manager"
+   ]
+  },
+  {
+   "id": "working-from-home",
+   "text": "Working from home",
+   "tags": [
+    "work"
+   ],
+   "angles": [
+    "Pants optional",
+    "Pets in meetings",
+    "Never leaving the house"
+   ]
+  },
+  {
+   "id": "first-jobs",
+   "text": "First jobs",
+   "tags": [
+    "work"
+   ],
+   "angles": [
+    "The uniform",
+    "The training video",
+    "The first paycheck"
+   ]
+  },
+  {
+   "id": "retail-at-the-holidays",
+   "text": "Retail at the holidays",
+   "tags": [
+    "work"
+   ],
+   "angles": [
+    "Return lines",
+    "Gift receipts",
+    "Store music on repeat"
+   ]
+  },
+  {
+   "id": "smartphones",
+   "text": "Smartphones",
+   "tags": [
+    "tech"
+   ],
+   "angles": [
+    "Screen time reports",
+    "Cracked screens",
+    "Autocorrect"
+   ]
+  },
+  {
+   "id": "passwords",
+   "text": "Passwords",
+   "tags": [
+    "tech"
+   ],
+   "angles": [
+    "Forgot password",
+    "Two-factor codes",
+    "The sticky note"
+   ]
+  },
+  {
+   "id": "social-media",
+   "text": "Social media",
+   "tags": [
+    "tech"
+   ],
+   "angles": [
+    "Posting vacation photos",
+    "Old posts resurfacing",
+    "Comment sections"
+   ]
+  },
+  {
+   "id": "online-shopping",
+   "text": "Online shopping",
+   "tags": [
+    "tech"
+   ],
+   "angles": [
+    "Reviews",
+    "Returns",
+    "Tracking packages"
+   ]
+  },
+  {
+   "id": "video-calls",
+   "text": "Video calls",
+   "tags": [
+    "tech"
+   ],
+   "angles": [
+    "You're on mute",
+    "Background noise",
+    "Frozen faces"
+   ]
+  },
+  {
+   "id": "streaming-services",
+   "text": "Streaming services",
+   "tags": [
+    "tech"
+   ],
+   "angles": [
+    "Too many subscriptions",
+    "Autoplay",
+    "Finding something to watch"
+   ]
+  },
+  {
+   "id": "artificial-intelligence",
+   "text": "Artificial intelligence",
+   "tags": [
+    "tech"
+   ],
+   "angles": [
+    "Chatbots",
+    "AI-generated pictures",
+    "Robots taking jobs"
+   ]
+  },
+  {
+   "id": "group-chats",
+   "text": "Group chats",
+   "tags": [
+    "tech"
+   ],
+   "angles": [
+    "Muting the family chat",
+    "Plans that never happen",
+    "Leaving a group chat"
+   ]
+  },
+  {
+   "id": "airports",
+   "text": "Airports",
+   "tags": [
+    "travel"
+   ],
+   "angles": [
+    "Security lines",
+    "Boarding groups",
+    "Airport food prices"
+   ]
+  },
+  {
+   "id": "road-trips",
+   "text": "Road trips",
+   "tags": [
+    "travel"
+   ],
+   "angles": [
+    "Gas station snacks",
+    "The playlist fight",
+    "Are we there yet"
+   ]
+  },
+  {
+   "id": "hotels",
+   "text": "Hotels",
+   "tags": [
+    "travel"
+   ],
+   "angles": [
+    "The breakfast buffet",
+    "Thin walls",
+    "The ice machine"
+   ]
+  },
+  {
+   "id": "public-transportation",
+   "text": "Public transportation",
+   "tags": [
+    "travel"
+   ],
+   "angles": [
+    "The bus schedule",
+    "Talking to strangers",
+    "Missing your stop"
+   ]
+  },
+  {
+   "id": "driving-in-winter",
+   "text": "Driving in winter",
+   "tags": [
+    "travel"
+   ],
+   "angles": [
+    "Black ice",
+    "Scraping windshields",
+    "The car that won't start"
+   ]
+  },
+  {
+   "id": "parking",
+   "text": "Parking",
+   "tags": [
+    "travel"
+   ],
+   "angles": [
+    "Parallel parking",
+    "Parking tickets",
+    "Forgetting where you parked"
+   ]
+  },
+  {
+   "id": "vacations",
+   "text": "Vacations",
+   "tags": [
+    "travel"
+   ],
+   "angles": [
+    "Packing too much",
+    "Tourist traps",
+    "Needing a vacation from vacation"
+   ]
+  },
+  {
+   "id": "family-reunions",
+   "text": "Family reunions",
+   "tags": [
+    "family"
+   ],
+   "angles": [
+    "Name tags",
+    "The relative you avoid",
+    "Group photos"
+   ]
+  },
+  {
+   "id": "holidays-with-family",
+   "text": "Holidays with family",
+   "tags": [
+    "family"
+   ],
+   "angles": [
+    "Seating charts",
+    "Politics at dinner",
+    "Gift exchanges"
+   ]
+  },
+  {
+   "id": "parents-and-technology",
+   "text": "Parents and technology",
+   "tags": [
+    "family"
+   ],
+   "angles": [
+    "Teaching your parents to text",
+    "Facebook comments",
+    "Voicemails"
+   ]
+  },
+  {
+   "id": "siblings",
+   "text": "Siblings",
+   "tags": [
+    "family"
+   ],
+   "angles": [
+    "Childhood fights",
+    "Who was the favorite",
+    "Sharing a bathroom"
+   ]
+  },
+  {
+   "id": "grandparents",
+   "text": "Grandparents",
+   "tags": [
+    "family"
+   ],
+   "angles": [
+    "Grandma's cooking",
+    "Old stories",
+    "Grandpa's advice"
+   ]
+  },
+  {
+   "id": "raising-kids",
+   "text": "Raising kids",
+   "tags": [
+    "family"
+   ],
+   "angles": [
+    "Bedtime",
+    "Kids' questions",
+    "School projects"
+   ]
+  },
+  {
+   "id": "weddings",
+   "text": "Weddings",
+   "tags": [
+    "family"
+   ],
+   "angles": [
+    "The open bar",
+    "The dance floor",
+    "Seating charts"
+   ]
+  },
+  {
+   "id": "babysitting",
+   "text": "Babysitting",
+   "tags": [
+    "family"
+   ],
+   "angles": [
+    "House rules",
+    "Snacks",
+    "When the parents come home"
+   ]
+  },
+  {
+   "id": "high-school",
+   "text": "High school",
+   "tags": [
+    "school"
+   ],
+   "angles": [
+    "Gym class",
+    "The cafeteria",
+    "Yearbook photos"
+   ]
+  },
+  {
+   "id": "college",
+   "text": "College",
+   "tags": [
+    "school"
+   ],
+   "angles": [
+    "Dorm rooms",
+    "All-nighters",
+    "Student loans"
+   ]
+  },
+  {
+   "id": "homework",
+   "text": "Homework",
+   "tags": [
+    "school"
+   ],
+   "angles": [
+    "Group projects",
+    "Excuses",
+    "The night before it's due"
+   ]
+  },
+  {
+   "id": "teachers",
+   "text": "Teachers",
+   "tags": [
+    "school"
+   ],
+   "angles": [
+    "The strict teacher",
+    "Substitute teachers",
+    "Parent-teacher conferences"
+   ]
+  },
+  {
+   "id": "graduation",
+   "text": "Graduation",
+   "tags": [
+    "school"
+   ],
+   "angles": [
+    "Caps and gowns",
+    "Speeches",
+    "What now"
+   ]
+  },
+  {
+   "id": "budgeting",
+   "text": "Budgeting",
+   "tags": [
+    "money"
+   ],
+   "angles": [
+    "Bank apps",
+    "Small purchases that add up",
+    "Splitting costs"
+   ]
+  },
+  {
+   "id": "credit-cards",
+   "text": "Credit cards",
+   "tags": [
+    "money"
+   ],
+   "angles": [
+    "Rewards points",
+    "Minimum payments",
+    "Getting declined"
+   ]
+  },
+  {
+   "id": "taxes",
+   "text": "Taxes",
+   "tags": [
+    "money"
+   ],
+   "angles": [
+    "Doing them yourself",
+    "Receipts",
+    "Refund plans"
+   ]
+  },
+  {
+   "id": "saving-money",
+   "text": "Saving money",
+   "tags": [
+    "money"
+   ],
+   "angles": [
+    "Coupons",
+    "Generic brands",
+    "Free samples"
+   ]
+  },
+  {
+   "id": "the-lottery",
+   "text": "The lottery",
+   "tags": [
+    "money"
+   ],
+   "angles": [
+    "What you would buy",
+    "Scratch-offs",
+    "Office pools"
+   ]
+  },
+  {
+   "id": "the-gym",
+   "text": "The gym",
+   "tags": [
+    "health"
+   ],
+   "angles": [
+    "New Year's resolutions",
+    "Gym equipment you don't understand",
+    "Locker rooms"
+   ]
+  },
+  {
+   "id": "doctor-visits",
+   "text": "Doctor visits",
+   "tags": [
+    "health"
+   ],
+   "angles": [
+    "The waiting room",
+    "Online symptom searches",
+    "Paper gowns"
+   ]
+  },
+  {
+   "id": "the-dentist",
+   "text": "The dentist",
+   "tags": [
+    "health"
+   ],
+   "angles": [
+    "Flossing lies",
+    "Small talk with tools in your mouth",
+    "The waiting room"
+   ]
+  },
+  {
+   "id": "sleep",
+   "text": "Sleep",
+   "tags": [
+    "health"
+   ],
+   "angles": [
+    "Insomnia",
+    "Naps",
+    "Snoring partners"
+   ]
+  },
+  {
+   "id": "getting-older",
+   "text": "Getting older",
+   "tags": [
+    "health"
+   ],
+   "angles": [
+    "Back pain",
+    "Reading glasses",
+    "New music"
+   ]
+  },
+  {
+   "id": "dating-apps",
+   "text": "Dating apps",
+   "tags": [
+    "relationships"
+   ],
+   "angles": [
+    "Profile pictures",
+    "First messages",
+    "Ghosting"
+   ]
+  },
+  {
+   "id": "first-dates",
+   "text": "First dates",
+   "tags": [
+    "relationships"
+   ],
+   "angles": [
+    "Picking the place",
+    "Awkward silences",
+    "Who pays"
+   ]
+  },
+  {
+   "id": "breakups",
+   "text": "Breakups",
+   "tags": [
+    "relationships"
+   ],
+   "angles": [
+    "The breakup text",
+    "Getting your stuff back",
+    "Mutual friends"
+   ]
+  },
+  {
+   "id": "marriage",
+   "text": "Marriage",
+   "tags": [
+    "relationships"
+   ],
+   "angles": [
+    "Thermostat settings",
+    "Sharing a bed",
+    "Anniversaries"
+   ]
+  },
+  {
+   "id": "friendship",
+   "text": "Friendship",
+   "tags": [
+    "relationships"
+   ],
+   "angles": [
+    "Friends who are always late",
+    "Making friends as an adult",
+    "Canceling plans"
+   ]
+  },
+  {
+   "id": "in-laws",
+   "text": "In-laws",
+   "tags": [
+    "relationships"
+   ],
+   "angles": [
+    "Meeting them",
+    "Holiday visits",
+    "Advice nobody asked for"
+   ]
+  },
+  {
+   "id": "dogs",
+   "text": "Dogs",
+   "tags": [
+    "pets"
+   ],
+   "angles": [
+    "Walking the dog",
+    "Dog parks",
+    "Dogs on furniture"
+   ]
+  },
+  {
+   "id": "cats",
+   "text": "Cats",
+   "tags": [
+    "pets"
+   ],
+   "angles": [
+    "Cats knocking things over",
+    "Litter boxes",
+    "Cats at 3 AM"
+   ]
+  },
+  {
+   "id": "pet-names",
+   "text": "Pet names",
+   "tags": [
+    "pets"
+   ],
+   "angles": [
+    "Naming a pet",
+    "Nicknames",
+    "Talking to pets in a voice"
+   ]
+  },
+  {
+   "id": "the-vet",
+   "text": "The vet",
+   "tags": [
+    "pets"
+   ],
+   "angles": [
+    "Pet insurance",
+    "The cone",
+    "Treats for good behavior"
+   ]
+  },
+  {
+   "id": "ohio-weather",
+   "text": "Ohio weather",
+   "tags": [
+    "weather"
+   ],
+   "angles": [
+    "Four seasons in one day",
+    "Weather apps",
+    "Summer humidity"
+   ]
+  },
+  {
+   "id": "thunderstorms",
+   "text": "Thunderstorms",
+   "tags": [
+    "weather"
+   ],
+   "angles": [
+    "Power outages",
+    "Counting after lightning",
+    "Scared pets"
+   ]
+  },
+  {
+   "id": "summer-heat",
+   "text": "Summer heat",
+   "tags": [
+    "weather"
+   ],
+   "angles": [
+    "Air conditioning bills",
+    "Car seats in July",
+    "Sunburns"
+   ]
+  },
+  {
+   "id": "black-friday-shopping",
+   "text": "Black Friday shopping",
+   "tags": [
+    "shopping"
+   ],
+   "angles": [
+    "Doorbusters",
+    "Parking lots",
+    "Online deals"
+   ]
+  },
+  {
+   "id": "thrift-stores",
+   "text": "Thrift stores",
+   "tags": [
+    "shopping"
+   ],
+   "angles": [
+    "Hidden treasures",
+    "The smell",
+    "Haggling"
+   ]
+  },
+  {
+   "id": "malls",
+   "text": "Malls",
+   "tags": [
+    "shopping"
+   ],
+   "angles": [
+    "Mall walkers",
+    "Food courts",
+    "Kiosk salespeople"
+   ]
+  },
+  {
+   "id": "furniture-stores",
+   "text": "Furniture stores",
+   "tags": [
+    "shopping"
+   ],
+   "angles": [
+    "Assembly instructions",
+    "The showroom",
+    "Delivery windows"
+   ]
+  },
+  {
+   "id": "car-shopping",
+   "text": "Car shopping",
+   "tags": [
+    "shopping"
+   ],
+   "angles": [
+    "The salesperson",
+    "Test drives",
+    "Extended warranties"
+   ]
+  },
+  {
+   "id": "waiting-in-line",
+   "text": "Waiting in line",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Picking the slow line",
+    "Line cutters",
+    "Small talk"
+   ]
+  },
+  {
+   "id": "customer-service-calls",
+   "text": "Customer service calls",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Hold music",
+    "Press one",
+    "Talking to a real person"
+   ]
+  },
+  {
+   "id": "the-dmv",
+   "text": "The DMV",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Taking a number",
+    "License photos",
+    "The written test"
+   ]
+  },
+  {
+   "id": "small-talk",
+   "text": "Small talk",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Talking about the weather",
+    "Elevators",
+    "How are you"
+   ]
+  },
+  {
+   "id": "being-late",
+   "text": "Being late",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Traffic excuses",
+    "Fashionably late",
+    "The friend who's always early"
+   ]
+  },
+  {
+   "id": "lost-and-found",
+   "text": "Lost and found",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Losing keys",
+    "Finding money in old jackets",
+    "The remote control"
+   ]
+  },
+  {
+   "id": "sports-fans",
+   "text": "Sports fans",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Ohio sports teams",
+    "Fantasy football",
+    "Superstitions"
+   ]
+  },
+  {
+   "id": "hobbies",
+   "text": "Hobbies",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Starting a new hobby",
+    "Expensive equipment",
+    "Giving up"
+   ]
+  },
+  {
+   "id": "concerts",
+   "text": "Concerts",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Ticket prices",
+    "Tall people in front",
+    "Encores"
+   ]
+  },
+  {
+   "id": "movies",
+   "text": "Movies",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Theater snacks",
+    "People talking during movies",
+    "Spoilers"
+   ]
+  },
+  {
+   "id": "birthdays",
+   "text": "Birthdays",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Getting older",
+    "Surprise parties",
+    "Singing in restaurants"
+   ]
+  },
+  {
+   "id": "new-year-s-resolutions",
+   "text": "New Year's resolutions",
+   "tags": [
+    "everyday"
+   ],
+   "angles": [
+    "Gym memberships",
+    "Lasting a week",
+    "Writing the year wrong"
+   ]
+  }
+ ]
+}
