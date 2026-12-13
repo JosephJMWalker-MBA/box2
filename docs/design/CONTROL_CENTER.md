@@ -268,3 +268,43 @@ Dependencies:
 | Cost | §8 | PASS (x86, not the Jetson) |
 | SwiftUI screens build | — | NOT RUN (needs Xcode) |
 | Everything in §10 | — | NOT RUN (owner, physical) |
+
+## 13. Phase III additions (branch `claude/studio-phase3`, offline candidate)
+
+| Part | Module | Design |
+|---|---|---|
+| Broadcast preview | `preview.py` | Reuses the encoder's clip ring (`status.json` `clip_buffer`, 15 s MPEG-TS pieces). Only *finished* pieces (never the newest, at least 1 KB, untouched for 1 s). A still: one frame, 640 px, JPEG; a clip: `-c copy` remux to MP4 (mode 600, 2 kept). One FFmpeg at a time, `nice 19`, `ionice` idle, one thread, 10 s limit, at most one still per 5 s, nothing runs unless a signed-in page asks. Refuses when the newest piece is over 120 s old |
+| Requested versus observed | `changes.py` | Each allow-listed command that succeeds is recorded with its value before, the value asked for and its limit. Outcomes are settled against the shared 1 s live snapshot; a stale broadcast report confirms nothing. Kept in memory (last 30); every request is also in the audit log |
+| Quick controls | `quick.py` | A fixed catalogue of 15 existing controls (Director Console mode buttons and allow-listed commands); at most 10, saved in `<root>/control_center.json` (mode 600). Nothing that puts the stage on air or records |
+| Feature states | `features.py` | Live, saved, awaiting integration, read only, not available; worked out where possible (ticker: saved lines against the broadcast's `ticker.json`; stage-screen server; preview; installed capabilities), fixed otherwise. Shown in words; colour only adds |
+| Performance history | `history.py` | One numeric sample every 10 s (CPU from `/proc/stat`, memory, temperature, load, disk, broadcast fps when fresh, own RSS) to `<root>/control_center_history.jsonl` (mode 600), cut to 24 h hourly. Server-drawn SVG with a text summary and a table; spikes kept when downsampling |
+| Diagnostic report | `diagnostics.py` | In-memory zip of allow-listed, scrubbed parts; the installed scrubber plus the installed, state and programming folders, the home folder and the host name replaced |
+| Service | `service.py`, unit file | `Type=notify`, `WatchdogSec=60`; READY after the server is listening, then a keep-alive every 20 s only while `/healthz` answers on 127.0.0.1 within 5 s. `StartLimitBurst=5` in 300 s. `doctor` (read only) and `service-install` (prints, asks, then runs five steps for this unit only) |
+
+`/healthz` answers `ok` to anyone on an allowed host name and says nothing else; every other new path needs the
+signed-in session, and the POST (`/quick/save`) needs the CSRF token and Origin check.
+
+**Cost while idle, on the x86 test machine (NOT the Jetson):** see the Phase III validation record. The Jetson's
+cost during a live show is a physical acceptance item below.
+
+### 13.1 Phase III acceptance (owner-run on the Jetson; all NOT RUN)
+
+1. **Preview cost:** with the Overview open and visible for 10 minutes during a public rehearsal, the P1 monitor
+   shows no increase in repeated frames or render time against 10 minutes with the page closed, and the
+   Control Center's average CPU (Performance page) stays under 5 % of one core.
+2. **Preview truth:** a clap on stage appears in the preview within 45 s; with the stream service stopped, the
+   preview says it is not sending within 2 minutes and shows no picture.
+3. **Requested versus confirmed:** Music off, then on, each shows *confirmed* within 8 s; with the stream service
+   stopped, a change shows *not confirmed*.
+4. **Watchdog:** `kill -STOP` of the Control Center's process makes systemd restart it within 90 s
+   (`journalctl --user -u box2-control-center.service`); the broadcast is unaffected.
+5. **Diagnostic report:** unzip it and search it for the stream key, the NVR address and password, the Jetson's
+   host name and the home folder: none found.
+6. **Kiosk and phone:** every page readable at the office screen and on a phone without sideways scrolling of
+   the page (tables may scroll inside themselves).
+
+### 13.2 Rollback
+
+Check out `claude/platform-phase1` in `~/box2-programming-src` and run `service-install`, or remove the service
+as in the owner guide §6. `control_center.json` and `control_center_history.jsonl` in the programming folder can be
+deleted; nothing else reads them.

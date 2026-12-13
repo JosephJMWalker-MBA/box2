@@ -204,3 +204,61 @@ systemctl --user disable --now box2-control-center.service && rm ~/.config/syste
 | Red "No answer from the Jetson" | The tunnel or the Control Center is down | Check the kiosk or SSH, then `systemctl --user status box2-control-center.service` |
 | "requested, but NOT confirmed" | The broadcast didn't take the change | Read the message; check the same thing with `box2-stream status` |
 | An upload is refused | The zip has unsafe paths, the wrong file types or no manifest, or the folder exists | Fix the package with the weekly tool, then upload under a new folder name |
+| The Overview has no preview picture | The broadcast's clip ring is off, or it hasn't written for 2 minutes | The note under the picture says which. Nothing to fix in the Control Center |
+| `doctor` shows FAIL | The line under it says what to run | Run that one command, then `doctor` again |
+| The service restarts by itself | Its own health page stopped answering for 60 s, so systemd restarted it | `journalctl --user -u box2-control-center.service -n 50`; after 5 restarts in 5 minutes it stays stopped |
+
+## 8. Phase III additions (branch `claude/studio-phase3`; candidate, not installed)
+
+These come with the next update of the checkout. Until you switch the checkout to this branch, the version you
+are testing stays as it is.
+
+| Where | What it does |
+|---|---|
+| **Overview: Broadcast preview** | A still of what Twitch received, about 15 to 30 seconds ago, refreshed every 5 seconds while the page is visible; open "Play the last finished 15 seconds" for sound. It reuses the broadcast's own clip ring: no second encoder. If the broadcast stopped writing, it says so instead of showing an old picture |
+| **Overview: Requested and confirmed** | Every change asked for from the Control Center, with its outcome: *waiting*, *confirmed* (the broadcast's own status shows it), *not confirmed* (and what the broadcast reports instead) or *not reported* (this version cannot report it back). It survives a page reload and shows the same in every browser |
+| **Overview: Quick controls** | You choose which one-press buttons appear, and their order, on **Quick controls** (link under the buttons). Only existing controls are offered; nothing that puts the stage on air |
+| **Every page: "What on this page acts on the broadcast"** | A fold-out list: each part is *Live*, *Saved, not on air*, *Awaiting integration*, *Read only* or *Not available*, always in words |
+| **Venue: What's connected** | All of those in one place, each with the reason (for example the issue it waits for) |
+| **Venue: Performance** | The Jetson's CPU, memory, temperature, load, free disk, the broadcast's frame rate and the Control Center's own memory over the last 1, 6 or 24 hours, as charts with a written summary |
+| **Performance: Download the diagnostic report** | A zip for troubleshooting. No passwords, keys, addresses, captions, recordings or media; this Jetson's name and folders are replaced. Made when you press it, not kept |
+
+**Two new commands, both from `~/box2-programming-src`:**
+
+```bash
+python3 -m tools.control_center doctor
+```
+
+Read only. It checks the installed folder, the password, the Control Center's files against `MANIFEST.sha256`,
+the user service (installed, the same as the checkout's, enabled, running), lingering and whether it answers.
+Each FAIL line is followed by the one command that fixes it.
+
+```bash
+python3 -m tools.control_center service-install
+```
+
+It prints the five steps that install or update the Control Center's own user service, then runs them only if
+you type `yes`. It never touches `box2-stream`.
+
+**Updating to this branch (outside 20:30–02:30):** the new service file and the new code go together, because the
+service now tells systemd when it is ready. Update the checkout, then run `service-install`; its last step
+restarts only the Control Center:
+
+```bash
+git -C ~/box2-programming-src fetch origin claude/studio-phase3 && git -C ~/box2-programming-src checkout claude/studio-phase3 && git -C ~/box2-programming-src pull --ff-only
+```
+
+```bash
+cd ~/box2-programming-src && python3 -m tools.control_center service-install
+```
+
+```bash
+cd ~/box2-programming-src && python3 -m tools.control_center doctor
+```
+
+**PASS:** every line `PASS`. **Back to the tested version:** check out `claude/platform-phase1` again and run
+`service-install` once more.
+
+**Keeping itself running.** systemd restarts the Control Center if it crashes, or if its own health page stops
+answering for 60 seconds. After 5 restarts in 5 minutes it stays stopped until you restart it, so a fault cannot
+loop. Only the Control Center is affected; the broadcast service is never restarted by it.

@@ -93,8 +93,9 @@ def system_stats(paths_for_disk: List[str]) -> Dict[str, Any]:
 class Live:
     def __init__(self, inst: Installed, air: Callable[[], Dict[str, Any]], program: Callable[[], List[str]],
                  screens: Callable[[], Dict[str, Any]], clock: Callable[[], float] = time.time, ttl_s: float = 1.0,
-                 tz: Optional[tzinfo] = None):
+                 tz: Optional[tzinfo] = None, after: Optional[Callable[[Dict[str, Any]], None]] = None):
         self.inst = inst
+        self._after = after              # adds derived parts (requested-versus-observed) to each new snapshot
         self.tz = tz or ZoneInfo("America/New_York")
         self._air, self._program, self._screens = air, program, screens
         self.clock = clock
@@ -109,6 +110,11 @@ class Live:
             now = time.monotonic()
             if self._cached is None or now - self._at >= self.ttl_s:
                 self._cached = self._build()
+                if self._after is not None:
+                    try:
+                        self._after(self._cached)
+                    except Exception as exc:
+                        self._cached["after_error"] = scrub(f"{exc.__class__.__name__}: {exc}")[:200]
                 self._at = now
                 self.builds += 1
             return self._cached

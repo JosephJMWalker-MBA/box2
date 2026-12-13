@@ -7,8 +7,17 @@
 Description=BOX2 Control Center (owner controls on 127.0.0.1:8780; not started by the installer)
 After=network-online.target
 Wants=network-online.target
+# At most 5 restarts in 5 minutes; then it stays stopped until `systemctl --user restart` (or a reboot).
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
+# It tells systemd when it is ready, then every 20 s while its own health page answers. If it hangs, the
+# messages stop and systemd restarts it after 60 s. This unit only; the broadcast service is not involved.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+TimeoutStartSec=60
 # %h/box2-programming-src is the checkout (PROGRAMMABLE_TICKER.md setup) of the branch that carries tools/control_center (not the installed folder).
 WorkingDirectory=%h/box2-programming-src
 Environment=PYTHONPATH=%h/box2-programming-src

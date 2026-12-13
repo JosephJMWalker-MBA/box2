@@ -29,7 +29,8 @@ SECRETS = {
     "nvr_ip": "192.0.2.55",
 }
 PAGES = ("/", "/broadcast", "/camera", "/audio", "/control", "/ticker", "/packages", "/schedule", "/sessions",
-         "/exports", "/screens", "/system", "/clips")
+         "/exports", "/screens", "/system", "/clips", "/performance", "/performance?range=24h", "/connected",
+         "/quick")
 
 
 def write_status(state: Path, **extra) -> None:
@@ -423,6 +424,134 @@ class ScreenTests(Base):
         self.assertNotIn(key, (self.code / "audit.jsonl").read_text())
 
 
+class StudioTests(Base):
+    """Phase III additions: health page, preview, requested-versus-observed, quick controls, feature states,
+    performance history and the diagnostic report."""
+
+    def test_health_page_needs_no_sign_in_and_says_nothing_else(self):
+        anon = Client(self.server.port)
+        status, headers, body = anon.request("GET", "/healthz")
+        self.assertEqual((status, body), (200, b"ok"))
+        status, _, _ = anon.request("GET", "/healthz", headers={"Host": "evil.example"})
+        self.assertEqual(status, 400)
+        for path in ("/preview.jpg", "/preview.mp4", "/api/preview", "/diagnostics.zip", "/performance", "/quick"):
+            status, _, body = anon.request("GET", path, headers={"Accept": "application/json"})
+            self.assertIn(status, (303, 401), path)
+            self.assertNotIn(b"\xff\xd8", body[:4])
+
+    def test_preview_from_the_broadcast_clip_ring(self):
+        from tools.control_center.tests.test_studio import FFMPEG, make_ring
+        if FFMPEG is None:
+            self.skipTest("FFmpeg is required (CI installs it)")
+        write_status(self.code, clip_buffer="disabled")
+        time.sleep(1.1)
+        status, _, body = self.c.request("GET", "/preview.jpg")
+        self.assertEqual(status, 503)
+        self.assertIn(b"clip ring is off", body)
+        ring = self.tmp / "clips" / "ring"
+        make_ring(ring)
+        newest = sorted(ring.glob("seg_*.ts"))[-1]
+        os.utime(newest, None)
+        write_status(self.code, clip_buffer=str(ring))
+        status, _, body = self.c.request("GET", "/api/preview")
+        info = json.loads(body)
+        self.assertTrue(info["ok"], info)
+        self.assertIn("What Twitch received about", info["message"])
+        status, headers, body = self.c.request("GET", "/preview.jpg")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "image/jpeg")
+        self.assertTrue(body.startswith(b"\xff\xd8"))
+        status, headers, body = self.c.request("GET", "/preview.mp4", headers={"Range": "bytes=0-99"})
+        self.assertEqual(status, 206)
+        self.assertEqual(len(body), 100)
+        self.assertTrue(headers["content-range"].startswith("bytes 0-99/"))
+        status, _, _ = self.c.request("GET", "/preview.mp4", headers={"Range": "bytes=99999999-"})
+        self.assertEqual(status, 416)
+        page = self.c.page("/").decode()
+        self.assertIn("id='preview-img' src='/preview.jpg'", page)
+
+    def test_requested_then_confirmed_or_not(self):
+        write_status(self.code, music_mode="auto")
+        self.c.page("/audio")
+        status, reply = self.c.act("/act/music.off")
+        self.assertTrue(reply["ok"], reply)
+        self.assertIsInstance(reply.get("change"), int)
+        time.sleep(1.1)
+        snap = self.c.live()
+        mine = [c for c in snap["changes"] if c["id"] == reply["change"]][0]
+        self.assertEqual(mine["state"], "waiting")
+        write_status(self.code, music_mode="off")          # the broadcast reports it
+        time.sleep(1.1)
+        mine = [c for c in self.c.live()["changes"] if c["id"] == reply["change"]][0]
+        self.assertEqual(mine["state"], "confirmed")
+        self.assertEqual(mine["observed"], "off")
+        status, reply = self.c.act("/act/music.on")
+        write_status(self.code, music_mode="off")          # the broadcast never changes
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            time.sleep(1.1)
+            mine = [c for c in self.c.live()["changes"] if c["id"] == reply["change"]][0]
+            if mine["state"] != "waiting":
+                break
+        self.assertEqual(mine["state"], "not confirmed")
+        self.assertIn("not confirmed", self.c.page("/").decode())
+
+    def test_quick_controls_are_chosen_from_the_fixed_list(self):
+        self.c.page("/quick")
+        status, headers, _ = self.c.request("POST", "/quick/save", form={
+            "csrf": self.c.csrf, "item": "act:music.next", "pos:act:music.next": "1"})
+        self.assertEqual(status, 303)
+        page = self.c.page("/").decode()
+        self.assertIn("action='/act/music.next'", page)
+        self.assertNotIn("action='/action/private'", page)
+        status, reply = self.c.act("/quick/save", item="dash:on")
+        self.assertFalse(reply["ok"])
+        self.assertIn("unknown control", reply["message"])
+        status, reply = self.c.act("/quick/save", reset="yes")
+        self.assertTrue(reply["ok"])
+        self.assertIn("action='/action/private'", self.c.page("/").decode())
+        cfg = self.root / "control_center.json"
+        self.assertEqual(oct(cfg.stat().st_mode & 0o777), "0o600")
+        status, _, _ = self.c.request("POST", "/quick/save", form={"item": "act:music.next"})
+        self.assertEqual(status, 403, "no CSRF token, no change")
+
+    def test_feature_states_are_shown_in_words(self):
+        page = self.c.page("/connected").decode()
+        for words in ("Live", "Saved, not on air", "Awaiting integration", "Not available"):
+            self.assertIn(words, page)
+        self.assertIn("Program engine (Newsroom, Roasts, Picture This, Improv Arena)", page)
+        audio = self.c.page("/audio").decode()
+        self.assertIn("class='states'", audio)
+        self.assertIn("b-live", audio)
+        self.assertIn("b-waiting", self.c.page("/control").decode())
+
+    def test_performance_history_and_diagnostic_report(self):
+        from tools.control_center import history as HS
+        hist = self.root / "control_center_history.jsonl"
+        deadline = time.time() + 15
+        while time.time() < deadline and not hist.exists():
+            time.sleep(0.5)
+        self.assertTrue(hist.exists(), "the first sample is written when the server starts")
+        self.assertEqual(oct(hist.stat().st_mode & 0o777), "0o600")
+        row = json.loads(hist.read_text().splitlines()[0])
+        self.assertLessEqual(set(row), set(HS.FIELDS) | {"t", "stream_ok"})
+        page = self.c.page("/performance").decode()
+        self.assertIn("role='img'", page)
+        self.assertIn("Download the diagnostic report", page)
+        write_status(self.code)
+        status, headers, data = self.c.request("GET", "/diagnostics.zip")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/zip")
+        self.assertIn("attachment; filename=box2-diagnostics-", headers["content-disposition"])
+        z = zipfile.ZipFile(io.BytesIO(data))
+        everything = "".join(z.read(n).decode() for n in z.namelist())
+        for secret in (*SECRETS.values(), "a private line from the room", "usb-fixture-mic", str(self.home),
+                       str(self.tmp)):
+            self.assertNotIn(secret, everything)
+        self.assertIn("ab97b31", z.read("report.txt").decode())
+        self.assertIn("control_center_diagnostics", [e["event"] for e in self.audit()])
+
+
 class ShowStartTests(Base):
     rev = "c74ccbb"
 
@@ -438,6 +567,27 @@ class CommandLineTests(unittest.TestCase):
         env.pop("BOX2_HOME", None)
         return subprocess.run([sys.executable, "-m", "tools.control_center", *args], cwd=REPO, env=env,
                               capture_output=True, text=True, timeout=120)
+
+    def test_doctor_and_service_install_change_nothing_unasked(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cc-doctor-"))
+        try:
+            code = build_installed("ab97b31", tmp / "box2-stream")
+            r = self.run_cc("doctor", "--code", str(code), "--home", str(tmp), "--port", "1")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("FAIL    User service: not installed", r.stdout)
+            self.assertIn("PASS    Owner password", r.stdout)
+            r = self.run_cc("doctor", "--code", str(tmp / "nowhere"), "--home", str(tmp))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("FAIL    Installed broadcast folder", r.stdout)
+            env = dict(os.environ, PYTHONPATH=str(REPO))
+            r = subprocess.run([sys.executable, "-m", "tools.control_center", "service-install", "--home", str(tmp)],
+                               cwd=REPO, env=env, capture_output=True, text=True, input="no\n", timeout=60)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("Nothing was changed.", r.stdout)
+            self.assertIn("systemctl --user restart box2-control-center.service", r.stdout)
+            self.assertFalse((tmp / ".config").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_check_and_refusals(self):
         tmp = Path(tempfile.mkdtemp(prefix="cc-cli-"))

@@ -52,7 +52,13 @@ from tools.programming import endpoints as EP
 from tools.programming import package as P
 
 from . import actions as A
+from . import changes as CH
+from . import diagnostics as DG
+from . import features as FT
+from . import history as HS
 from . import live as LV
+from . import preview as PV
+from . import quick as QK
 from . import uploads as U
 from .director import DirectorBridge
 from .installed import Installed, capability_report, scrub
@@ -79,7 +85,8 @@ NAV: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
     ("Programming", (("/control", "Show control"), ("/ticker", "Ticker"), ("/packages", "Media and packages"),
                      ("/schedule", "Schedule"))),
     ("After the show", (("/sessions", "Recordings"), ("/exports", "Material exports"))),
-    ("Venue", (("/screens", "Stage screens"), ("/system", "System"))),
+    ("Venue", (("/screens", "Stage screens"), ("/system", "System"), ("/performance", "Performance"),
+               ("/connected", "What's connected"))),
 )
 AREAS = (
     ("/broadcast", "Broadcast", "Standby, private room, nightly schedule, going public, rehearsals, recording."),
@@ -93,6 +100,10 @@ AREAS = (
     ("/exports", "Material exports", "Clips and the night's material for later mining."),
     ("/screens", "Stage screens", "Pair the Apple TV and other stage screens; their health."),
     ("/system", "System", "Installed version, stream health, the Jetson's load and recent activity."),
+    ("/performance", "Performance", "The Jetson's load and the broadcast's frame rate over the last day; "
+                                    "the diagnostic report."),
+    ("/connected", "What's connected", "Which controls act on the broadcast now, which are saved only, and which "
+                                       "wait for an integration."),
 )
 TITLES = {"Control": "Show control", "Packages": "Media and packages", "Exports": "Material exports",
           "Status": "Broadcast", "Sessions": "Recordings"}
@@ -102,7 +113,10 @@ PROG_POST = ("/control", "/ticker/add", "/ticker/remove", "/ticker/expire", "/ti
              "/schedule/default", "/exports/make")
 AREA_BACK = {"audio": "/audio", "camera": "/camera", "ticker": "/ticker", "recordings": "/exports",
              "system": "/system"}
-PAGE_PATHS = {p for _, items in NAV for p, _ in items} | {"/clips"}
+PAGE_PATHS = {p for _, items in NAV for p, _ in items} | {"/clips", "/quick"}
+# Director Console buttons offered as quick controls: their own code decides and confirms them.
+DASH_LABELS = {"standby": "Standby", "private": "Private room", "auto": "Nightly schedule",
+               "restore-standby": "End everything, standby"}
 
 
 # ------------------------------------------------------------------------------------------- request/response
@@ -262,7 +276,75 @@ class ControlCenter:
             captions=settings.captions, timezone=settings.timezone, ticker_file=self.paths.ticker), clock)
         self.registry = EP.EndpointRegistry(settings.root / EP.ENDPOINTS_FILE, legacy_key=self._display_key())
         self.pairing = EP.Pairing(settings.root, self.registry, clock)
-        self.live = LV.Live(inst, self.director.status, self.prog._status, self.screen_health, clock, tz=self.tz)
+        self.changes = CH.ChangeTracker(LV.get_path, clock)
+        self.live = LV.Live(inst, self.director.status, self.prog._status, self.screen_health, clock, tz=self.tz,
+                            after=self._after_snapshot)
+        self.quick = QK.QuickControls(settings.root / "control_center.json")
+        # File times are wall-clock times, so the preview always uses the real clock.
+        self.preview = PV.Preview(self._ring_dir, settings.root / "preview")
+        self.cpu = HS.CpuMeter()
+        self.history = HS.History(settings.root / "control_center_history.jsonl", self._history_sample, clock)
+        self.started = clock()
+
+    # ------------------------------------------------------------------------------------------ derived state
+    def _after_snapshot(self, snap: Dict[str, Any]) -> None:
+        self.changes.observe(snap, bool(LV.get_path(snap, "stream.fresh")))
+        snap["changes"] = self.changes.recent(8)
+
+    def _ring_dir(self) -> Optional[str]:
+        v = self.inst.read_json("status.json").get("clip_buffer")
+        return v if isinstance(v, str) else None
+
+    def _history_sample(self) -> Dict[str, Any]:
+        snap = self.live.snapshot()
+        sysx = snap.get("system") or {}
+        return {"cpu_pct": self.cpu.read(), "mem_used_pct": sysx.get("mem_used_pct"), "temp_c": sysx.get("temp_c"),
+                "load1": sysx.get("load1"), "disk_free_gb": sysx.get("disk_free_gb"),
+                "stream_fps": LV.get_path(snap, "stream.fps") if LV.get_path(snap, "stream.fresh") else None,
+                "stream_ok": bool(LV.get_path(snap, "stream.fresh")), "cc_rss_mb": HS.own_rss_mb()}
+
+    def scrub_report(self, text: str) -> str:
+        """The installed scrubber, plus this Jetson's folders and host name (a report may be shared)."""
+        out = scrub(text)
+        names = {str(self.inst.code): "<installed folder>", str(self.inst.state): "<installed state folder>",
+                 str(self.s.root): "<programming folder>", str(self.s.home): "~"}
+        for path in sorted(names, key=len, reverse=True):       # the longest first: they can nest
+            if len(path.rstrip("/")) > 1:
+                out = out.replace(path.rstrip("/"), names[path])
+        host = socket.gethostname()
+        if host and host not in ("localhost",) and len(host) > 2:
+            out = re.sub(re.escape(host), "this-jetson", out, flags=re.IGNORECASE)
+        return out
+
+    def features(self, snap: Optional[Dict[str, Any]] = None) -> List[FT.Feature]:
+        snap = snap if snap is not None else self._safe_snapshot()
+        try:
+            now = self.clock()
+            rows = self.prog.store.load()
+            saved = K.TK.legacy_lines(rows, now, self.prog._guide(now)) if rows else []
+        except Exception:
+            rows, saved = [], []
+        tk = self._ticker_json()
+        on_air = [str(m) for m in tk.get("messages") or []] if tk else None
+        screens = snap.get("screens") or {}
+        up = None if not screens else (bool(screens.get("running")) if "running" in screens else None)
+        return FT.catalog(has=self.inst.has, ticker=FT.ticker_state(saved, on_air, bool(rows)), screens_up=up,
+                          preview_ok=bool(self.preview.info().get("ok")),
+                          show_card=LV.get_path(snap, "air.show_text") is not None)
+
+    def feature_strip(self, path: str) -> str:
+        if path in ("/", "/connected", "/login"):
+            return ""
+        try:
+            items = [f for f in self.features() if f.page == path]
+        except Exception:
+            return ""
+        if not items:
+            return ""
+        lis = "".join(f"<li>{FT.badge(f.state, esc)} {esc(f.name)}</li>" for f in items)
+        return (f"<details class='states'><summary>What on this page acts on the broadcast "
+                f"({esc(', '.join(sorted({FT.LABELS[f.state].lower() for f in items})))})</summary><ul>{lis}</ul>"
+                "<p class='muted'><a href='/connected'>Everything, with reasons</a></p></details>")
 
     # ------------------------------------------------------------------------------------------ helpers
     def _display_key(self) -> Optional[str]:
@@ -327,6 +409,8 @@ class ControlCenter:
         if not self.host_allowed(req.headers.get("host", "")):
             return Response.text(400, "Unknown host name. Use this device's address.")
         path = req.path
+        if path == "/healthz":                      # liveness only (the service watchdog); says nothing else
+            return Response(200, b"ok", "text/plain; charset=utf-8")
         if path.startswith("/static/"):
             return self.static(path[len("/static/"):])
         if path == "/favicon.ico":
@@ -407,11 +491,22 @@ class ControlCenter:
     def get(self, req: Request, ws: K.WebSession) -> Response:
         path = req.path
         pages = {"/": self.overview, "/camera": self.camera_page, "/audio": self.audio_page,
-                 "/screens": self.screens_page, "/system": self.system_page, "/clips": self.clips_page}
+                 "/screens": self.screens_page, "/system": self.system_page, "/clips": self.clips_page,
+                 "/connected": self.connected_page, "/quick": self.quick_page}
         if path in pages:
             return pages[path](ws)
+        if path == "/performance":
+            return self.performance_page(ws, req.q("range", "1h"))
         if path == "/api/live":
             return Response.json(self.live.snapshot())
+        if path == "/api/preview":
+            return Response.json(self.preview.info())
+        if path == "/preview.jpg":
+            return self.preview_still()
+        if path == "/preview.mp4":
+            return self.preview_clip(req)
+        if path == "/diagnostics.zip":
+            return self.diagnostics(req)
         if path == "/api/status":                   # the installed console.js polls this on the Broadcast page
             return Response.json(self.director.status())
         if path == "/broadcast":
@@ -429,9 +524,14 @@ class ControlCenter:
             return self.do_action(path[len("/act/"):], form, ws, req)
         if path.startswith("/screens/"):
             return self.screens_post(path, form, ws, req)
+        if path == "/quick/save":
+            return self.quick_save(form, ws, req)
         if self.director.has_route("POST", path):
             resp = convert(self.director.post(ws, token, path, req.headers, req.body, req.client, form))
             self.audit("control_center_console", action=path[:80], status=resp.status, client=req.client)
+            name = path[len("/action/"):] if path.startswith("/action/") else ""
+            if name in DASH_LABELS and resp.status < 400:
+                self.changes.requested(f"{DASH_LABELS[name]} (the Director Console confirms it on Broadcast)", None)
             return resp
         if path in PROG_POST:
             before = len(ws.flash)
@@ -470,7 +570,11 @@ class ControlCenter:
         message = result.message()
         if result.ok and expect is None:
             message += " (requested; this version does not report it back)" if action.area == "audio" else ""
-        return self.reply(req, ws, result.ok, f"{action.label}: {message}", back, expect)
+        extra = None
+        if result.ok:
+            change = self.changes.requested(action.label, expect)
+            extra = {"change": change.id}
+        return self.reply(req, ws, result.ok, f"{action.label}: {message}", back, expect, extra)
 
     # ------------------------------------------------------------------------------------------ layout
     def render_doc(self, title: str, body: str, ws: Optional[K.WebSession], flash: Optional[List[Tuple[str, str]]] = None,
@@ -508,7 +612,7 @@ class ControlCenter:
                 f"{'' if LV.get_path(snap, 'stream.fresh') else ' class=stream-old'}>"
                 "<a class='skip' href='#main'>Skip to content</a><div class='layout'>" + sidebar +
                 f"<div class='content'>{self.live_bar(snap)}<main id='main'>{notes}"
-                + (f"<h1>{esc(title)}</h1>" if heading else "") + body +
+                + (f"<h1>{esc(title)}</h1>" if heading else "") + self.feature_strip(current) + body +
                 "</main></div></div><div id='toasts' class='toasts' aria-live='polite'></div></body></html>")
 
     @staticmethod
@@ -594,15 +698,201 @@ class ControlCenter:
                   f"<h1 data-live='air.mode_label'>{esc(_fmt(g('air.mode_label')))}</h1>"
                   f"<p class='muted' data-live='air.reason'>{esc(_fmt(g('air.reason')))}</p></section>")
         quick = ("<section class='card'><h2>Quick controls</h2><div class='buttons'>"
-                 + self.dash_button(ws, "standby", "Standby (wall sign)")
-                 + self.dash_button(ws, "private", "Private room (no camera or mic)")
-                 + self.dash_button(ws, "auto", "Nightly schedule")
+                 + "".join(self.quick_button(ws, q) for q in self.quick.chosen())
                  + "</div><p class='muted'>Putting the stage on air, rehearsals and the show card are on "
-                 "<a href='/broadcast'>Broadcast</a>, with their confirmations.</p></section>")
+                 "<a href='/broadcast'>Broadcast</a>, with their confirmations. "
+                 "<a href='/quick'>Choose these buttons</a>.</p></section>")
         areas = "".join(f"<li><a href='{p}'>{esc(t)}</a><span class='muted'>{esc(d)}</span></li>" for p, t, d in AREAS)
-        body = (status + f"<div class='tiles'>{tiles}</div>" + quick
+        body = (status + f"<div class='tiles'>{tiles}</div>"
+                + "<div class='two'>" + self.preview_card() + quick + "</div>"
+                + self.changes_card(snap.get("changes") or [])
                 + f"<section class='card'><h2>Everything else</h2><ul class='areas'>{areas}</ul></section>")
         return self.page("Overview", body, ws)
+
+    # ------------------------------------------------------------------------------------------ preview
+    def preview_card(self) -> str:
+        info = self.preview.info()
+        media = ("<img id='preview-img' src='" + ("/preview.jpg" if info.get("ok") else "data:,") + "' width='640' "
+                 "height='360' alt='The broadcast as Twitch received it, about 15 to 30 seconds ago' "
+                 f"data-refresh='5'{'' if info.get('ok') else ' hidden'}>")
+        return ("<section class='card preview' aria-labelledby='pv-h'><h2 id='pv-h'>Broadcast preview "
+                f"{FT.badge(FT.READONLY, esc)}</h2>{media}"
+                f"<p id='preview-note' class='muted' role='status'>{esc(info.get('message'))}</p>"
+                "<details><summary>Play the last finished 15 seconds (with sound)</summary>"
+                "<video controls preload='none' width='640' src='/preview.mp4'>Your browser cannot play it; "
+                "<a href='/preview.mp4'>download it</a>.</video></details>"
+                "<p class='muted'>Made from the broadcast's own clip ring: no second encoder. One picture every "
+                "5 seconds at most, at the lowest priority, and only while this page is open and visible.</p>"
+                "</section>")
+
+    def preview_still(self) -> Response:
+        try:
+            data, age = self.preview.still()
+        except PV.PreviewUnavailable as exc:
+            return Response.text(503, str(exc))
+        return Response(200, data, "image/jpeg", [("X-Preview-Age", f"{age:.0f}")])
+
+    def preview_clip(self, req: Request) -> Response:
+        try:
+            path, _ = self.preview.clip()
+        except PV.PreviewUnavailable as exc:
+            return Response.text(503, str(exc))
+        size = path.stat().st_size
+        rng = _byte_range(req.headers.get("range", ""), size)
+        if rng is None:
+            return Response(200, b"", "video/mp4", [("Accept-Ranges", "bytes")], file=path, file_range=(0, size - 1))
+        if rng == "bad":
+            return Response(416, b"", "text/plain; charset=utf-8", [("Content-Range", f"bytes */{size}")])
+        start, end = rng
+        return Response(206, b"", "video/mp4", [("Accept-Ranges", "bytes"),
+                                                ("Content-Range", f"bytes {start}-{end}/{size}")],
+                        file=path, file_range=(start, end))
+
+    # ------------------------------------------------------------------------------------------ changes
+    @staticmethod
+    def changes_card(items: Sequence[Dict[str, Any]]) -> str:
+        rows = "".join(ControlCenter.change_row(c) for c in items) or \
+            "<tr><td colspan='4'>Nothing asked for since the Control Center started.</td></tr>"
+        return ("<section class='card'><h2>Requested and confirmed</h2>"
+                "<p class='muted'>Each change you ask for here, then what the running broadcast reported. "
+                "<em>Confirmed</em> means the broadcast's own status shows it.</p>"
+                "<table class='changes'><thead><tr><th scope='col'>Asked</th><th scope='col'>Change</th>"
+                "<th scope='col'>Outcome</th><th scope='col'>The broadcast reports</th></tr></thead>"
+                f"<tbody id='changes-body' data-changes>{rows}</tbody></table></section>")
+
+    @staticmethod
+    def change_row(c: Dict[str, Any]) -> str:
+        when = datetime.fromtimestamp(float(c.get("requested_at") or 0)).strftime("%H:%M:%S")
+        state = str(c.get("state"))
+        observed = "-" if state == CH.NOT_REPORTED else _fmt(c.get("observed"))
+        return (f"<tr><td>{esc(when)}</td><td>{esc(c.get('label'))}</td>"
+                f"<td><span class='st st-{esc(state.replace(' ', '-'))}'>{esc(state)}</span></td>"
+                f"<td>{esc(observed)}</td></tr>")
+
+    # ------------------------------------------------------------------------------------------ quick
+    def quick_button(self, ws: K.WebSession, q: QK.QuickItem) -> str:
+        if q.kind == "dash":
+            return self.dash_button(ws, q.name, q.label, q.cls, q.confirm)
+        return self.act(ws, q.name, q.label, dict(q.fields), q.cls, q.confirm)
+
+    def quick_page(self, ws: K.WebSession) -> Response:
+        chosen = [q.id for q in self.quick.chosen()]
+        rows = []
+        for i, q in enumerate(QK.CATALOG):
+            avail = True if q.kind == "dash" else self.inst.has(A.ACTIONS[q.name].needs)
+            pos = chosen.index(q.id) + 1 if q.id in chosen else ""
+            cid = f"q{i}"
+            rows.append(f"<tr><td><input type='checkbox' id='{cid}' name='item' value='{esc(q.id)}'"
+                        f"{' checked' if q.id in chosen else ''}{'' if avail else ' disabled'}></td>"
+                        f"<td><label for='{cid}'>{esc(QK.describe(q, avail))}</label></td>"
+                        f"<td><input type='number' name='pos:{esc(q.id)}' min='1' max='{QK.MAX_ITEMS}' value='{pos}' "
+                        f"aria-label='Position of {esc(q.label)}' class='narrow'></td></tr>")
+        body = (f"<p>Choose up to {QK.MAX_ITEMS} buttons for the Overview, and their order (1 comes first). "
+                "Only controls that already exist elsewhere are offered, with the same checks. Putting the stage "
+                "on air is never a quick control.</p>"
+                + self.form(ws, "/quick/save",
+                            "<table><thead><tr><th scope='col'>Show</th><th scope='col'>Control</th>"
+                            "<th scope='col'>Position</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+                            "<div class='buttons'><button type='submit' class='primary'>Save</button></div>")
+                + self.form(ws, "/quick/save", "<input type='hidden' name='reset' value='yes'>"
+                            "<button type='submit'>Back to the usual six</button>"))
+        return self.page("Quick controls", body, ws, heading=True)
+
+    def quick_save(self, form: Dict[str, str], ws: K.WebSession, req: Request) -> Response:
+        try:
+            ids = list(QK.DEFAULT) if form.get("reset") == "yes" else QK.parse_form(form)
+            saved = self.quick.save(ids)
+            ok, msg = True, f"Saved {len(saved)} quick control(s)."
+        except QK.QuickError as exc:
+            ok, msg = False, f"Not saved: {exc}"
+        self.audit("control_center_quick", ok=ok, count=len(form.get("item", "").split()), client=req.client)
+        return self.reply(req, ws, ok, msg, "/" if ok else "/quick")
+
+    # ------------------------------------------------------------------------------------------ connected
+    def connected_page(self, ws: K.WebSession) -> Response:
+        feats = self.features()
+        counts = FT.summary(feats)
+        order = (FT.LIVE, FT.SAVED, FT.WAITING, FT.READONLY, FT.UNAVAILABLE)
+        sections = []
+        for st in order:
+            items = [f for f in feats if f.state == st]
+            if not items:
+                continue
+            lis = "".join(f"<li><a href='{esc(f.page)}'>{esc(f.name)}</a>: {esc(f.note)}</li>" for f in items)
+            sections.append(f"<section class='card'><h2>{FT.badge(st, esc)} {len(items)}</h2><ul>{lis}</ul></section>")
+        legend = ("<dl class='facts'>"
+                  "<dt>" + FT.badge(FT.LIVE, esc) + "</dt><dd>Acts on the running broadcast or the room now; the "
+                  "page shows what the broadcast reports back.</dd>"
+                  "<dt>" + FT.badge(FT.SAVED, esc) + "</dt><dd>Kept on the Jetson. Nothing goes on air until a "
+                  "separate step.</dd>"
+                  "<dt>" + FT.badge(FT.WAITING, esc) + "</dt><dd>Built and tested offline; not connected to the "
+                  "broadcast. The reason names what holds it.</dd>"
+                  "<dt>" + FT.badge(FT.READONLY, esc) + "</dt><dd>Shows information; changes nothing.</dd>"
+                  "<dt>" + FT.badge(FT.UNAVAILABLE, esc) + "</dt><dd>Not in the installed version, or waiting for "
+                  "a named issue.</dd></dl>")
+        intro = (f"<p>{counts.get(FT.LIVE, 0)} live, {counts.get(FT.SAVED, 0)} saved but not on air, "
+                 f"{counts.get(FT.WAITING, 0)} awaiting integration, {counts.get(FT.READONLY, 0)} read only, "
+                 f"{counts.get(FT.UNAVAILABLE, 0)} not available.</p>")
+        body = intro + "".join(sections) + f"<section class='card'><h2>What the labels mean</h2>{legend}</section>"
+        return self.page("What's connected", body, ws, heading=True)
+
+    # ------------------------------------------------------------------------------------------ performance
+    RANGES = {"1h": 3600.0, "6h": 6 * 3600.0, "24h": 24 * 3600.0}
+
+    def performance_page(self, ws: K.WebSession, rng: str) -> Response:
+        rng = rng if rng in self.RANGES else "1h"
+        span = self.RANGES[rng]
+        rows = self.history.rows(span)
+        end = self.clock()
+        tabs = " ".join(f"<a href='/performance?range={k}'{' aria-current=page' if k == rng else ''}>"
+                        f"last {k.replace('h', ' hour' if k == '1h' else ' hours')}</a>" for k in self.RANGES)
+        charts = "".join(HS.svg_chart(rows, k, end - span, end, esc) for k in HS.FIELDS)
+        ok = sum(1 for r in rows if r.get("stream_ok"))
+        table_rows = []
+        for k, (label, unit) in HS.FIELDS.items():
+            s = HS.summary(rows, k)
+            cell = (lambda v, u=unit: HS.with_unit(v, u)) if s else (lambda v: "-")
+            table_rows.append(f"<tr><th scope='row'>{esc(label)}</th><td>{esc(cell(s['min']) if s else '-')}</td>"
+                              f"<td>{esc(cell(s['max']) if s else '-')}</td><td>{esc(cell(s['latest']) if s else '-')}"
+                              "</td></tr>")
+        table = ("<table><thead><tr><th scope='col'>Measure</th><th scope='col'>Lowest</th><th scope='col'>Highest</th>"
+                 "<th scope='col'>Latest</th></tr></thead><tbody>" + "".join(table_rows) + "</tbody></table>")
+        note = (f"<p>{len(rows)} sample{'' if len(rows) == 1 else 's'} (one every {int(self.history.interval_s)} s). "
+                f"The broadcast reported in time in "
+                f"{ok} of them.</p>" if rows else
+                "<p class='muted'>No samples yet: the Control Center records one every 10 seconds while it runs.</p>")
+        own = ("<p class='muted'>The Control Center's own cost: one sample every 10 seconds (a few small file reads), "
+               "the live status at most once a second, and the preview at most one picture every 5 seconds at the "
+               "lowest priority. Its memory is in the last chart. These numbers come from the Jetson's own counters; "
+               "they are not the P1 acceptance measurements.</p>")
+        diag = ("<section class='card'><h2>Diagnostic report</h2><p>A zip for troubleshooting: versions, what the "
+                "installed broadcast supports, live status, these numbers (last 6 hours), recent changes and "
+                "activity. No passwords, keys, addresses, captions, recordings or media; this Jetson's name and home "
+                "folder are replaced. It is made when you press the link and not kept.</p>"
+                "<p><a class='button' href='/diagnostics.zip' download>Download the diagnostic report</a></p></section>")
+        body = (f"<nav class='tabs' aria-label='Time range'>{tabs}</nav>" + note
+                + f"<section class='card'><h2>Summary</h2>{table}</section>"
+                + f"<section class='card charts'><h2>Over time</h2>{charts}{own}</section>" + diag)
+        return self.page("Performance", body, ws, heading=True)
+
+    def diagnostics(self, req: Request) -> Response:
+        now = self.clock()
+        try:
+            audit_lines = self.paths.audit.read_text(errors="replace").splitlines()[-2000:]
+        except OSError:
+            audit_lines = []
+        settings = {"listening": f"{self.s.bind}:{self.s.port}", "tls": self.s.tls, "upload_max_mb": self.s.upload_max_mb,
+                    "running_for_h": round((now - self.started) / 3600, 2), "history_errors": self.history.errors,
+                    "preview_extractions": self.preview.extractions,
+                    "quick_controls": [q.id for q in self.quick.chosen()]}
+        data = DG.build(scrub=self.scrub_report, revision=str(self.inst.revision),
+                        capabilities=capability_report(self.inst), snapshot=self.live.snapshot(),
+                        history_rows=self.history.rows(6 * 3600), history_fields=list(HS.FIELDS),
+                        changes=self.changes.recent(30), audit_lines=audit_lines, cc_settings=settings,
+                        now_text=datetime.fromtimestamp(now, self.tz).strftime("%Y-%m-%d %H:%M %Z"))
+        self.audit("control_center_diagnostics", client=req.client, bytes=len(data))
+        name = datetime.fromtimestamp(now, self.tz).strftime("box2-diagnostics-%Y%m%d-%H%M.zip")
+        return Response(200, data, "application/zip", [("Content-Disposition", f"attachment; filename={name}")])
 
     def page(self, title: str, body: str, ws: K.WebSession, heading: bool = False) -> Response:
         return Response(200, self.render_doc(title, body, ws, heading=heading).encode())
@@ -1044,6 +1334,21 @@ class ControlCenter:
         if ok:
             self.flash(ws, "ok", msg)
         return Response.json({"ok": ok, "message": msg, "refresh": ok}, 200 if ok else 409)
+
+
+def _byte_range(header: str, size: int) -> Any:
+    """None for a whole-file request, (start, end) for one satisfiable range, "bad" otherwise."""
+    if not header:
+        return None
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", header.strip())
+    if not m or size <= 0 or (not m.group(1) and not m.group(2)):
+        return "bad"
+    if not m.group(1):
+        n = int(m.group(2))
+        return (max(0, size - n), size - 1) if n > 0 else "bad"
+    start = int(m.group(1))
+    end = min(int(m.group(2)) if m.group(2) else size - 1, size - 1)
+    return (start, end) if start <= end else "bad"
 
 
 def _fmt(v: Any) -> str:

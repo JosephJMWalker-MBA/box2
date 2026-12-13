@@ -32,11 +32,41 @@
       var v = get(snap, el.getAttribute("data-live-class"));
       el.className = (el.getAttribute("data-class-prefix") || "") + (v === undefined || v === null ? "" : v);
     });
+    renderChanges(snap.changes);
     document.body.classList.remove("stale");
     document.body.classList.toggle("stream-old", !get(snap, "stream.fresh"));
     var lost = document.getElementById("live-lost");
     if (lost) { lost.hidden = true; }
   }
+  // Requested versus observed (Overview): the server works out each outcome; this only redraws the rows.
+  function renderChanges(items) {
+    var body = document.getElementById("changes-body");
+    if (!body || !items) { return; }
+    var rows = document.createDocumentFragment();
+    if (!items.length) {
+      var tr0 = document.createElement("tr"), td0 = document.createElement("td");
+      td0.colSpan = 4; td0.textContent = "Nothing asked for since the Control Center started.";
+      tr0.appendChild(td0); rows.appendChild(tr0);
+    }
+    items.forEach(function (c) {
+      var tr = document.createElement("tr");
+      var d = new Date((c.requested_at || 0) * 1000);
+      var cells = [d.toTimeString().slice(0, 8), c.label, null, c.state === "not reported" ? "-" : fmt(c.observed)];
+      cells.forEach(function (text) {
+        var td = document.createElement("td");
+        if (text === null) {
+          var s = document.createElement("span");
+          s.className = "st st-" + String(c.state).replace(/ /g, "-");
+          s.textContent = c.state;
+          td.appendChild(s);
+        } else { td.textContent = text; }
+        tr.appendChild(td);
+      });
+      rows.appendChild(tr);
+    });
+    body.replaceChildren(rows);
+  }
+
   function fetchLive() {
     return fetch("/api/live", { credentials: "same-origin", headers: { "Accept": "application/json" } })
       .then(function (r) {
@@ -149,6 +179,25 @@
       b.textContent = b.getAttribute("data-label"); b.disabled = false; b.removeAttribute("data-label");
     });
   });
+
+  // ---------------------------------------------------------------------------------------- preview
+  // One still every 5 s, only while this tab is visible (a hidden tab costs the Jetson nothing).
+  var pimg = document.getElementById("preview-img");
+  var pnote = document.getElementById("preview-note");
+  function refreshPreview() {
+    if (document.visibilityState !== "visible") { return; }
+    fetch("/api/preview", { credentials: "same-origin", headers: { "Accept": "application/json" } })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (pnote) { pnote.textContent = j.message || ""; }
+        if (j.ok) { pimg.src = "/preview.jpg?t=" + Date.now(); pimg.hidden = false; } else { pimg.hidden = true; }
+      }).catch(function () { if (pnote) { pnote.textContent = "No answer from the Jetson."; } });
+  }
+  if (pimg && csrf) {
+    var every = (parseInt(pimg.getAttribute("data-refresh"), 10) || 5) * 1000;
+    setInterval(refreshPreview, every);
+    document.addEventListener("visibilitychange", refreshPreview);
+  }
 
   // ---------------------------------------------------------------------------------------- sliders
   document.querySelectorAll("input[type=range][data-out]").forEach(function (r) {

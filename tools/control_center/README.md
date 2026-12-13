@@ -14,11 +14,18 @@ installed `box2-stream` commands with fixed argument lists. Not installed anywhe
 | `director.py` | the installed Director Console's pages and actions, drawn inside the Control Center |
 | `live.py` | the live snapshot behind the status line (allow-listed fields, freshness, built at most once a second) |
 | `uploads.py` | weekly package uploads: safe, atomic unpacking into `incoming/` |
+| `preview.py` | broadcast preview from the encoder's own clip ring (still and short clip; no second encoder) |
+| `changes.py` | requested versus observed: each change and what the broadcast then reported |
+| `quick.py` | the owner's choice of one-press controls for the Overview, from a fixed list |
+| `features.py` | which parts are live, saved only, awaiting integration, read only or not available |
+| `history.py` | resource and performance history (numbers only, 24 hours) and its charts |
+| `diagnostics.py` | the downloadable diagnostic report (allow-listed, scrubbed, built in memory) |
+| `service.py` | systemd readiness and watchdog, `doctor` and `service-install` |
 | `app.py` | sign-in, pages, routing, feedback, stage screens, system page |
 | `server.py` | the HTTP server (standard library), including the streamed upload |
 | `static/cc.css`, `static/cc.js` | layout and the live status line (no outside sources) |
 | `kiosk/box2-control-kiosk.sh` | the office kiosk: SSH tunnel plus a full-screen browser |
-| `systemd/box2-control-center.service` | a candidate user service |
+| `systemd/box2-control-center.service` | a candidate user service (`Type=notify`, watchdog, bounded restarts) |
 
 Commands:
 
