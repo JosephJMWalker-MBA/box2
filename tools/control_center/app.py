@@ -60,6 +60,7 @@ from . import live as LV
 from . import preview as PV
 from . import quick as QK
 from . import uploads as U
+from . import review_pages as RP
 from . import workspace_pages as WP
 from .director import DirectorBridge
 from .installed import Installed, capability_report, scrub
@@ -85,7 +86,7 @@ NAV: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
     ("On air", (("/", "Overview"), ("/broadcast", "Broadcast"), ("/camera", "Camera"), ("/audio", "Sound"))),
     ("Programming", (("/control", "Show control"), ("/workspace", "Production workspace"), ("/ticker", "Ticker"),
                      ("/packages", "Media and packages"), ("/schedule", "Schedule"))),
-    ("After the show", (("/sessions", "Recordings"), ("/exports", "Material exports"))),
+    ("After the show", (("/sessions", "Recordings"), ("/exports", "Material exports"), ("/review", "Material review"))),
     ("Venue", (("/screens", "Stage screens"), ("/system", "System"), ("/performance", "Performance"),
                ("/connected", "What's connected"))),
 )
@@ -101,6 +102,8 @@ AREAS = (
     ("/schedule", "Schedule", "The Friday format and the nightly show window."),
     ("/sessions", "Recordings", "Sessions, transcripts, highlights and exports."),
     ("/exports", "Material exports", "Clips and the night's material for later mining."),
+    ("/review", "Material review", "Go through the night's suggested moments, keep the best, download them for "
+                                  "Big Joke."),
     ("/screens", "Stage screens", "Pair the Apple TV and other stage screens; their health."),
     ("/system", "System", "Installed version, stream health, the Jetson's load and recent activity."),
     ("/performance", "Performance", "The Jetson's load and the broadcast's frame rate over the last day; "
@@ -289,6 +292,7 @@ class ControlCenter:
         self.history = HS.History(settings.root / "control_center_history.jsonl", self._history_sample, clock)
         self.started = clock()
         self.workspace = WP.Pages(self)
+        self.review = RP.Pages(self)
 
     # ------------------------------------------------------------------------------------------ derived state
     def _after_snapshot(self, snap: Dict[str, Any]) -> None:
@@ -519,6 +523,8 @@ class ControlCenter:
             return convert(self.director.get(ws, path, req.query, req.headers, req.client))
         if path in WP.GET_PATHS:
             return self.workspace.get(req, ws)
+        if path in RP.GET_PATHS:
+            return self.review.get(req, ws)
         if path in PROG_GET:
             kreq = K.Request("GET", path, {k: v[0] for k, v in req.query.items() if v}, req.headers, b"", req.client)
             return convert(self.prog.get(kreq, ws))
@@ -534,6 +540,8 @@ class ControlCenter:
             return self.quick_save(form, ws, req)
         if path in WP.POST_PATHS:
             return self.workspace.post(req, ws, form)
+        if path in RP.POST_PATHS:
+            return self.review.post(req, ws, form)
         if self.director.has_route("POST", path):
             resp = convert(self.director.post(ws, token, path, req.headers, req.body, req.client, form))
             self.audit("control_center_console", action=path[:80], status=resp.status, client=req.client)

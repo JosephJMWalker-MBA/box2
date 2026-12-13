@@ -288,3 +288,35 @@ packages, where you check and load it as before.
 Deleting a draft removes only the workspace copy. Uploads go one file at a time; if one is refused, the page says
 why and stops there.
 
+
+## 10. Material review (After the show → Material review; candidate, not installed)
+
+After a show, go through the night's material and keep the best moments. Nothing here changes the broadcast, the
+captions or the material export, publishes anything or deletes anything.
+
+1. On **Material exports**, open the night and make the export for the set. Give the performer's archival consent
+   reference if you want the words; without it, the export holds times only.
+2. On **Material review**, open the export. Each card is one suggested moment:
+   - the time, the segment and number, and what Box 2 showed (Picture This and other blind segments by number
+     only);
+   - why it was suggested: your highlight marker, a Roasts score, a pause after a line, or audience reactions.
+     "Pause only" moments are the weakest: a pause can just be a breath;
+   - the automatic caption words, exactly as recorded.
+3. Choose **Approved**, **Set aside** or **Not decided**, add a note or tags, and type your own version of the
+   words if the captions misheard. Your version is kept beside the automatic words and never replaces them.
+4. To add a moment the rules missed, give its start and end times under **Add a moment yourself**.
+5. **Download the Big Joke export** saves the approved moments as a file (format in
+   `docs/design/BIG_JOKE_EXPORT.md`). It is a download only; nothing is sent anywhere.
+
+From the terminal, the same rules:
+
+```bash
+python3 -m tools.programming.review candidates ~/box2-programming/exports/NIGHT-SESSION-words.json
+```
+
+```bash
+python3 -m tools.programming.review bigjoke ~/box2-programming/exports/NIGHT-SESSION-words.json --out ~/bigjoke.json
+```
+
+Decisions are stored in `~/box2-programming/review/` (mode 600). Rollback: revert the Control Center to the
+previous commit; keep or delete the review folder. The export and the captions are never changed.

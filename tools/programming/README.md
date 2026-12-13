@@ -19,6 +19,7 @@ physical acceptance (Issue #18).
 | `topics.py`, `content/improv_topics.json` | Improv Arena library and seeded draws |
 | `runtime.py` | the single writer: lock, `state.json`, ledger; operator CLI |
 | `ledger.py` | append-only ledger and the `box2-material-export` file |
+| `review.py` | post-show suggestions (rules with reasons), owner decisions kept apart, the `box2-big-joke-export` file and its validator (`docs/design/BIG_JOKE_EXPORT.md`) |
 | `voice.py` | spoken commands gated on microphone eligibility, occupancy and context |
 | `ticker.py`, `text.py` | programmable ticker and the guarded `ticker.json` compiler |
 | `panels.py`, `media.py` | panel pictures for every item kind; videos as timestamped stills |

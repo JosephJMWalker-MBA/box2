@@ -75,6 +75,8 @@ def catalog(*, has: Callable[[str], bool], ticker: Feature, screens_up: Optional
                 LIVE if screens_up else (UNAVAILABLE if screens_up is False else READONLY),
                 "The stage-screen server answers." if screens_up else
                 "The stage-screen server is not running here (it needs the owner's approval to reach the TV)."),
+        Feature("Material review and Big Joke export", "/review", SAVED,
+                "Decisions are saved on this Jetson; the export is a download. Never on air."),
         Feature("Production workspace (drafts, stories, media, breaks, templates, rehearsal)", "/workspace", SAVED,
                 "Drafts on this Jetson; nothing goes on air until a draft is sent, checked and loaded."),
         Feature("Weekly packages (upload, check, load)", "/packages", SAVED,

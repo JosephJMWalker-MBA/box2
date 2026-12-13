@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "box2-big-joke-export-v1",
+  "title": "Box 2 Big Joke export, version 1",
+  "description": "Approved moments from one Box 2 performance session, with exact automatic transcript words (only under a consent reference), times, what Box 2 showed and its origin, and the owner's own additions kept apart. See docs/design/BIG_JOKE_EXPORT.md. tools/programming/review.py validate_bigjoke() repeats the checks this schema cannot express (words present exactly when words_included; unique ids).",
+  "type": "object",
+  "required": ["format", "version", "created", "source", "notice", "items"],
+  "properties": {
+    "format": {"const": "box2-big-joke-export"},
+    "version": {"const": 1},
+    "created": {"type": "string", "description": "ISO 8601 time with offset"},
+    "source": {
+      "type": "object",
+      "required": ["venue", "export_format", "session", "words_included", "consent_ref"],
+      "properties": {
+        "venue": {"const": "Box 2"},
+        "export_format": {"const": "box2-material-export"},
+        "session": {"type": "string"},
+        "package": {"type": ["object", "null"]},
+        "words_included": {"type": "boolean"},
+        "consent_ref": {"type": ["string", "null"], "maxLength": 120}
+      },
+      "if": {"properties": {"words_included": {"const": true}}},
+      "then": {"properties": {"consent_ref": {"type": "string", "minLength": 1}}}
+    },
+    "notice": {"const": "Times record when material was performed on this Box 2 broadcast. They do not establish authorship, a first performance, copyright or theft."},
+    "words_origin": {"type": ["string", "null"]},
+    "prompt_origins": {"type": "object", "additionalProperties": {"type": "string"}},
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "performed", "program", "prompt", "material", "found_by", "reasons", "review"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^c-[0-9a-f]{12}$"},
+          "performed": {
+            "type": "object",
+            "required": ["start_epoch", "end_epoch", "start_iso", "end_iso"],
+            "properties": {
+              "start_epoch": {"type": "number"},
+              "end_epoch": {"type": "number"},
+              "start_iso": {"type": "string"},
+              "end_iso": {"type": "string"}
+            }
+          },
+          "program": {
+            "type": "object",
+            "properties": {
+              "segment": {"type": ["string", "null"]},
+              "item": {"type": ["string", "null"]},
+              "number": {"type": ["integer", "null"]},
+              "kind": {"type": ["string", "null"]}
+            }
+          },
+          "prompt": {
+            "type": "object",
+            "required": ["origin"],
+            "properties": {
+              "origin": {"enum": ["reported", "satire", "generated", "curated", "library", "card", "unknown"]}
+            }
+          },
+          "material": {
+            "type": "object",
+            "required": ["origin", "words_included", "spans"],
+            "properties": {
+              "origin": {"const": "performer"},
+              "words_included": {"type": "boolean"},
+              "transcription": {"type": ["string", "null"]},
+              "spans": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["start_epoch", "end_epoch"],
+                  "properties": {
+                    "start_epoch": {"type": "number"},
+                    "end_epoch": {"type": "number"},
+                    "text": {"type": "string"}
+                  }
+                }
+              }
+            }
+          },
+          "found_by": {"type": "string"},
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["rule"],
+              "properties": {"rule": {"enum": ["highlight", "score", "pause_after", "audience_reactions", "owner_chose"]}}
+            }
+          },
+          "review": {
+            "type": "object",
+            "required": ["status"],
+            "properties": {
+              "status": {"const": "approved"},
+              "by": {"type": "string"},
+              "at": {"type": "string"}
+            }
+          },
+          "owner_additions": {
+            "type": "object",
+            "required": ["origin"],
+            "properties": {
+              "origin": {"type": "string", "pattern": "^owner"},
+              "note": {"type": "string", "maxLength": 300},
+              "tags": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 24}},
+              "owner_transcription": {"type": "string", "maxLength": 4000}
+            }
+          }
+        }
+      }
+    }
+  }
+}

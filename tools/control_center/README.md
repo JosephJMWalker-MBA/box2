@@ -16,6 +16,7 @@ installed `box2-stream` commands with fixed argument lists. Not installed anywhe
 | `uploads.py` | weekly package uploads: safe, atomic unpacking into `incoming/` |
 | `workspace.py` | the production workspace's rules: drafts, stories, media, breaks, templates, rehearsal frames, sending to `incoming/` (through the weekly workflow and package checks) |
 | `workspace_pages.py` | the workspace pages and its one-file uploads (extension only, never a file name) |
+| `review_pages.py` | after the show: suggested moments with their reasons, the owner's decisions, the Big Joke download (`tools/programming/review.py` holds the rules) |
 | `preview.py` | broadcast preview from the encoder's own clip ring (still and short clip; no second encoder) |
 | `changes.py` | requested versus observed: each change and what the broadcast then reported |
 | `quick.py` | the owner's choice of one-press controls for the Overview, from a fixed list |

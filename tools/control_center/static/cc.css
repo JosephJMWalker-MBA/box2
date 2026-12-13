@@ -78,9 +78,9 @@ label { display: block; margin: .7rem 0 .25rem; font-weight: 600; }
 label.check { display: flex; gap: .5rem; align-items: center; font-weight: 400; }
 input, select, textarea { font: inherit; padding: .55rem; border-radius: .4rem; border: 1px solid #555; background: #0b0b0b;
                           color: var(--fg); max-width: 100%; }
-input:not([type=checkbox]):not([type=range]):not([type=file]), select, textarea { width: min(100%, 32rem); }
+input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]), select, textarea { width: min(100%, 32rem); }
 input[type=range] { width: min(100%, 24rem); vertical-align: middle; }
-input[type=checkbox] { width: 1.3rem; height: 1.3rem; }
+input[type=checkbox], input[type=radio] { width: 1.3rem; height: 1.3rem; vertical-align: middle; margin-right: .4rem; }
 textarea { min-height: 5rem; }
 button, .button { display: inline-block; font: inherit; font-weight: 700; padding: .7rem 1.05rem; margin: .5rem .4rem 0 0;
                   min-height: 2.9rem; border-radius: .5rem; border: 1px solid #666; background: #2a2a2a; color: var(--fg);
@@ -186,3 +186,5 @@ fieldset label { display: block; font-weight: 400; }
 .upload-form details, section.card details { margin: .6rem 0; }
 img.rehearsal { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); }
 .pager { display: flex; gap: 1rem; align-items: center; }
+ul.plain { list-style: none; padding-left: 0; }
+ul.plain li { margin: .2rem 0; }
