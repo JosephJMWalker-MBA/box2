@@ -17,6 +17,9 @@ This repository is the **canonical source for the new BOX2 site**, replacing an 
   - owner commands: [docs/runbooks/OWNER_COMMANDS.md](docs/runbooks/OWNER_COMMANDS.md);
   - staged evidence and deployment, which awaits owner authorization: [docs/runbooks/DEPLOYMENT_M5.md](docs/runbooks/DEPLOYMENT_M5.md);
   - status and roadmap: [docs/audit/PHASE0_TAKEOVER_AUDIT_2026-12-05.md](docs/audit/PHASE0_TAKEOVER_AUDIT_2026-12-05.md) §13.
+  - Control Center, one signed-in office page for broadcast, sound, camera, programming, recordings and stage
+    screens (offline candidate, not installed): [docs/runbooks/CONTROL_CENTER.md](docs/runbooks/CONTROL_CENTER.md)
+    and [docs/design/CONTROL_CENTER.md](docs/design/CONTROL_CENTER.md).
 
 ## Product model
 

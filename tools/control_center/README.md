@@ -1,0 +1,37 @@
+# tools/control_center: Box2 Control Center (offline candidate)
+
+One signed-in set of pages for running Box 2 from the office, served from the Jetson on 127.0.0.1:8780. It
+reuses the installed Director Console and the programming console (`tools/programming/console.py`), and runs the
+installed `box2-stream` commands with fixed argument lists. Not installed anywhere.
+
+- **Owner guide:** `docs/runbooks/CONTROL_CENTER.md`.
+- **Design, acceptance criteria and rollback:** `docs/design/CONTROL_CENTER.md`.
+
+| File | Role |
+|---|---|
+| `installed.py` | loads the installed `~/box2-stream` modules first; detects what that version supports; removes secrets from text |
+| `actions.py` | the 17 allow-listed controls: argument lists, checks, and the value that confirms each one |
+| `director.py` | the installed Director Console's pages and actions, drawn inside the Control Center |
+| `live.py` | the live snapshot behind the status line (allow-listed fields, freshness, built at most once a second) |
+| `uploads.py` | weekly package uploads: safe, atomic unpacking into `incoming/` |
+| `app.py` | sign-in, pages, routing, feedback, stage screens, system page |
+| `server.py` | the HTTP server (standard library), including the streamed upload |
+| `static/cc.css`, `static/cc.js` | layout and the live status line (no outside sources) |
+| `kiosk/box2-control-kiosk.sh` | the office kiosk: SSH tunnel plus a full-screen browser |
+| `systemd/box2-control-center.service` | a candidate user service |
+
+Commands:
+
+```bash
+python3 -m tools.control_center check --code ~/box2-stream
+```
+
+```bash
+python3 -m unittest discover -s tools/control_center/tests -t .
+```
+
+Verify the candidate files:
+
+```bash
+cd tools/control_center && sha256sum -c MANIFEST.sha256
+```

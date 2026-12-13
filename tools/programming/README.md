@@ -5,7 +5,8 @@ Arena; a program schedule; a programmable ticker; a program-event ledger with a 
 commands; and a vendor-neutral performer display. Design record:
 `docs/design/PROGRAMMING_PLATFORM_PHASE1.md` and `docs/design/PROGRAMMING_PLATFORM_PHASE2.md`. Runbooks:
 `docs/runbooks/PROGRAMMABLE_TICKER.md`, `docs/runbooks/WEEKLY_PROGRAMMING.md`. Stage screens:
-`docs/design/PERFORMER_DISPLAY_PROTOCOL.md`.
+`docs/design/PERFORMER_DISPLAY_PROTOCOL.md`. The owner's pages are drawn inside the Box2 Control Center
+(`tools/control_center`, `docs/design/CONTROL_CENTER.md`).
 
 Not wired into the broadcast renderer and not installed anywhere. The renderer integration is gated on P1
 physical acceptance (Issue #18).
@@ -22,8 +23,10 @@ physical acceptance (Issue #18).
 | `ticker.py`, `text.py` | programmable ticker and the guarded `ticker.json` compiler |
 | `panels.py`, `media.py` | panel pictures for every item kind; videos as timestamped stills |
 | `display_server.py`, `stage/index.html` | the performer display: named endpoints with their own keys, protocol 1, loopback by default |
-| `display_client.py` | reference stage-screen client (also a Linux HDMI kiosk); the tvOS source is in `clients/tvos/Box2Stage` |
-| `console.py` | the owner's programming console (ticker, packages, schedule, control, exports, screens) |
+| `endpoints.py` | stage-screen keys and pairing by six-digit code (standard library only) |
+| `display_client.py` | reference stage-screen client (also a Linux HDMI kiosk), including `pair`; the tvOS app is in `clients/tvos/Box2Stage`, its tested core in `clients/tvos/Box2StageCore` |
+| `stage_probe_interop.py` | runs the Swift test client (`box2-stage-probe`) against the real display server |
+| `console.py` | the owner's programming console (ticker, packages, schedule, control, exports, screens); its pages are reused by the Control Center |
 | `convert_dec11.py` | Dec 11 `MANIFEST.json` packages to `PACKAGE.json` |
 | `weekly.py` | the weekly content workflow (`docs/runbooks/WEEKLY_PROGRAMMING.md`) |
 | `audio.py` | program audio model and preparation (intros, video sound, announcements, laughter) |
