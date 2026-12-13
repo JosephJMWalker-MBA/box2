@@ -177,3 +177,12 @@ input.narrow { width: 5rem !important; }
   .facts dd { margin-bottom: .4rem; }
   table.changes th:nth-child(4), table.changes td:nth-child(4) { display: none; }
 }
+/* production workspace */
+.lede { font-size: 1.05rem; max-width: 60rem; }
+.note { border-left: 4px solid var(--accent); padding: .4rem .7rem; background: var(--card); max-width: 60rem; }
+.toc ul { display: flex; flex-wrap: wrap; gap: .3rem 1rem; list-style: none; padding: 0; }
+fieldset { border: 1px solid var(--line); border-radius: 6px; margin: .5rem 0; }
+fieldset label { display: block; font-weight: 400; }
+.upload-form details, section.card details { margin: .6rem 0; }
+img.rehearsal { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); }
+.pager { display: flex; gap: 1rem; align-items: center; }

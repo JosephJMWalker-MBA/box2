@@ -76,9 +76,9 @@ MAX_BODY = 64 * 1024
 MIN_PASSWORD = 10
 SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1, "dklen": 32}
 IDLE_S, ABSOLUTE_S = 30 * 60.0, 12 * 3600.0
-NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+NAME = re.compile(r"[a-z0-9][a-z0-9._\\-]{0,63}")
 NIGHT = re.compile(r"\d{4}-\d{2}-\d{2}")
-EXPORT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,120}\.json")
+EXPORT_NAME = re.compile(r"[a-z0-9][a-z0-9._\\-]{0,120}\.json")
 CSS = """
 body{font:16px/1.45 system-ui,sans-serif;margin:0;background:#111;color:#eee}
 header{background:#222;padding:.6rem 1rem;display:flex;flex-wrap:wrap;gap:.8rem;align-items:center}
@@ -784,7 +784,7 @@ class ConsoleApp:
         rights = "".join(f"<option>{r}</option>" for r in P.RIGHTS)
         convert = (f"<h2>Convert a Dec 11 package</h2><form method='post' action='/packages/convert'>{f}"
                    f"<label>Source <select name='source'>{src}</select></label>"
-                   "<label>New folder name <input name='output' pattern='[a-z0-9][a-z0-9._-]{0,63}' required></label>"
+                   "<label>New folder name <input name='output' pattern='[a-z0-9][a-z0-9._\\-]{0,63}' required></label>"
                    "<label>Rights cleared by <input name='cleared_by' maxlength='80' required></label>"
                    "<label>Rights statement <input name='statement' maxlength='300' size='60' required></label>"
                    f"<label>Rights <select name='rights'>{rights}</select></label>"
@@ -855,7 +855,7 @@ class ConsoleApp:
         guide = sched.guide_lines(self.clock()) if sched else [note]
         body = (f"<form method='post' action='/schedule/save'>{f}<table><tr><th>Block</th><th>Title</th>"
                 "<th>Kind</th><th>Weekdays</th><th>Start</th><th>End</th><th></th></tr>" + "".join(rows) +
-                "</table><h2>Add a block</h2><label>Id <input name='new_id' pattern='[a-z0-9][a-z0-9-]{0,31}'></label>"
+                "</table><h2>Add a block</h2><label>Id <input name='new_id' pattern='[a-z0-9][a-z0-9\\-]{0,31}'></label>"
                 "<label>Title <input name='new_title' maxlength='48'></label>"
                 "<label>Kind <select name='new_kind'>" + "".join(f"<option>{k}</option>" for k in S.KINDS if k != "adhoc")
                 + "</select></label><label>Package segment (for a segment block) <input name='new_segment'></label>"

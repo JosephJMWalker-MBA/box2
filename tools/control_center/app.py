@@ -60,6 +60,7 @@ from . import live as LV
 from . import preview as PV
 from . import quick as QK
 from . import uploads as U
+from . import workspace_pages as WP
 from .director import DirectorBridge
 from .installed import Installed, capability_report, scrub
 
@@ -82,8 +83,8 @@ SECURITY_HEADERS = (
 )
 NAV: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
     ("On air", (("/", "Overview"), ("/broadcast", "Broadcast"), ("/camera", "Camera"), ("/audio", "Sound"))),
-    ("Programming", (("/control", "Show control"), ("/ticker", "Ticker"), ("/packages", "Media and packages"),
-                     ("/schedule", "Schedule"))),
+    ("Programming", (("/control", "Show control"), ("/workspace", "Production workspace"), ("/ticker", "Ticker"),
+                     ("/packages", "Media and packages"), ("/schedule", "Schedule"))),
     ("After the show", (("/sessions", "Recordings"), ("/exports", "Material exports"))),
     ("Venue", (("/screens", "Stage screens"), ("/system", "System"), ("/performance", "Performance"),
                ("/connected", "What's connected"))),
@@ -94,6 +95,8 @@ AREAS = (
     ("/audio", "Sound", "Microphone, music, volumes, on-stage music and captions."),
     ("/control", "Show control", "Arm the show and run Newsroom, Roasts, Picture This and Improv Arena."),
     ("/ticker", "Ticker", "Announcements, sponsorships, promotions and the old ticker list."),
+    ("/workspace", "Production workspace", "Prepare next week's show: stories, pictures, videos, sounds, breaks, "
+                                           "templates and private rehearsal."),
     ("/packages", "Media and packages", "Upload, check and load this week's media."),
     ("/schedule", "Schedule", "The Friday format and the nightly show window."),
     ("/sessions", "Recordings", "Sessions, transcripts, highlights and exports."),
@@ -285,6 +288,7 @@ class ControlCenter:
         self.cpu = HS.CpuMeter()
         self.history = HS.History(settings.root / "control_center_history.jsonl", self._history_sample, clock)
         self.started = clock()
+        self.workspace = WP.Pages(self)
 
     # ------------------------------------------------------------------------------------------ derived state
     def _after_snapshot(self, snap: Dict[str, Any]) -> None:
@@ -513,6 +517,8 @@ class ControlCenter:
             return convert(self.director.dashboard(ws))
         if self.director.has_route("GET", path):
             return convert(self.director.get(ws, path, req.query, req.headers, req.client))
+        if path in WP.GET_PATHS:
+            return self.workspace.get(req, ws)
         if path in PROG_GET:
             kreq = K.Request("GET", path, {k: v[0] for k, v in req.query.items() if v}, req.headers, b"", req.client)
             return convert(self.prog.get(kreq, ws))
@@ -526,6 +532,8 @@ class ControlCenter:
             return self.screens_post(path, form, ws, req)
         if path == "/quick/save":
             return self.quick_save(form, ws, req)
+        if path in WP.POST_PATHS:
+            return self.workspace.post(req, ws, form)
         if self.director.has_route("POST", path):
             resp = convert(self.director.post(ws, token, path, req.headers, req.body, req.client, form))
             self.audit("control_center_console", action=path[:80], status=resp.status, client=req.client)
@@ -1068,7 +1076,7 @@ class ControlCenter:
                                    "<input id='code' name='code' inputmode='numeric' pattern='[0-9]{6}' maxlength='6' "
                                    "autocomplete='off' required>"
                                    "<label for='pname'>Name it</label><input id='pname' name='name' "
-                                   "pattern='[a-z0-9][a-z0-9-]{0,31}' placeholder='stage-tv' required>"
+                                   "pattern='[a-z0-9][a-z0-9\\-]{0,31}' placeholder='stage-tv' required>"
                                    f"<label for='pkind'>Kind</label><select id='pkind' name='kind'>{kinds}</select>"
                                    "<button type='submit' class='primary'>Pair this screen</button>")
                        + self.form(ws, "/screens/close", "<button type='submit'>Close pairing</button>"))
@@ -1083,7 +1091,7 @@ class ControlCenter:
                            "</code></p></section>")
         manual = self.form(ws, "/screens/add",
                            "<label for='mname'>Name</label><input id='mname' name='name' "
-                           "pattern='[a-z0-9][a-z0-9-]{0,31}' required>"
+                           "pattern='[a-z0-9][a-z0-9\\-]{0,31}' required>"
                            f"<label for='mkind'>Kind</label><select id='mkind' name='kind'>{kinds}</select>"
                            "<button type='submit'>Issue a key</button>")
         body = (issued_html
@@ -1228,7 +1236,7 @@ class ControlCenter:
         if not self.inst.has("clip"):
             return ""
         label = ("<label for='{id}'>Label (optional)</label><input id='{id}' name='label' maxlength='40' "
-                 "pattern='[A-Za-z0-9][A-Za-z0-9 _-]{{0,39}}'>")
+                 "pattern='[A-Za-z0-9][A-Za-z0-9 _\\-]{{0,39}}'>")
         return ("<div class='buttons'>" + (self.act(ws, "clip.mark-set", "Mark the start of a set")
                                           if self.inst.has("mark-set") else "") + "</div>"
                 + self.form(ws, "/act/clip.last-set", label.format(id="ls-label")
@@ -1279,7 +1287,7 @@ class ControlCenter:
                 f"<form id='upload' class='card' data-upload='/upload' data-max-mb='{self.s.upload_max_mb}'>"
                 "<label for='up-file'>Package (.zip)</label><input id='up-file' type='file' accept='.zip,application/zip' "
                 "required><label for='up-name'>Folder name</label><input id='up-name' name='name' "
-                "pattern='[a-z0-9][a-z0-9._-]{0,63}' placeholder='friday-2026-12-18' required>"
+                "pattern='[a-z0-9][a-z0-9._\\-]{0,63}' placeholder='friday-2026-12-18' required>"
                 "<progress id='up-progress' max='100' value='0' hidden></progress>"
                 "<button type='submit' class='primary'>Upload</button>"
                 f"<p class='muted'>Up to {self.s.upload_max_mb} MB. The zip is checked and unpacked into incoming; it "

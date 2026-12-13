@@ -308,3 +308,64 @@ cost during a live show is a physical acceptance item below.
 Check out `claude/platform-phase1` in `~/box2-programming-src` and run `service-install`, or remove the service
 as in the owner guide §6. `control_center.json` and `control_center_history.jsonl` in the programming folder can be
 deleted; nothing else reads them.
+
+### 13.3 Production workspace (`workspace.py`, `workspace_pages.py`)
+
+A weekly production workspace under **Programming**: drafts of program packages, made and edited from the office.
+It adds no package format: every edit goes through the weekly workflow (`tools/programming/weekly.py`) and every
+check through the package loader (`tools/programming/package.py`), exactly as `python3 -m tools.programming.weekly`
+does. A draft lives in `<root>/drafts/<name>` (folder mode 700) until **Send** copies it, only when its check
+passes and never over an existing folder, into `<root>/incoming/<name>`; the existing **Media and packages** page
+then checks and loads it as before. Nothing in the workspace loads a package, arms a show or reaches the broadcast
+(*Saved, not on air* on **What's connected**).
+
+| Part | Behaviour |
+|---|---|
+| Drafts | New from the Friday format or a saved template; list with each draft's state; delete (the workspace copy only) |
+| Stories | Reported: the source's own headline, source name, https link, publication date and who verified it (today's date recorded); satire: no source, always labelled SATIRE on air. Optional picture with its rights. A host-only factual summary, never on air |
+| Pictures and videos | `.jpg`/`.png` (decoded in full on arrival, not just a header check) and `.mp4` (length read by FFprobe, 0.5 s to 10 min); rights required (`generated`, `owned`, `licensed` with its licence, `public_domain`); an optional on-air label; a video's own sound only when asked |
+| Sounds | Intro, transition, closing, or canned laughter (up to the package limit), converted to the package's WAV; rights required. Not connected to the broadcast (R3, not built) |
+| Breaks | *Fictional commercials* (label FICTIONAL COMMERCIAL) or *Sponsor break* (label SPONSOR): prepared, timed visual segments placed after a chosen segment |
+| Timing | Title; seconds per item or performer-advanced; the numbered card before a blind reveal; the number of Improv topics |
+| Rights | The owner's clearance (who and a statement). Any later change clears it again (the workflow's rule) |
+| Templates | Structure only (segment ids, formats, titles, modes, concealment, timing, topics); never media, stories, sounds, notes or rights. Stored in `<root>/templates/<name>.json` (mode 600) |
+| Rehearsal | One frame of one item, drawn by the broadcast's own panel renderer (`tools/programming/panels.py`) at 960×540, for the signed-in page only; for a video, at a chosen second. Loads only the rehearsed segment, in memory, with a placeholder clearance when the owner has not cleared rights yet; the draft on disk is not changed and sending still needs the real clearance |
+
+**Concealment.** A concealed segment (Picture This) is shown as its count and positions only: no labels, rights,
+kinds, previews or rehearsal (`/workspace/frame.jpg` and `/workspace/rehearse` answer 403 or redirect for it).
+A label sent with a concealed upload is dropped. The page says uploads into it are for the curator, not the
+performer, because the uploader's own computer shows the files. Every upload, concealed or not, sends the file's
+extension only, never its name, and the browser's progress messages say "file 2 of 5", never a name.
+
+**Uploads.** `PUT /workspace/upload?name=&segment=&what=media|sound|story&...&ext=` with the session cookie, the
+`X-CSRF-Token` header and a same-origin `Origin`, one file per request, at most the package's own limit for its kind
+(25 MB still, 400 MB video, 50 MB sound), with three times the file's size plus 2 GB of free disk required. The body
+goes to a private staging file in `<root>/workspace-uploads` (mode 700/600), is checked by the workspace and is
+deleted whatever the outcome. One upload at a time (shared with package uploads). A story without a picture is an
+ordinary POST, so it also works without the page's script.
+
+**Rows and numbers.** Rows show positions (01, 02, …), as the stage does; **Remove** names the item by the number in
+its id, which can differ from its position after an earlier removal.
+
+**Audit.** Every workspace action and upload writes `control_center_workspace` (action, draft, segment, outcome,
+client) to the broadcast's audit log; never a file name, headline or label.
+
+### 13.4 Production workspace acceptance (owner-run; all NOT RUN)
+
+1. **A real week:** build next Friday's draft from the office (four stories, at least one reported with its link,
+   six roasts, one fictional commercial video, a sponsor break), clear rights, send it, then check and load it on
+   **Media and packages** outside 20:30–02:30. The loaded summary matches the draft.
+2. **Rehearsal truth:** for three items (a story, a roast, a video at 5 s), the rehearsal frame matches the stage
+   screen's picture for the same item during a private rehearsal.
+3. **Concealment:** a curator (not the performer) uploads Picture This; the performer then opens the draft, the
+   rehearsal links and the diagnostic report, and sees no Picture This picture, label or file name.
+4. **Uploads on the Jetson:** a 300 MB video uploads from the office over the SSH tunnel, the P1 monitor shows no
+   rise in repeated frames during the upload (done outside the protected window), and the staging folder is empty
+   afterwards.
+5. **Phone:** the draft page and a rehearsal are usable on a phone without sideways scrolling of the page.
+
+### 13.5 Workspace rollback
+
+The pages leave with the rest of Phase III (§13.2). `<root>/drafts`, `<root>/templates` and
+`<root>/workspace-uploads` can be deleted; nothing else reads them. A draft already sent to `incoming` is an
+ordinary package folder and stays until removed there.

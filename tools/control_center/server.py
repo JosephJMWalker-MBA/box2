@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import uploads as U
+from . import workspace_pages as WP
 from .app import MAX_BODY, SECURITY_HEADERS, ControlCenter, Request, Response
 
 
@@ -89,6 +90,8 @@ def make_handler(app: ControlCenter, log: Callable[[str], None] = lambda m: None
 
         def do_PUT(self):  # noqa: N802
             req = self._request("PUT")
+            if req is not None and req.path == WP.UPLOAD_PATH:
+                return self._workspace_upload(req)
             if req is None or req.path != "/upload":
                 self.close_connection = True
                 return self._send(Response.text(405, "Method not allowed"))
@@ -151,6 +154,56 @@ def make_handler(app: ControlCenter, log: Callable[[str], None] = lambda m: None
                     tmp.unlink()
                 except OSError:
                     pass
+                app.upload_lock.release()
+
+        def _workspace_upload(self, req: Request) -> None:
+            """One file into a workspace draft. The query names the draft, segment, use, rights and the file's
+            extension; never its name. The body goes to a private staging file and is checked by the workspace."""
+            self.close_connection = True
+            ws, refused = app.authorize_put(req)
+            if refused is not None:
+                return self._send(refused)
+            limit, why = app.workspace.upload_limit(req)
+            if limit is None:
+                return self._send(Response.json({"ok": False, "message": why}, 400))
+            n = self._length()
+            if n is None or n == 0:
+                return self._send(Response.json({"ok": False, "message": "The upload had no length."}, 411))
+            if n > limit:
+                return self._send(Response.json({"ok": False, "message": f"Over the {limit // (1024 * 1024)} MB "
+                                                 "limit for this kind of file."}, 413))
+            tmp = app.workspace.staging()
+            free = U.free_bytes(tmp.parent)
+            if free is not None and free < n * 3 + 2 * 1024 ** 3:
+                return self._send(Response.json({"ok": False, "message": "Not enough free disk (it needs about three "
+                                                 "times the file's size, plus 2 GB to spare)."}, 507))
+            if not app.upload_lock.acquire(blocking=False):
+                return self._send(Response.json({"ok": False, "message": "Another upload is running."}, 409))
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                left = n
+                with os.fdopen(fd, "wb") as out:
+                    while left > 0:
+                        chunk = self.rfile.read(min(1 << 20, left))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        left -= len(chunk)
+                if left:
+                    return self._send(Response.json({"ok": False, "message": "The upload stopped part way."}, 400))
+                try:
+                    resp = app.workspace.finish_upload(req, ws, tmp)
+                except Exception as exc:        # never a traceback to the browser
+                    log(f"control center: workspace upload error: {exc.__class__.__name__}")
+                    resp = Response.json({"ok": False, "message": "The file could not be added; the Control "
+                                          "Center log has details."}, 500)
+                return self._send(resp)
+            finally:
+                for p in tmp.parent.glob(tmp.name + "*"):     # the staged copy, with or without its extension
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
                 app.upload_lock.release()
 
         # -------------------------------------------------------------------------------------- send

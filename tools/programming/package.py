@@ -441,20 +441,21 @@ def _canonical(data: Any) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
 
 
-def load(root: Path) -> Package:
-    """Load and verify a package folder. PackageError on anything unexpected."""
+def load(root: Path, manifest: Optional[bytes] = None) -> Package:
+    """Load and verify a package folder. PackageError on anything unexpected. ``manifest`` replaces the folder's
+    own manifest for this one load (the workspace's private rehearsal of an uncleared draft); nothing is written."""
     try:
-        return _load(Path(root))
+        return _load(Path(root), manifest)
     except PackageError:
         raise
     except T.ContentError as exc:                 # the shared text rules: same refusal, one error type
         raise PackageError(str(exc)) from None
 
 
-def _load(root: Path) -> Package:
+def _load(root: Path, manifest: Optional[bytes] = None) -> Package:
     mpath = root / MANIFEST
     try:
-        raw = mpath.read_bytes()
+        raw = mpath.read_bytes() if manifest is None else manifest
     except OSError:
         raise PackageError(f"{MANIFEST} missing") from None
     if len(raw) > MAX_MANIFEST:

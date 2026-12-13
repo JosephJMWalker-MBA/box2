@@ -262,3 +262,29 @@ cd ~/box2-programming-src && python3 -m tools.control_center doctor
 **Keeping itself running.** systemd restarts the Control Center if it crashes, or if its own health page stops
 answering for 60 seconds. After 5 restarts in 5 minutes it stays stopped until you restart it, so a fault cannot
 loop. Only the Control Center is affected; the broadcast service is never restarted by it.
+
+## 9. Production workspace (Programming → Production workspace; candidate, not installed)
+
+Prepare next week's show from the office. Nothing here goes on air: a finished draft is **sent** to Media and
+packages, where you check and load it as before.
+
+1. **New draft:** a name such as `friday-2026-12-18`, the show night, and either the Friday format or one of your
+   saved templates.
+2. **Newsroom:** open *Add a story*. A **reported** story keeps the source's own headline, word for word, with the
+   source, its https link, the date it was published and who checked it. A **satire** story has no source and is
+   always labelled SATIRE on air. A picture is optional; give its rights.
+3. **Roasts and breaks:** *Add pictures or videos* takes several files at once. *Add a break after this segment*
+   makes a *Fictional commercials* or *Sponsor break* segment; its items carry that label on air.
+4. **Picture This:** have the **curator** upload it. The page then shows only how many there are and their
+   numbers. It never shows or rehearses them, and file names are never sent to the Jetson.
+5. **Rehearse:** the *Rehearse* link beside an item shows it exactly as the broadcast panel and the stage screen
+   would draw it, privately. Previous and Next step through the segment; for a video, pick the second.
+6. **Timing and sounds:** under each segment. A sound is saved with the draft but is not played on air yet.
+7. **Rights**, then **Check**. When the check says *Ready*, press **Send to Media and packages**, then check and
+   load it there outside 20:30–02:30.
+8. **Save as a template** keeps the structure and timing, never the media or stories, so next week starts
+   from it.
+
+Deleting a draft removes only the workspace copy. Uploads go one file at a time; if one is refused, the page says
+why and stops there.
+

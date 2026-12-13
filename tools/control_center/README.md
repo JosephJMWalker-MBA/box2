@@ -14,6 +14,8 @@ installed `box2-stream` commands with fixed argument lists. Not installed anywhe
 | `director.py` | the installed Director Console's pages and actions, drawn inside the Control Center |
 | `live.py` | the live snapshot behind the status line (allow-listed fields, freshness, built at most once a second) |
 | `uploads.py` | weekly package uploads: safe, atomic unpacking into `incoming/` |
+| `workspace.py` | the production workspace's rules: drafts, stories, media, breaks, templates, rehearsal frames, sending to `incoming/` (through the weekly workflow and package checks) |
+| `workspace_pages.py` | the workspace pages and its one-file uploads (extension only, never a file name) |
 | `preview.py` | broadcast preview from the encoder's own clip ring (still and short clip; no second encoder) |
 | `changes.py` | requested versus observed: each change and what the broadcast then reported |
 | `quick.py` | the owner's choice of one-press controls for the Overview, from a fixed list |

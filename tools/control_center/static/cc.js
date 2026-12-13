@@ -206,37 +206,92 @@
   });
 
   // ---------------------------------------------------------------------------------------- uploads
-  var up = document.querySelector("form[data-upload]");
-  if (up) {
+  // A package zip (one file, ?name=), or workspace files (one PUT per file; the query carries the form's fields
+  // and the file's extension, never its name; toasts say "file 2 of 5", never a name). A workspace form with a
+  // method falls back to an ordinary POST when no file is chosen (a story without a picture).
+  function extOf(file) {
+    var m = /\.[A-Za-z0-9]{1,5}$/.exec(file.name || "");
+    return m ? m[0].toLowerCase() : "";
+  }
+  function fieldsOf(form) {
+    var parts = [];
+    Array.prototype.forEach.call(form.elements, function (el) {
+      if (!el.name || el.type === "file" || el.disabled || el.name === "csrf" || el.name === "back") { return; }
+      if ((el.type === "checkbox" || el.type === "radio") && !el.checked) { return; }
+      parts.push(encodeURIComponent(el.name) + "=" + encodeURIComponent(el.value));
+    });
+    return parts;
+  }
+  function putFile(url, file, ctype, onprogress, done) {
+    var xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("Content-Type", ctype);
+    xhr.setRequestHeader("X-CSRF-Token", csrf);
+    xhr.setRequestHeader("Accept", "application/json");
+    xhr.upload.onprogress = function (e) { if (e.lengthComputable) { onprogress(Math.round(100 * e.loaded / e.total)); } };
+    xhr.onload = function () {
+      var j = {};
+      try { j = JSON.parse(xhr.responseText); } catch (e) { j = { ok: false, message: "Upload failed (" + xhr.status + ")." }; }
+      done(j);
+    };
+    xhr.onerror = function () { done({ ok: false, message: "The upload did not reach the Jetson." }); };
+    xhr.send(file);
+  }
+  document.querySelectorAll("form[data-upload]").forEach(function (up) {
     up.addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      var file = up.querySelector("input[type=file]").files[0];
-      var name = up.querySelector("input[name=name]").value.trim();
+      var input = up.querySelector("input[type=file]");
+      var files = input ? Array.prototype.slice.call(input.files) : [];
       var bar = up.querySelector("progress");
       var maxMb = parseInt(up.getAttribute("data-max-mb"), 10) || 0;
-      if (!file || !name) { return; }
-      if (maxMb && file.size > maxMb * 1024 * 1024) { toast("error", "That file is over the " + maxMb + " MB limit."); return; }
-      var t = toast("pending", "Uploading " + Math.round(file.size / 1e6) + " MB...");
-      var xhr = new XMLHttpRequest();
-      xhr.open("PUT", up.getAttribute("data-upload") + "?name=" + encodeURIComponent(name));
-      xhr.setRequestHeader("Content-Type", "application/zip");
-      xhr.setRequestHeader("X-CSRF-Token", csrf);
-      xhr.setRequestHeader("Accept", "application/json");
-      bar.hidden = false;
-      xhr.upload.onprogress = function (e) {
-        if (e.lengthComputable) {
-          bar.value = Math.round(100 * e.loaded / e.total);
-          update(t, "pending", "Uploading: " + bar.value + "%" + (bar.value === 100 ? ". Checking and unpacking..." : ""));
+      var target = up.getAttribute("data-upload");
+      if (!files.length) {
+        if (up.getAttribute("method")) { return; }      // ordinary POST (e.g. a story without a picture)
+        ev.preventDefault();
+        return;
+      }
+      ev.preventDefault();
+      if (target === "/upload") {                        // a package zip, as before
+        var name = up.querySelector("input[name=name]").value.trim();
+        var file = files[0];
+        if (!name) { return; }
+        if (maxMb && file.size > maxMb * 1024 * 1024) { toast("error", "That file is over the " + maxMb + " MB limit."); return; }
+        var t = toast("pending", "Uploading " + Math.round(file.size / 1e6) + " MB...");
+        if (bar) { bar.hidden = false; }
+        putFile(target + "?name=" + encodeURIComponent(name), file, "application/zip", function (pc) {
+          if (bar) { bar.value = pc; }
+          update(t, "pending", "Uploading: " + pc + "%" + (pc === 100 ? ". Checking and unpacking..." : ""));
+        }, function (j) {
+          update(t, j.ok ? "ok" : "error", j.message || "Upload failed.");
+          if (j.ok) { setTimeout(function () { window.location.reload(); }, 900); }
+        });
+        return;
+      }
+      var base = fieldsOf(up);
+      var i = 0, failed = 0;
+      var t2 = toast("pending", "Uploading file 1 of " + files.length + "...");
+      if (bar) { bar.hidden = false; }
+      var btn = up.querySelector("button[type=submit]");
+      if (btn) { btn.disabled = true; }
+      (function next() {
+        if (i >= files.length) {
+          if (btn) { btn.disabled = false; }
+          if (!failed) { setTimeout(function () { window.location.reload(); }, 900); }
+          return;
         }
-      };
-      xhr.onload = function () {
-        var j = {};
-        try { j = JSON.parse(xhr.responseText); } catch (e) { j = { ok: false, message: "Upload failed (" + xhr.status + ")." }; }
-        update(t, j.ok ? "ok" : "error", j.message || "Upload failed.");
-        if (j.ok) { setTimeout(function () { window.location.reload(); }, 900); }
-      };
-      xhr.onerror = function () { update(t, "error", "The upload did not reach the Jetson."); };
-      xhr.send(file);
+        var f = files[i];
+        var label = "file " + (i + 1) + " of " + files.length;
+        var q = base.concat(["ext=" + encodeURIComponent(extOf(f))]).join("&");
+        putFile(target + "?" + q, f, "application/octet-stream", function (pc) {
+          if (bar) { bar.value = pc; }
+          update(t2, "pending", "Uploading " + label + ": " + pc + "%");
+        }, function (j) {
+          if (!j.ok) { failed += 1; }
+          update(t2, j.ok ? (i + 1 === files.length && !failed ? "ok" : "pending") : "error",
+                 (files.length > 1 ? label + ": " : "") + (j.message || "Upload failed."));
+          i += 1;
+          if (j.ok) { next(); } else if (btn) { btn.disabled = false; }
+        });
+      })();
     });
-  }
+  });
 })();
