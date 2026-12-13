@@ -65,8 +65,11 @@ class Built:
 
 
 def _git(cwd: Path, *args: str, env: Optional[Dict[str, str]] = None, check: bool = True) -> str:
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
-                       env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", **(env or {})))
+    # Only the candidate decides the commit: no system or user git configuration (a user's commit signing, for
+    # one, would put a signature in the commit and change its hash on that machine alone).
+    r = subprocess.run(["git", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", *args], cwd=cwd,
+                       capture_output=True, text=True,
+                       env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, **(env or {})))
     if check and r.returncode != 0:
         raise BuildError(f"git {' '.join(args[:2])} failed: {r.stderr.strip()[-400:]}")
     return r.stdout.strip()

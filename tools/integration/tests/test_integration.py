@@ -267,7 +267,14 @@ class BuildTests(unittest.TestCase):
                 for base, want in per_base.items():
                     b = BD.build_stack(name.split(","), base, Path(tmp))
                     self.assertEqual(b.base_commit, BD.BASES[base]["commit"])
-                    self.assertEqual(b.commit, want["commit"], f"{name} on {base}: regenerate EXPECTED.json")
+                    if b.commit != want["commit"]:
+                        # Say what differs, so a mismatch on another machine can be diagnosed from its log alone.
+                        obj = BD._git(b.worktree, "cat-file", "-p", "HEAD")
+                        modes = BD._git(b.worktree, "ls-tree", "HEAD", "--", *sorted(b.changed))
+                        env = {k: BD._git(b.worktree, "config", "--get", k, check=False)
+                               for k in ("core.fileMode", "core.autocrlf", "core.eol", "commit.gpgSign")}
+                        self.fail(f"{name} on {base}: {b.commit} != {want['commit']}\n--- commit object\n{obj}\n"
+                                  f"--- changed files\n{modes}\n--- config {env}\n--- git {BD._git(b.worktree, 'version')}")
                     self.assertEqual(b.changed, want["changed"])
 
     def test_refusals(self):
