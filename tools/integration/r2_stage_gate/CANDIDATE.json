@@ -1,0 +1,38 @@
+{
+  "title": "Stage occupancy for the microphone, and the stage director's hold",
+  "summary": "Adds box2_stage_gate.py, vendored copies of the occupancy policy and body detector, and hooks in box2_stream.py. Two separate switches in config.json, both off by default: stage_gate.occupancy makes confirmed stage occupancy (not face framing) decide whether the stage microphone counts as on stage; stage_gate.hold lets the stage director's cut show the house canvas, with no room pixels, and close the stage microphone, and acknowledges what the broadcast did. With both off the broadcast behaves as before.",
+  "bases": [
+    "prod",
+    "p1r"
+  ],
+  "files": {
+    "box2_stage_gate.py": "tools/jetson/box2_stage_gate.py",
+    "test_r2_stage_gate.py": "tools/jetson/tests/test_r2_stage_gate.py"
+  },
+  "vendored": [
+    {
+      "from": "tools/stage_occupancy/policy.py",
+      "to": "tools/jetson/box2_occupancy_policy.py",
+      "sha256": "bdda8fa69311ec5ee91448949e6996071f18252fa63981861e05e0a6dcbb88db",
+      "replace": []
+    },
+    {
+      "from": "tools/occupancy_integration/detector.py",
+      "to": "tools/jetson/box2_occupancy_detector.py",
+      "sha256": "04f0822d522ec497b458617034685c76716c083b5bffc0b0e5a27e2540859020",
+      "replace": [
+        [
+          "from tools.stage_occupancy.policy import Observation, PersonBox\n",
+          "try:\n    from box2_occupancy_policy import Observation, PersonBox\nexcept ImportError:                 # imported as tools.jetson.* (tests)\n    from tools.jetson.box2_occupancy_policy import Observation, PersonBox\n"
+        ]
+      ]
+    }
+  ],
+  "patches": [
+    "box2_stream.hooks.patch",
+    "install_service.patch"
+  ],
+  "tests": [
+    "tools.jetson.tests.test_r2_stage_gate"
+  ]
+}

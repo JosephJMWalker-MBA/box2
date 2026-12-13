@@ -1,0 +1,49 @@
+diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
+index 47da144..b372456 100644
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -141,6 +141,11 @@ try:
+ except ImportError:
+     from tools.jetson import box2_authority, box2_showstart
+ 
++try:  # R1 integration candidate: the program panel (off unless config.json enables it)
++    import box2_program_bridge
++except ImportError:
++    from tools.jetson import box2_program_bridge
++
+ # The data files above, for the shared command layer (state lock, audit, sessions).
+ PATHS = box2_control.Paths.from_home(HOME)
+ 
+@@ -4006,6 +4011,9 @@ class DirectorStream:
+             base_w=self.out_w,
+             base_h=self.out_h,
+         )
++        # R1: the program panel beside the stage picture; does nothing unless config.json enables it.
++        self.program_bridge = box2_program_bridge.ProgramBridge.from_config(
++            cfg, self.out_w, self.out_h, self.top_matte_h)
+ 
+         cam2_getter = self.get_cam2_url if (self.ip and self.token) else cam2_url
+         self.cam2_overlay = CameraFeedWallOverlay(cam2_getter, config_path=str(TICKER_FILE), base_w=self.out_w, base_h=self.out_h) if (cam2_url or self.ip) else None
+@@ -4590,6 +4598,9 @@ class DirectorStream:
+ 
+         self.stats['view'] = self.current_view_mode
+         self.stats['operating_mode'] = decision.mode.value
++        # R1: tell the program engine what is on air (it never decides that) and report the panel.
++        self.program_bridge.write_context(decision.mode.value, self.current_view_mode)
++        self.stats['program_panel'] = self.program_bridge.snapshot()
+         self.stats['view_policy'] = f"{pol} ({schedule.describe()})"
+         self.stats['authority'] = box2_authority.AuthorityState(
+             decision=decision, authorities=auths, policy=policy, schedule=schedule,
+@@ -4867,6 +4878,12 @@ class DirectorStream:
+                     else:
+                         self.wall_overlay.draw(rendered, is_performer_framed=is_performer_framed)
+ 
++                    # R1: the program panel (only in a public mode on the stage view, from a fresh picture);
++                    # captions and the ticker are drawn on top of the composed frame as before.
++                    rendered = self.program_bridge.compose(
++                        rendered, public=self.current_mode in box2_authority.PUBLIC_MODES,
++                        stage_view=self.current_view_mode == "stage")
++
+                     # Big punchy live stand-up captions at bottom-center (only when performer is onstage)
+                     self.caption_overlay.draw(rendered, is_performer_framed=is_performer_framed, now_mono=cur_mono)
+ 

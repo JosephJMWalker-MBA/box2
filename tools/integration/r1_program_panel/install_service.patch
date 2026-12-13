@@ -1,0 +1,12 @@
+diff --git a/tools/jetson/install_service.sh b/tools/jetson/install_service.sh
+index 0a9583a..1d53c6d 100755
+--- a/tools/jetson/install_service.sh
++++ b/tools/jetson/install_service.sh
+@@ -59,6 +59,7 @@ RUNTIME_FILES=(
+     box2_sessions.py
+     box2_capture.py
+     box2_showstart.py
++    box2_program_bridge.py
+     box2_transcribe.py
+     box2_archive.py
+     box2_session_cli.py

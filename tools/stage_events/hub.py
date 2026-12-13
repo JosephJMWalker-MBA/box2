@@ -128,6 +128,9 @@ class StageHub:
     def tick(self, now: float) -> None:
         self.gate.decide(now)          # applies the evidence age bounds (may publish occupancy_unknown)
         self.director.step(now)
+        beat = getattr(self.director.router, "heartbeat", None)
+        if beat is not None:           # a file router keeps a live hold fresh for the renderer
+            beat()
 
     def status(self, now: float) -> Dict[str, Any]:
         m = self.mic(now)

@@ -1,0 +1,19 @@
+{
+  "title": "Program panel beside the stage picture",
+  "summary": "Adds box2_program_bridge.py and four hooks in box2_stream.py: the published program panel is composed beside the stage picture only in a public mode on the stage view, from a fresh picture; captions and the ticker are drawn on top as before. Off unless config.json sets program_panel.enabled.",
+  "bases": [
+    "prod",
+    "p1r"
+  ],
+  "files": {
+    "box2_program_bridge.py": "tools/jetson/box2_program_bridge.py",
+    "test_r1_program_panel.py": "tools/jetson/tests/test_r1_program_panel.py"
+  },
+  "patches": [
+    "box2_stream.hooks.patch",
+    "install_service.patch"
+  ],
+  "tests": [
+    "tools.jetson.tests.test_r1_program_panel"
+  ]
+}

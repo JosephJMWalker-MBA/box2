@@ -1,0 +1,107 @@
+diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
+index 47da144..818f094 100644
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -128,6 +128,11 @@ try:
+ except ImportError:
+     from tools.jetson import box2_captions
+ 
++try:  # R2 integration candidate: occupancy-gated stage microphone and the stage director's hold (both off)
++    import box2_stage_gate
++except ImportError:
++    from tools.jetson import box2_stage_gate
++
+ try:
+     import box2_control
+     import box2_session_cli
+@@ -1736,7 +1741,9 @@ class BroadcastAudioMixer:
+                 # - 9 PM - 2 AM (`stage`): gated down to `offstage_mic_scale` (default 0.0) whenever nobody is on stage
+                 #   so ambient desk typing, speakers, or across-the-room voices never bleed onto Twitch; ramps smoothly
+                 #   in 80 ms to 1.0 the instant a performer steps onto the stage.
+-                if not self.mic_verdict.authorized:
++                isolate = getattr(self, "isolate_getter", None)  # R2: the stage director's hold
++                isolating = bool(isolate is not None and isolate())
++                if not self.mic_verdict.authorized or isolating:
+                     target_mic_gate = 0.0
+                 elif cur_view == "privacy":
+                     target_mic_gate = 0.0 if self._mute_mic_in_privacy else 0.12
+@@ -1748,7 +1755,7 @@ class BroadcastAudioMixer:
+                 if target_mic_gate > self._mic_stage_gate:
+                     gate_alpha = 1.0 - math.exp(-self.CHUNK_SEC / 0.08)
+                 else:
+-                    gate_alpha = 1.0 - math.exp(-self.CHUNK_SEC / 0.65)
++                    gate_alpha = 1.0 - math.exp(-self.CHUNK_SEC / (0.08 if isolating else 0.65))  # R2: a cut is quick
+                 self._mic_stage_gate += gate_alpha * (target_mic_gate - self._mic_stage_gate)
+                 if self._mic_stage_gate < 0.0005 and target_mic_gate == 0.0:
+                     self._mic_stage_gate = 0.0
+@@ -3874,6 +3881,8 @@ class DirectorStream:
+         self.show_end_hour = int(cfg.get("show_end_hour", 2))
+         # M2: exactly one operating mode with separate authorities; every change is audited.
+         self.audit = box2_authority.AuditLog(Path(cfg.get("audit_log", str(AUDIT_FILE))))
++        # R2: occupancy for the stage microphone and the stage director's hold; both off unless config enables.
++        self.stage_gate = box2_stage_gate.StageGate.from_config(cfg)
+         start_state = read_state()
+         self._decision, self.authorities, self.schedule, self.auth_policy = current_decision(
+             state_data=start_state, cfg=cfg)
+@@ -4118,7 +4127,7 @@ class DirectorStream:
+             cam0_url_getter=(self.get_cam0_flv_url if self.ip else (lambda: source)),
+             view_getter=(lambda: self.current_view_mode),
+             policy_getter=(lambda: self._current_policy),
+-            onstage_getter=(lambda: self._is_performer_framed),
++            onstage_getter=(lambda: self.stage_gate.onstage(self._is_performer_framed)),
+             caption_engine=self.caption_engine,
+             secrets=secrets,
+             authority_getter=(lambda: self.authorities),
+@@ -4133,6 +4142,9 @@ class DirectorStream:
+             optical_zoom_closeup_pos=int(cfg.get("optical_zoom_closeup_pos", 14)),
+         )
+         self.shot_director = ShotDirector(config=shot_cfg, canvas_width=src_w)
++        self.audio_mixer.isolate_getter = self.stage_gate.hold_active  # R2: the hold isolates the stage mic
++        if self.stage_gate.occupancy_on:  # R2: with occupancy deciding, off the stage is always muted
++            self.audio_mixer._gate_mic_offstage, self.audio_mixer._offstage_mic_scale = True, 0.0
+         self.slew_concealer = OpticalSlewConcealer()
+         self.integrity_monitor = SignalIntegrityMonitor(
+             policy=self.audio_mixer.audio_policy,
+@@ -4594,6 +4606,9 @@ class DirectorStream:
+         self.stats['authority'] = box2_authority.AuthorityState(
+             decision=decision, authorities=auths, policy=policy, schedule=schedule,
+             nvr_ack_epoch=self._nvr_ack_epoch, weakening=self._weakening).as_status(cur_utc)
++        # R2: report the hold's effect to the stage director, and the gate's state.
++        self.stage_gate.write_ack(getattr(getattr(self, 'audio_mixer', None), '_mic_stage_gate', None))
++        self.stats['stage_gate'] = self.stage_gate.snapshot()
+ 
+     def run_worker(self):
+         frame_interval = 1.0 / max(1.0, float(self.fps))
+@@ -4633,16 +4648,19 @@ class DirectorStream:
+                 elif frame.shape[:2] != (self.src_h, self.src_w):
+                     frame = cv2.resize(frame, (self.src_w, self.src_h), interpolation=cv2.INTER_AREA)
+ 
++                stage_hold = self.stage_gate.hold_active()  # R2: overtime cut, house canvas, no room pixels
+                 if self.current_mode in (box2_authority.OperatingMode.PRIVATE,
+-                                         box2_authority.OperatingMode.PRIVATE_REHEARSAL) or not room_frame:
++                                         box2_authority.OperatingMode.PRIVATE_REHEARSAL) or not room_frame or stage_hold:
+                     # PRIVATE / PRIVATE_REHEARSAL (or the room camera still connecting): synthetic house canvas,
+                     # no room pixels.
+                     self._is_performer_framed = False
+-                    if cur_mono < self._ptz_slew_until and self._held_canvas is not None and room_frame:
++                    if cur_mono < self._ptz_slew_until and self._held_canvas is not None and room_frame and not stage_hold:
+                         rendered = self._held_canvas.copy()
+                     else:
+                         rendered = self._render_private_canvas()
+                     self._draw_exterior_pip(rendered)
++                    if stage_hold:
++                        self.stage_gate.note_private_frame(cur_mono)
+                 elif cur_mono < self._ptz_slew_until and self._held_canvas is not None:
+                     rendered = self._held_canvas.copy()
+                     if self.current_view_mode == "privacy":
+@@ -4654,6 +4672,10 @@ class DirectorStream:
+                 else:
+                     candidate_boxes = []
+                     onstage_count = 0
++                    # R2: body evidence for stage occupancy (5 a second, in a worker thread; off: nothing).
++                    if is_fresh:
++                        self.stage_gate.offer(frame, cur_mono, self._ptz_target, self._active_optical_zoom_pos,
++                                              moving=cur_mono < self._ptz_slew_until)
+                     if is_fresh and self.authorities.face_tracking:
+                         if (self.src_w, self.src_h) == (640, 360):
+                             det_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

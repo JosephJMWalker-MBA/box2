@@ -1,0 +1,74 @@
+{
+  "r1": {
+    "p1r": {
+      "changed": {
+        "tools/jetson/box2_program_bridge.py": "8d1c9813d83d5d1c2310469576342de5ec71fbcc1cab15886a25ce99d81584f4",
+        "tools/jetson/box2_stream.py": "10e694a2902eea97cfe6c54cd39cba877f7f5b87382c444572487913a6f5e29e",
+        "tools/jetson/install_service.sh": "977a234f5f2bb983c882dc17ac95ae84424718f86635e9b7b8cb15ca1f162cc6",
+        "tools/jetson/tests/test_r1_program_panel.py": "00fc749964bd2750badcd264a0b4ecd4aa7e4e3a2eb308160556e6545b030f03"
+      },
+      "commit": "ac064859ca502e15b1109ad6f8ee74b4d561edbc"
+    },
+    "prod": {
+      "changed": {
+        "tools/jetson/box2_program_bridge.py": "8d1c9813d83d5d1c2310469576342de5ec71fbcc1cab15886a25ce99d81584f4",
+        "tools/jetson/box2_stream.py": "9f68a1807fcd590ae3abc01b71282f75348bad894089bdf6cd4cf281c9416808",
+        "tools/jetson/install_service.sh": "977a234f5f2bb983c882dc17ac95ae84424718f86635e9b7b8cb15ca1f162cc6",
+        "tools/jetson/tests/test_r1_program_panel.py": "00fc749964bd2750badcd264a0b4ecd4aa7e4e3a2eb308160556e6545b030f03"
+      },
+      "commit": "3fcb3d98e4d726e85dfe2ed44283261f77686bab"
+    }
+  },
+  "r1,r2": {
+    "p1r": {
+      "changed": {
+        "tools/jetson/box2_occupancy_detector.py": "fcfeae089fc04903e0683ca4664b7cbd98c1ec99a530ad5757af8df09e84493a",
+        "tools/jetson/box2_occupancy_policy.py": "bdda8fa69311ec5ee91448949e6996071f18252fa63981861e05e0a6dcbb88db",
+        "tools/jetson/box2_program_bridge.py": "8d1c9813d83d5d1c2310469576342de5ec71fbcc1cab15886a25ce99d81584f4",
+        "tools/jetson/box2_stage_gate.py": "1498f0ccb7ac9d9ac88460969365e31ac6009f4061072238bd828ad06850fe03",
+        "tools/jetson/box2_stream.py": "2e6049e7788dcb2c9497b7d73c1811cae28e60a6967e0ff40715e60261766117",
+        "tools/jetson/install_service.sh": "2c4e4d8f543b89fe6e70e67d1eef7aae60048d7324ff09b7a51bd86908a47602",
+        "tools/jetson/tests/test_r1_program_panel.py": "00fc749964bd2750badcd264a0b4ecd4aa7e4e3a2eb308160556e6545b030f03",
+        "tools/jetson/tests/test_r2_stage_gate.py": "e5ea7e0f6227ece63a214e8439035ffe730c14660a60222b05da2779a4ba321c"
+      },
+      "commit": "7cb9b4fe57d5bc31f80bba765d7ccf0607aed3b2"
+    },
+    "prod": {
+      "changed": {
+        "tools/jetson/box2_occupancy_detector.py": "fcfeae089fc04903e0683ca4664b7cbd98c1ec99a530ad5757af8df09e84493a",
+        "tools/jetson/box2_occupancy_policy.py": "bdda8fa69311ec5ee91448949e6996071f18252fa63981861e05e0a6dcbb88db",
+        "tools/jetson/box2_program_bridge.py": "8d1c9813d83d5d1c2310469576342de5ec71fbcc1cab15886a25ce99d81584f4",
+        "tools/jetson/box2_stage_gate.py": "1498f0ccb7ac9d9ac88460969365e31ac6009f4061072238bd828ad06850fe03",
+        "tools/jetson/box2_stream.py": "e6997477199e6adf43f3138ab1ba2336f4a9ded67e162cc6aa044d8e926f173e",
+        "tools/jetson/install_service.sh": "2c4e4d8f543b89fe6e70e67d1eef7aae60048d7324ff09b7a51bd86908a47602",
+        "tools/jetson/tests/test_r1_program_panel.py": "00fc749964bd2750badcd264a0b4ecd4aa7e4e3a2eb308160556e6545b030f03",
+        "tools/jetson/tests/test_r2_stage_gate.py": "e5ea7e0f6227ece63a214e8439035ffe730c14660a60222b05da2779a4ba321c"
+      },
+      "commit": "08d106d460d5bf1942e0c51d5c556056748c18ce"
+    }
+  },
+  "r2": {
+    "p1r": {
+      "changed": {
+        "tools/jetson/box2_occupancy_detector.py": "fcfeae089fc04903e0683ca4664b7cbd98c1ec99a530ad5757af8df09e84493a",
+        "tools/jetson/box2_occupancy_policy.py": "bdda8fa69311ec5ee91448949e6996071f18252fa63981861e05e0a6dcbb88db",
+        "tools/jetson/box2_stage_gate.py": "1498f0ccb7ac9d9ac88460969365e31ac6009f4061072238bd828ad06850fe03",
+        "tools/jetson/box2_stream.py": "00b2b16e1498ae8de2f7fb51e5f9e1b94a085ad2e4d703a64ada49e91ee4395d",
+        "tools/jetson/install_service.sh": "e0efa8142e97d740bceaf6522d8fc17f12c34974c5b4519539a95dac2c9bf1f0",
+        "tools/jetson/tests/test_r2_stage_gate.py": "e5ea7e0f6227ece63a214e8439035ffe730c14660a60222b05da2779a4ba321c"
+      },
+      "commit": "0c123e56df3d6d1909fd373356595a53b78b446f"
+    },
+    "prod": {
+      "changed": {
+        "tools/jetson/box2_occupancy_detector.py": "fcfeae089fc04903e0683ca4664b7cbd98c1ec99a530ad5757af8df09e84493a",
+        "tools/jetson/box2_occupancy_policy.py": "bdda8fa69311ec5ee91448949e6996071f18252fa63981861e05e0a6dcbb88db",
+        "tools/jetson/box2_stage_gate.py": "1498f0ccb7ac9d9ac88460969365e31ac6009f4061072238bd828ad06850fe03",
+        "tools/jetson/box2_stream.py": "fed5c3066d0446f4bd6592c1374cc64faa0d423cb1bbc0cfd9bbbf4efd3d79a0",
+        "tools/jetson/install_service.sh": "e0efa8142e97d740bceaf6522d8fc17f12c34974c5b4519539a95dac2c9bf1f0",
+        "tools/jetson/tests/test_r2_stage_gate.py": "e5ea7e0f6227ece63a214e8439035ffe730c14660a60222b05da2779a4ba321c"
+      },
+      "commit": "237aeee98f66b42d37ad91c36e6b0eb537c8d8ff"
+    }
+  }
+}
