@@ -103,3 +103,53 @@ class TvosSourceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MacBuildTests(unittest.TestCase):
+    """The Mac build procedure: the project needs no hand edits, signing stays local, the script fails closed."""
+
+    def test_project_takes_signing_from_an_ignored_local_file(self):
+        spec = (ROOT / "project.yml").read_text()
+        self.assertNotIn("PRODUCT_BUNDLE_IDENTIFIER", spec, "a bundle id in project.yml means editing it per Mac")
+        self.assertNotIn("DEVELOPMENT_TEAM", spec)
+        self.assertEqual(len(re.findall(r"(?m)^      (?:Debug|Release): Box2Stage/Local\.xcconfig$", spec)), 2)
+        self.assertRegex(spec, r"\n    scheme: \{\}\n", "xcodebuild -scheme needs the generated scheme")
+        ignore = (TVOS / ".gitignore").read_text().split()
+        for entry in ("Box2Stage/Box2Stage/Local.xcconfig", "Box2Stage/Box2Stage.xcodeproj/", "Box2Stage/build/"):
+            self.assertIn(entry, ignore)
+        example = (SRC / "Local.xcconfig.example").read_text()
+        for key in ("DEVELOPMENT_TEAM", "PRODUCT_BUNDLE_IDENTIFIER", "CODE_SIGN_STYLE"):
+            self.assertRegex(example, rf"(?m)^{key} = \S+$")
+
+    def run_script(self, *args):
+        import subprocess
+        return subprocess.run(["bash", str(ROOT / "mac_build.sh"), *args], capture_output=True, text=True,
+                              timeout=30)
+
+    def test_script_refuses_bad_arguments_before_anything_else(self):
+        for args in ((), ("project",), ("project", "abc", "com.me.app"), ("project", "ABCDE12345", "nodots"),
+                     ("project", "ABCDE12345", "org.example.box2stage"), ("all", "ABCDE12345", "com.yourname.x"),
+                     ("unknown",)):
+            r = self.run_script(*args)
+            self.assertEqual(r.returncode, 2, args)
+        self.assertFalse((SRC / "Local.xcconfig").exists(), "a refused run wrote the local file")
+
+    def test_script_needs_macos(self):
+        import platform
+        if platform.system() == "Darwin":           # pragma: no cover (CI and the Jetson are Linux)
+            return
+        r = self.run_script("project", "ABCDE12345", "com.someone.box2stage")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("needs macOS", r.stderr)
+        self.assertFalse((SRC / "Local.xcconfig").exists())
+
+    def test_script_is_strict_and_runbook_matches(self):
+        script = (ROOT / "mac_build.sh").read_text()
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn("CODE_SIGNING_ALLOWED=NO", script)
+        self.assertIn("generic/platform=tvOS Simulator", script)
+        self.assertIn("swift test --package-path", script)
+        runbook = (TVOS.parents[1] / "docs" / "runbooks" / "APPLE_TV_STAGE_SCREEN.md").read_text()
+        self.assertIn("./mac_build.sh all", runbook)
+        for n in range(1, 15):
+            self.assertIn(f"| E{n} |", runbook)

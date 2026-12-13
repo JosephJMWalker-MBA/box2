@@ -29,19 +29,20 @@ The views (`Box2StageApp.swift`, `SetupView.swift`) need SwiftUI and are checked
 - Pressing Play/Pause **twice within 2 seconds** opens setup. One press does nothing.
 
 ## Build and install (once, on a Mac)
-This needs a Mac with Xcode only to install the app. The Mac is not needed afterwards.
+Follow `docs/runbooks/APPLE_TV_STAGE_SCREEN.md`. In short, with Xcode 15 or later and XcodeGen
+(`brew install xcodegen`), in this folder:
 
-1. Install XcodeGen (`brew install xcodegen`), then in this folder run `xcodegen generate`. The project
-   uses the local package `../Box2StageCore`, so keep the `clients/tvos` folder together.
-2. Open `Box2Stage.xcodeproj`. In the target's Signing settings choose your team, and change the bundle
-   identifier from `org.example.box2stage` to one of yours.
-3. Pair the Apple TV with Xcode (Apple TV: Settings → Remotes and Devices → Remote App and Devices; Xcode:
-   Window → Devices and Simulators).
-4. Choose the Apple TV as the run destination and Run.
+```bash
+./mac_build.sh all ABCDE12345 com.yourname.box2stage
+```
+
+with your own Apple team ID and bundle identifier. It checks the tools, runs the protocol package's tests, writes
+`Box2Stage/Local.xcconfig` (git ignores it; `project.yml` is never edited), generates the Xcode project and
+compiles the app for the tvOS simulator, unsigned. Then pair the Apple TV with Xcode and Run (runbook part B).
 
 Signing: with a free Apple account the app stops opening after **7 days** and must be installed again. A paid
-developer account lasts a year, or the app can be distributed through TestFlight. Xcode may ask for an app icon
-set; any image will do for a private install.
+developer account lasts a year, or the app can be distributed through TestFlight. Xcode may warn that there is
+no app icon; for a private install that is fine.
 
 ## Set up the screen (pairing: no key to type)
 1. In the Control Center, open **Stage screens** and press **Open pairing for 10 minutes**.
@@ -67,5 +68,6 @@ Use a wired Ethernet connection for the Apple TV if you can. Over Wi-Fi a pictur
 the console's endpoint health shows each screen's delay.
 
 ## Acceptance (physical, not yet run)
-The software acknowledgement is not proof the picture was on the glass. A screen is accepted by the physical
-measurement in `docs/design/PERFORMER_DISPLAY_PROTOCOL.md`.
+The software acknowledgement is not proof the picture was on the glass. A screen is accepted by tests E1 to E14
+in `docs/runbooks/APPLE_TV_STAGE_SCREEN.md`, which include the delay measurement in
+`docs/design/PERFORMER_DISPLAY_PROTOCOL.md`.

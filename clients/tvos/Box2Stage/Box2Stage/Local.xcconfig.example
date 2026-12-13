@@ -1,0 +1,6 @@
+// Copy to Local.xcconfig in this folder (git ignores it), or let ../mac_build.sh write it.
+// DEVELOPMENT_TEAM: your 10-character Apple team ID (Xcode > Settings > Accounts, or developer.apple.com > Membership).
+// PRODUCT_BUNDLE_IDENTIFIER: any reverse-DNS name you own or make up for a private install, not org.example.
+DEVELOPMENT_TEAM = ABCDE12345
+PRODUCT_BUNDLE_IDENTIFIER = com.yourname.box2stage
+CODE_SIGN_STYLE = Automatic

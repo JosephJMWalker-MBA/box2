@@ -1,5 +1,6 @@
-# XcodeGen project for the Box2 stage screen (tvOS). Generate with: xcodegen generate
-# Change PRODUCT_BUNDLE_IDENTIFIER to one under your own Apple developer team before building.
+# XcodeGen project for the Box2 stage screen (tvOS). Build with ./mac_build.sh (docs/runbooks/APPLE_TV_STAGE_SCREEN.md).
+# Your Apple team and bundle identifier go in Box2Stage/Local.xcconfig, which mac_build.sh writes and git ignores,
+# so this file never needs editing and two Macs build the same project.
 name: Box2Stage
 options:
   deploymentTarget:
@@ -15,13 +16,18 @@ targets:
       - path: Box2Stage
         excludes:
           - Info.plist
+          - "*.xcconfig"
+          - "*.xcconfig.example"
     dependencies:
       - package: Box2StageCore
         product: Box2StageCore
+    configFiles:
+      Debug: Box2Stage/Local.xcconfig
+      Release: Box2Stage/Local.xcconfig
+    scheme: {}
     settings:
       base:
         INFOPLIST_FILE: Box2Stage/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: org.example.box2stage
         PRODUCT_NAME: Box2 Stage
         MARKETING_VERSION: "0.1"
         CURRENT_PROJECT_VERSION: "1"

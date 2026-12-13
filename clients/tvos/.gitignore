@@ -1,3 +1,6 @@
 .build/
 .swiftpm/
 Package.resolved
+Box2Stage/Box2Stage/Local.xcconfig
+Box2Stage/Box2Stage.xcodeproj/
+Box2Stage/build/
