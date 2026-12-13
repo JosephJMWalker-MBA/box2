@@ -345,6 +345,75 @@ def restore_legacy(ticker_path: Path, backup_dir: Path, home: Path) -> str:
 
 
 # ------------------------------------------------------------------------------------------------- CLI
+# ---------------------------------------------------------------------------------------- the proposal
+PROPOSAL = Path(__file__).resolve().parent / "content" / "ticker_proposal.json"
+PROPOSAL_FORMAT = "box2-ticker-proposal"
+
+
+@dataclass(frozen=True)
+class Proposed:
+    key: str
+    kind: str
+    text: str
+    basis: str
+    confirm: Tuple[str, ...]
+    every: Optional[int] = None
+
+
+def load_proposal(path: Path = PROPOSAL) -> Tuple[List[Proposed], Dict[str, str]]:
+    """The proposed lines (each checked by the ticker's own rules) and the deferred ones (key -> until)."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        raise TickerError("the proposal file is missing or not valid JSON") from None
+    if not isinstance(data, dict) or data.get("format") != PROPOSAL_FORMAT or data.get("version") != 1:
+        raise TickerError(f"not a {PROPOSAL_FORMAT} version 1 file")
+    lines, keys = [], set()
+    for raw in data.get("lines") or []:
+        key = str(raw.get("key", ""))
+        if not key or key in keys:
+            raise TickerError("proposal: every line has its own key")
+        keys.add(key)
+        kind = str(raw.get("kind", ""))
+        if kind not in ("evergreen", "sponsor"):
+            raise TickerError(f"proposal {key}: only evergreen and sponsor lines are proposed (no expiry to choose)")
+        confirm = tuple(str(c) for c in raw.get("confirm") or [])
+        lines.append(Proposed(key, kind, T.line(raw.get("text"), f"proposal {key}"), str(raw.get("basis", "")),
+                              confirm, int(raw["every"]) if kind == "sponsor" and raw.get("every") else None))
+    deferred = {str(d.get("key")): str(d.get("until", "")) for d in data.get("deferred") or []}
+    if keys & set(deferred):
+        raise TickerError("proposal: a key is both proposed and deferred")
+    return lines, deferred
+
+
+def adopt(store: TickerStore, keys: Sequence[str], path: Path = PROPOSAL,
+          now: Optional[float] = None) -> List[Tuple[str, str]]:
+    """Add the named proposed lines to the store (the owner's approval). A key already adopted is skipped.
+    Returns (key, outcome) pairs. A deferred or unknown key refuses the whole call."""
+    lines, deferred = load_proposal(path)
+    by_key = {p.key: p for p in lines}
+    for k in keys:
+        if k in deferred:
+            raise TickerError(f"{k} is deferred until {deferred[k]}: it is not proposed yet")
+        if k not in by_key:
+            raise TickerError(f"{k} is not a proposed line")
+    done = {str(r.get("proposal_key")) for r in store.load() if r.get("proposal_key")}
+    out = []
+    for k in dict.fromkeys(keys):
+        if k in done:
+            out.append((k, "already adopted"))
+            continue
+        p = by_key[k]
+        row = store.add_entry(p.kind, p.text, every=p.every, now=now, created_by="owner (proposal)")
+        rows = store.load()
+        for r in rows:
+            if str(r.get("id")) == str(row["id"]):
+                r["proposal_key"] = k
+        store._save(rows)
+        out.append((k, f"added as line {row['id']}"))
+    return out
+
+
 def _local_epoch(text: str, tz: ZoneInfo) -> float:
     try:
         return datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=tz).timestamp()
@@ -401,12 +470,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap_apply = sub.add_parser("apply", help="write the lines into the deployed ticker.json messages")
     ap_apply.add_argument("--ticker", default=str(box2 / "ticker.json"))
     ap_apply.add_argument("--dry-run", action="store_true")
+    pr = sub.add_parser("proposal", help="show the proposed evergreen lines (reads only)")
+    pr.add_argument("--file", default=str(PROPOSAL))
+    ad = sub.add_parser("adopt", help="add proposed lines by key: your approval of each line and its facts")
+    ad.add_argument("keys", nargs="+")
+    ad.add_argument("--file", default=str(PROPOSAL))
     rs = sub.add_parser("restore", help="put back the ticker.json messages from before the last apply")
     rs.add_argument("--ticker", default=str(box2 / "ticker.json"))
     args = ap.parse_args(argv)
     tz = ZoneInfo(args.timezone)
     now = time.time()
-    if args.cmd in KINDS + ("remove", "expire"):
+    if args.cmd in KINDS + ("remove", "expire", "adopt"):
         Path(args.store).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     store = TickerStore(Path(args.store))
     backups = home / "box2-programming" / "ticker-backups"
@@ -438,6 +512,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                   program_segments=args.segment, every=getattr(args, "every", None),
                                   consent_ref=getattr(args, "consent", ""), now=now)
             print(f"added {row['kind']} line {row['id']}: {row['text']}")
+            return 0
+        if args.cmd == "proposal":
+            lines, deferred = load_proposal(Path(args.file))
+            adopted = {str(r.get("proposal_key")) for r in store.load() if r.get("proposal_key")}
+            for p in lines:
+                mark = "adopted" if p.key in adopted else "proposed"
+                print(f"{p.key:<15} {p.kind:<9} {mark:<8} {p.text}")
+                for c in p.confirm:
+                    print(f"{'':<15} adopting confirms: {c}")
+            for k, until in deferred.items():
+                print(f"{k:<15} deferred  until {until}")
+            return 0
+        if args.cmd == "adopt":
+            for key, outcome in adopt(store, args.keys, Path(args.file), now):
+                print(f"{key}: {outcome}")
+            print("nothing is on air until you run: python3 -m tools.programming.ticker apply")
             return 0
         if args.cmd == "remove":
             print("removed" if store.remove(args.id) else "no such line")

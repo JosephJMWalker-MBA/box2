@@ -194,6 +194,50 @@ class TickerTests(unittest.TestCase):
             f.write(json.dumps({"state": "restarted"}) + "\n")
         self.assertTrue(K.apply_legacy(p, ["Box 2"], self.home / "b", self.home).changed)
 
+    # ------------------------------------------------------------------------------------ proposal
+    NOT_YET = ("NEWSROOM", "ROAST", "PICTURE THIS", "IMPROV", "BOOK", "SUBMIT", "TONIGHT", "WALK", "PARKING",
+               "ADDRESS", "FREE", "CLIP", "NOW ON STAGE")
+
+    def test_proposal_lines_follow_the_rules_and_advertise_nothing_unoperational(self):
+        lines, deferred = K.load_proposal()
+        self.assertGreaterEqual(len(lines), 8)
+        for p in lines:
+            self.assertIn(p.kind, ("evergreen", "sponsor"))
+            self.assertTrue(p.basis, p.key)
+            for word in self.NOT_YET:
+                self.assertNotIn(word, p.text.upper(), p.key)
+        self.assertIn("friday-lineup", deferred)
+        self.assertIn("booking", deferred)
+        show = next(p for p in lines if p.key == "show-nights")
+        self.assertTrue(any("show-start" in c for c in show.confirm))
+
+    def test_adopt_by_key_once_and_never_deferred(self):
+        out = K.adopt(self.store, ["tagline", "sponsor", "tagline"], now=NOW)
+        self.assertEqual([o[0] for o in out], ["tagline", "sponsor"])
+        rows = self.store.load()
+        self.assertEqual(sorted(r["proposal_key"] for r in rows), ["sponsor", "tagline"])
+        self.assertEqual(next(r for r in rows if r["kind"] == "sponsor")["every"], 5)
+        self.assertEqual(K.adopt(self.store, ["tagline"], now=NOW), [("tagline", "already adopted")])
+        for bad, msg in ((["booking"], "deferred"), (["nope"], "not a proposed line"),
+                         (["twitch", "booking"], "deferred")):
+            with self.assertRaises(K.TickerError) as cm:
+                K.adopt(self.store, bad, now=NOW)
+            self.assertIn(msg, str(cm.exception))
+        self.assertEqual(len(self.store.load()), 2)                   # a refused call adds nothing
+        self.assertIn("EVERYBODY STARTS SOMEWHERE. START HERE.", self.lines())
+
+    def test_proposal_file_is_checked(self):
+        bad = self.home / "bad.json"
+        data = json.loads(K.PROPOSAL.read_text())
+        data["lines"].append(dict(data["lines"][0], key="x", text="NOW ON STAGE: SOMEONE"))
+        bad.write_text(json.dumps(data))
+        with self.assertRaises(T.ContentError):
+            K.load_proposal(bad)
+        data["lines"][-1] = dict(data["lines"][0], key="y", kind="promo")
+        bad.write_text(json.dumps(data))
+        with self.assertRaises(K.TickerError):
+            K.load_proposal(bad)
+
     def test_cli_end_to_end(self):
         env = {"BOX2_HOME_DIR": str(self.home)}
         old = os.environ.copy()

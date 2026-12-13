@@ -1,0 +1,52 @@
+{
+ "format": "box2-ticker-proposal",
+ "version": 1,
+ "status": "PROPOSAL for owner approval. Nothing here is on air: a line reaches the ticker only after the owner adopts it by key and runs apply.",
+ "rules": [
+  "Only facts stated in the repository's canonical documents (README.md, AGENTS.md) or confirmed by the owner.",
+  "No programming that is not operational yet: no segment names, show times or booking until each is running.",
+  "No venue address, walk-in access, parking or contact details (AGENTS.md section 9 and 6).",
+  "Each line names what the owner confirms by adopting it."
+ ],
+ "lines": [
+  {"key": "identity", "kind": "evergreen", "text": "BOX 2 | CANTON REFINERY | ORIGINAL COMEDY",
+   "basis": "README.md: a Canton, Ohio comedy development stage and livestream; AGENTS.md: original comedy; Twitch channel cantonrefinery",
+   "confirm": ["'Box 2' and 'Canton Refinery' are the names to show together on air"]},
+  {"key": "tagline", "kind": "evergreen", "text": "EVERYBODY STARTS SOMEWHERE. START HERE.",
+   "basis": "README.md tagline", "confirm": []},
+  {"key": "tell-it-first", "kind": "evergreen", "text": "BOX 2: COME TELL IT HERE FIRST",
+   "basis": "README.md title", "confirm": []},
+  {"key": "twitch", "kind": "evergreen", "text": "WATCH LIVE AT TWITCH.TV/CANTONREFINERY",
+   "basis": "AGENTS.md section 7 and README.md: Twitch cantonrefinery", "confirm": []},
+  {"key": "sober-room", "kind": "evergreen", "text": "A SOBER, COMEDY-ONLY ROOM FOR ORIGINAL MATERIAL",
+   "basis": "AGENTS.md section 3", "confirm": []},
+  {"key": "respect", "kind": "evergreen", "text": "RESPECT EVERY PERFORMER. NO ATTACKING THE LAST COMIC TO GET A LAUGH.",
+   "basis": "AGENTS.md section 3", "confirm": []},
+  {"key": "your-material", "kind": "evergreen", "text": "YOUR JOKES STAY YOURS: PERFORMING HERE TRANSFERS NO RIGHTS",
+   "basis": "AGENTS.md section 4: performers own their original material; submitting is not an ownership transfer",
+   "confirm": ["this is Box 2's published policy and you want it on air"]},
+  {"key": "all-levels", "kind": "evergreen", "text": "FIRST-TIMERS TO TOURING COMICS: ORIGINAL COMEDY AT BOX 2",
+   "basis": "AGENTS.md section 3: beginners through working and touring performers",
+   "confirm": ["performers can get stage time now (the line implies it)"]},
+  {"key": "musical-comedy", "kind": "evergreen", "text": "MUSICAL COMEDY WELCOME WITH PORTABLE INSTRUMENTS",
+   "basis": "AGENTS.md section 3", "confirm": ["performers can get stage time now (the line implies it)"]},
+  {"key": "sponsor", "kind": "sponsor", "every": 5, "text": "BOX 2 IS BROUGHT TO YOU BY YURRMOM.COM",
+   "basis": "the deployed ticker already credits Yurrmom.com",
+   "confirm": ["Yurrmom.com is the sponsor and approves this wording"]},
+  {"key": "show-nights", "kind": "evergreen", "text": "LIVE MOST NIGHTS FROM 9 PM EASTERN (NOT TUESDAYS)",
+   "basis": "AGENTS.md section 8: Sun, Mon, Wed, Thu, Fri, Sat from 21:00; Tuesday reserved; one Wednesday and one Friday a month may be overridden",
+   "confirm": ["the room actually runs these nights now", "the broadcast actually starts at 9 PM on those nights (the show-start fix is still in qualification)"]}
+ ],
+ "deferred": [
+  {"key": "friday-lineup", "text": "FRIDAYS: YURRMOM NEWSROOM 9 PM, ROASTS 9:15, PICTURE THIS 9:45",
+   "until": "Friday programming runs as a confirmed weekly show; the program schedule can then generate this line itself"},
+  {"key": "booking", "text": "BOOK A 10-MINUTE SLOT AT BOX2.YURRMOM.COM",
+   "until": "the booking site is verified deployed (README.md: not verified deployed)"},
+  {"key": "writers", "text": "WRITERS: SUBMIT JOKES PRIVATELY AT BOX2.YURRMOM.COM",
+   "until": "private writer submissions are verified deployed"},
+  {"key": "improv-arena", "text": "IMPROV ARENA: SHOUT OUT A TOPIC",
+   "until": "Improv Arena runs on air"},
+  {"key": "clips", "text": "CLIPS ARE POSTED ONLY WITH THE PERFORMER'S CONSENT",
+   "until": "the clipping and consent workflow is operational"}
+ ]
+}
