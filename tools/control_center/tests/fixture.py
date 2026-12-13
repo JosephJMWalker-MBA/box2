@@ -9,14 +9,17 @@ such as ``box2_control``, which must not mix with any other copy in the test pro
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -27,7 +30,40 @@ MANIFESTS = {
     "ab97b31": REPO / "docs/hotfix/p1/expected-before-ab97b31.sha256",
     "c74ccbb": REPO / "docs/hotfix/issue14/expected-after-c74ccbb.sha256",
 }
+# Where a revision comes from when this checkout does not have it (a CI checkout has only the pushed branches).
+BUNDLES = {"c74ccbb": REPO / "docs/hotfix/issue14/issue14-hotfix.bundle"}
 PASSWORD = "control center test password"
+_GIT_DIRS: Dict[str, Path] = {}
+
+
+def _git_dir(rev: str) -> Path:
+    """A git directory that has ``rev``. The checkout's own, or a temporary one that borrows the checkout's objects
+    and fetches the shipped bundle: the checkout itself is never written."""
+    if rev in _GIT_DIRS:
+        return _GIT_DIRS[rev]
+    common = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=REPO,
+                                 check=True, capture_output=True, text=True).stdout.strip())
+    if subprocess.run(["git", "cat-file", "-e", f"{rev}^{{commit}}"], cwd=REPO, capture_output=True).returncode == 0:
+        _GIT_DIRS[rev] = common
+        return common
+    bundle = BUNDLES.get(rev)
+    if bundle is None or not bundle.is_file():
+        raise AssertionError(f"{rev} is not in this checkout and no bundle ships it")
+    holder = Path(tempfile.mkdtemp(prefix=f"cc-{rev}-"))
+    atexit.register(shutil.rmtree, holder, True)
+    tmp = holder / "git"
+    subprocess.run(["git", "init", "-q", "--bare", str(tmp)], check=True, capture_output=True)
+    (tmp / "objects/info/alternates").write_text(str(common / "objects") + "\n")
+    # No background maintenance: it could still be writing when the folder is removed.
+    subprocess.run(["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "--git-dir", str(tmp), "fetch", "-q",
+                    str(bundle), "refs/heads/*:refs/heads/*"], check=True, capture_output=True)
+    _GIT_DIRS[rev] = tmp
+    return tmp
+
+
+def git_show(rev: str, path: str) -> bytes:
+    return subprocess.run(["git", "--git-dir", str(_git_dir(rev)), "show", f"{rev}:{path}"], check=True,
+                          capture_output=True).stdout
 
 
 def _source(name: str) -> str:
@@ -43,16 +79,14 @@ def build_installed(rev: str, dest: Path) -> Path:
         digest, name = line.split(None, 1)
         if name.startswith("../"):
             continue                                       # the systemd unit lives outside the folder
-        data = subprocess.run(["git", "show", f"{rev}:{_source(name)}"], cwd=REPO, check=True,
-                              capture_output=True).stdout
+        data = git_show(rev, _source(name))
         if hashlib.sha256(data).hexdigest() != digest:
             raise AssertionError(f"{name} at {rev} does not match the install manifest")
         target = dest / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     for name, src in (("jokes.json", "tools/jetson/jokes.json"), ("ticker.json", "tools/jetson/ticker.json.example")):
-        (dest / name).write_bytes(subprocess.run(["git", "show", f"ab97b31:{src}"], cwd=REPO, check=True,
-                                                 capture_output=True).stdout)
+        (dest / name).write_bytes(git_show("ab97b31", src))
     (dest / "INSTALLED_FROM.txt").write_text(f"{rev} (test fixture)\n")
     sys.path.insert(0, str(REPO))
     try:
