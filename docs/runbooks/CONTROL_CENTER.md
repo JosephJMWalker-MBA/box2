@@ -320,3 +320,26 @@ python3 -m tools.programming.review bigjoke ~/box2-programming/exports/NIGHT-SES
 
 Decisions are stored in `~/box2-programming/review/` (mode 600). Rollback: revert the Control Center to the
 previous commit; keep or delete the review folder. The export and the captions are never changed.
+
+## 11. Audience (Programming → Audience; offline prototype, not installed)
+
+Reactions, topic suggestions, votes, time-extension requests and King of the Heckle. **Nothing is connected to
+any chat yet**, so on a show night this page stays empty; the page is marked *Awaiting integration*. Audience
+input can never change the mode, the recording, the microphone, the camera or the set's time. Rules and
+acceptance: `docs/design/AUDIENCE_PARTICIPATION.md`.
+
+1. **Participation tonight** switches it on for the night and chooses which features are on. It is off by default, and
+   input is dropped while the broadcast is in standby or private even when it is on.
+2. **Topic suggestions:** approve or reject each suggestion. Only approved topics reach Improv Arena, marked
+   as the audience's.
+3. **Audience vote:** a question with 2 to 4 options for 20 to 300 seconds. Closing it shows the result as advice; nothing
+   changes until you act.
+4. **King of the Heckle:** open a round with the performer's name and their opt-in reference. Approve heckles,
+   then choose **Show the performer** for each one you want on the performer's screen (recorded now; the screen itself waits
+   for integration). Closing the round counts the crowns sent in the 20 seconds after each heckle.
+5. **Tonight's reactions** shows real counts only. There is no laugh-track button yet: a laugh track may play only
+   with the broadcast's LAUGH TRACK label on screen, which waits for the renderer integration.
+
+To rehearse the queues without any chat, feed a file of chat lines to the simulator (see
+`tools/audience/README.md`). Files: `~/box2-programming/audience/` (mode 600). Rollback: switch participation off,
+or revert the Control Center to the previous commit; the folder can be kept or deleted.

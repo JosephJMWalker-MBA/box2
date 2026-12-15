@@ -60,6 +60,7 @@ from . import live as LV
 from . import preview as PV
 from . import quick as QK
 from . import uploads as U
+from . import audience_pages as AP
 from . import review_pages as RP
 from . import workspace_pages as WP
 from .director import DirectorBridge
@@ -85,7 +86,7 @@ SECURITY_HEADERS = (
 NAV: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
     ("On air", (("/", "Overview"), ("/broadcast", "Broadcast"), ("/camera", "Camera"), ("/audio", "Sound"))),
     ("Programming", (("/control", "Show control"), ("/workspace", "Production workspace"), ("/ticker", "Ticker"),
-                     ("/packages", "Media and packages"), ("/schedule", "Schedule"))),
+                     ("/packages", "Media and packages"), ("/schedule", "Schedule"), ("/audience", "Audience"))),
     ("After the show", (("/sessions", "Recordings"), ("/exports", "Material exports"), ("/review", "Material review"))),
     ("Venue", (("/screens", "Stage screens"), ("/system", "System"), ("/performance", "Performance"),
                ("/connected", "What's connected"))),
@@ -100,6 +101,8 @@ AREAS = (
                                            "templates and private rehearsal."),
     ("/packages", "Media and packages", "Upload, check and load this week's media."),
     ("/schedule", "Schedule", "The Friday format and the nightly show window."),
+    ("/audience", "Audience", "Reactions, topic suggestions, votes, extension requests and King of the Heckle: "
+                              "you approve everything."),
     ("/sessions", "Recordings", "Sessions, transcripts, highlights and exports."),
     ("/exports", "Material exports", "Clips and the night's material for later mining."),
     ("/review", "Material review", "Go through the night's suggested moments, keep the best, download them for "
@@ -293,6 +296,7 @@ class ControlCenter:
         self.started = clock()
         self.workspace = WP.Pages(self)
         self.review = RP.Pages(self)
+        self.audience_pages = AP.Pages(self)
 
     # ------------------------------------------------------------------------------------------ derived state
     def _after_snapshot(self, snap: Dict[str, Any]) -> None:
@@ -525,6 +529,8 @@ class ControlCenter:
             return self.workspace.get(req, ws)
         if path in RP.GET_PATHS:
             return self.review.get(req, ws)
+        if path in AP.GET_PATHS:
+            return self.audience_pages.get(req, ws)
         if path in PROG_GET:
             kreq = K.Request("GET", path, {k: v[0] for k, v in req.query.items() if v}, req.headers, b"", req.client)
             return convert(self.prog.get(kreq, ws))
@@ -542,6 +548,8 @@ class ControlCenter:
             return self.workspace.post(req, ws, form)
         if path in RP.POST_PATHS:
             return self.review.post(req, ws, form)
+        if path in AP.POST_PATHS:
+            return self.audience_pages.post(req, ws, form)
         if self.director.has_route("POST", path):
             resp = convert(self.director.post(ws, token, path, req.headers, req.body, req.client, form))
             self.audit("control_center_console", action=path[:80], status=resp.status, client=req.client)

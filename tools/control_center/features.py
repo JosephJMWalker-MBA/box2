@@ -95,7 +95,8 @@ def catalog(*, has: Callable[[str], bool], ticker: Feature, screens_up: Optional
                 "Offline candidate; needs P1 acceptance, a camera-position decision and a floor measurement."),
         Feature("Stage lighting and overtime enforcement", "/camera", WAITING,
                 "Offline candidate with fake hardware (Issue #11, Dec 7 direction); no light or alarm is switched."),
-        Feature("Audience participation", "/control", WAITING, "Offline prototype; no chat or website connection."),
+        Feature("Audience participation (reactions, topics, votes, extensions, King of the Heckle)", "/audience",
+                WAITING, "Offline prototype; no chat or website connection. Moderation is saved on this Jetson."),
         Feature("Camera presets and manual moves", "/camera", UNAVAILABLE, "Waits for Issue #11."),
         Feature("Bookings", "/schedule", UNAVAILABLE, "Kept by the website; not connected to the Jetson."),
     ]

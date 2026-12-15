@@ -28,6 +28,7 @@ SUITES = (
     ("tools/occupancy_integration/tests", "."),
     ("tools/control_center/tests", "."),
     ("tools/stage_events/tests", "."),
+    ("tools/audience/tests", "."),
     ("tools/integration/tests", "."),
 )
 ALLOWED_SKIPS: dict[str, str] = {
