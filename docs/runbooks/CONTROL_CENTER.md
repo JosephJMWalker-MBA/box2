@@ -343,3 +343,32 @@ acceptance: `docs/design/AUDIENCE_PARTICIPATION.md`.
 To rehearse the queues without any chat, feed a file of chat lines to the simulator (see
 `tools/audience/README.md`). Files: `~/box2-programming/audience/` (mode 600). Rollback: switch participation off,
 or revert the Control Center to the previous commit; the folder can be kept or deleted.
+
+## 12. Maintenance (Venue → Maintenance; candidate, not installed)
+
+Closing Box 2 for repairs or a break. Design, acceptance and rollback: `docs/design/MAINTENANCE_AND_HAZARDS.md`.
+
+1. **Plan maintenance:** the start, the end and a private reason. The page lists the show nights it closes. No
+   program is announced, armed or run on them. **Until you begin it, the nightly schedule still goes live at its
+   time.**
+2. **Close the same nights on the booking site:** use **Download the closed nights for the booking site**, then
+   close each night with the site's own night override. Nothing is sent automatically. The site won't close a
+   night that still has bookings, so cancel and tell those performers first.
+3. **Begin maintenance: safe hold** when the work starts. This is production's own `show-hold`: the private house
+   card, no room camera or microphone. The overview reminds you from 12 hours before the start.
+4. **Return to the schedule** when the work is done. Tick the three room checks. During show hours the page also
+   asks you to confirm going public now. It never returns by itself: past the plan's end, the overview keeps
+   reminding you.
+5. **Cancel** a plan you no longer need. Cancelling a plan that is holding keeps the safe hold.
+
+Read-only check from a terminal:
+
+```bash
+cd ~/box2-programming-src && python3 -m tools.maintenance status
+```
+
+Files: `~/box2-programming/maintenance/` (mode 600). Rollback: revert the Control Center to the previous commit; a
+safe hold that is still on is production's PRIVATE mode, and **Auto** leaves it as before.
+
+Two hazard remedies are prepared for the same afternoon slot (H1 and H2/H4); see `tools/hazards/README.md`. They
+change nothing until you run them, and H1–H4 stay unresolved until you do.

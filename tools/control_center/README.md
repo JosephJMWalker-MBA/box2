@@ -18,6 +18,7 @@ installed `box2-stream` commands with fixed argument lists. Not installed anywhe
 | `workspace_pages.py` | the workspace pages and its one-file uploads (extension only, never a file name) |
 | `review_pages.py` | after the show: suggested moments with their reasons, the owner's decisions, the Big Joke download (`tools/programming/review.py` holds the rules) |
 | `audience_pages.py` | the owner's participation switch, the host's topic and heckle queues, votes and King of the Heckle rounds (`tools/audience/participation.py` holds the rules; offline prototype) |
+| `maintenance_pages.py` | maintenance plans, the safe hold through production's own `show-hold`, the room checks before returning to the schedule, and the closed nights for the booking site (`tools/maintenance/plans.py` holds the rules) |
 | `preview.py` | broadcast preview from the encoder's own clip ring (still and short clip; no second encoder) |
 | `changes.py` | requested versus observed: each change and what the broadcast then reported |
 | `quick.py` | the owner's choice of one-press controls for the Overview, from a fixed list |

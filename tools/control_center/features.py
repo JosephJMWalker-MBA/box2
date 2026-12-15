@@ -97,6 +97,11 @@ def catalog(*, has: Callable[[str], bool], ticker: Feature, screens_up: Optional
                 "Offline candidate with fake hardware (Issue #11, Dec 7 direction); no light or alarm is switched."),
         Feature("Audience participation (reactions, topics, votes, extensions, King of the Heckle)", "/audience",
                 WAITING, "Offline prototype; no chat or website connection. Moderation is saved on this Jetson."),
+        Feature("Maintenance (closures, safe hold, closed nights, return to the schedule)", "/maintenance",
+                LIVE if show_card else UNAVAILABLE,
+                "Begin and return use the broadcast's own safe hold and nightly schedule; closed nights stop the "
+                "program schedule and are a download for the booking site." if show_card else
+                "The installed version has no safe hold (show controls), so maintenance cannot begin."),
         Feature("Camera presets and manual moves", "/camera", UNAVAILABLE, "Waits for Issue #11."),
         Feature("Bookings", "/schedule", UNAVAILABLE, "Kept by the website; not connected to the Jetson."),
     ]

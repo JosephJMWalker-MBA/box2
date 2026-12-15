@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -164,13 +164,24 @@ class ProgramSchedule:
 
     @classmethod
     def load(cls, path: Path, show: Any = None) -> "ProgramSchedule":
+        """The schedule file, with the nights an owner maintenance plan closes (``maintenance/closed_nights.json``
+        beside it) treated as cancelled. A closed-nights file that cannot be trusted stops the schedule (no
+        program is announced or armed) rather than being ignored."""
         try:
             data = json.loads(Path(path).read_text())
         except OSError as exc:
             raise ScheduleError(f"{path}: cannot be read ({exc.strerror or exc})") from None
         except ValueError:
             raise ScheduleError(f"{path}: not valid JSON") from None
-        return cls.from_dict(data, show)
+        sched = cls.from_dict(data, show)
+        from tools.maintenance.plans import read_closed_nights
+        try:
+            closed = read_closed_nights(Path(path).parent)
+        except ValueError as exc:
+            raise ScheduleError(str(exc)) from None
+        if closed:
+            sched = replace(sched, cancelled=sched.cancelled | closed)
+        return sched
 
     def _check_overlaps(self) -> None:
         # Two blocks of the same night may not overlap. Checked on a sample week plus every ad hoc night.

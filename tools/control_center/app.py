@@ -61,6 +61,7 @@ from . import preview as PV
 from . import quick as QK
 from . import uploads as U
 from . import audience_pages as AP
+from . import maintenance_pages as MP
 from . import review_pages as RP
 from . import workspace_pages as WP
 from .director import DirectorBridge
@@ -88,8 +89,8 @@ NAV: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
     ("Programming", (("/control", "Show control"), ("/workspace", "Production workspace"), ("/ticker", "Ticker"),
                      ("/packages", "Media and packages"), ("/schedule", "Schedule"), ("/audience", "Audience"))),
     ("After the show", (("/sessions", "Recordings"), ("/exports", "Material exports"), ("/review", "Material review"))),
-    ("Venue", (("/screens", "Stage screens"), ("/system", "System"), ("/performance", "Performance"),
-               ("/connected", "What's connected"))),
+    ("Venue", (("/screens", "Stage screens"), ("/maintenance", "Maintenance"), ("/system", "System"),
+               ("/performance", "Performance"), ("/connected", "What's connected"))),
 )
 AREAS = (
     ("/broadcast", "Broadcast", "Standby, private room, nightly schedule, going public, rehearsals, recording."),
@@ -108,6 +109,8 @@ AREAS = (
     ("/review", "Material review", "Go through the night's suggested moments, keep the best, download them for "
                                   "Big Joke."),
     ("/screens", "Stage screens", "Pair the Apple TV and other stage screens; their health."),
+    ("/maintenance", "Maintenance", "Plan a closure, put the broadcast in the safe hold, give the closed nights to the "
+                                    "booking site, return to the schedule."),
     ("/system", "System", "Installed version, stream health, the Jetson's load and recent activity."),
     ("/performance", "Performance", "The Jetson's load and the broadcast's frame rate over the last day; "
                                     "the diagnostic report."),
@@ -297,6 +300,7 @@ class ControlCenter:
         self.workspace = WP.Pages(self)
         self.review = RP.Pages(self)
         self.audience_pages = AP.Pages(self)
+        self.maintenance = MP.Pages(self)
 
     # ------------------------------------------------------------------------------------------ derived state
     def _after_snapshot(self, snap: Dict[str, Any]) -> None:
@@ -531,6 +535,8 @@ class ControlCenter:
             return self.review.get(req, ws)
         if path in AP.GET_PATHS:
             return self.audience_pages.get(req, ws)
+        if path in MP.GET_PATHS:
+            return self.maintenance.get(req, ws)
         if path in PROG_GET:
             kreq = K.Request("GET", path, {k: v[0] for k, v in req.query.items() if v}, req.headers, b"", req.client)
             return convert(self.prog.get(kreq, ws))
@@ -550,6 +556,8 @@ class ControlCenter:
             return self.review.post(req, ws, form)
         if path in AP.POST_PATHS:
             return self.audience_pages.post(req, ws, form)
+        if path in MP.POST_PATHS:
+            return self.maintenance.post(req, ws, form)
         if self.director.has_route("POST", path):
             resp = convert(self.director.post(ws, token, path, req.headers, req.body, req.client, form))
             self.audit("control_center_console", action=path[:80], status=resp.status, client=req.client)
@@ -727,7 +735,7 @@ class ControlCenter:
                  "<a href='/broadcast'>Broadcast</a>, with their confirmations. "
                  "<a href='/quick'>Choose these buttons</a>.</p></section>")
         areas = "".join(f"<li><a href='{p}'>{esc(t)}</a><span class='muted'>{esc(d)}</span></li>" for p, t, d in AREAS)
-        body = (status + f"<div class='tiles'>{tiles}</div>"
+        body = (status + self.maintenance.notice() + f"<div class='tiles'>{tiles}</div>"
                 + "<div class='two'>" + self.preview_card() + quick + "</div>"
                 + self.changes_card(snap.get("changes") or [])
                 + f"<section class='card'><h2>Everything else</h2><ul class='areas'>{areas}</ul></section>")
