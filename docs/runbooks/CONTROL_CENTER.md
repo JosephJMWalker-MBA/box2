@@ -240,6 +240,8 @@ python3 -m tools.control_center service-install
 It prints the five steps that install or update the Control Center's own user service, then runs them only if
 you type `yes`. It never touches `box2-stream`.
 
+**Install and acceptance on the Jetson, step by step:** `docs/runbooks/CONTROL_CENTER_PHASE3_ACCEPTANCE.md` (broadcast checked before and after, evidence preserved first).
+
 **Updating to this branch (outside 20:30–02:30):** the new service file and the new code go together, because the
 service now tells systemd when it is ready. Update the checkout, then run `service-install`; its last step
 restarts only the Control Center:
