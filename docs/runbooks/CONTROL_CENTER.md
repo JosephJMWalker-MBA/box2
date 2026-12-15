@@ -245,8 +245,10 @@ service now tells systemd when it is ready. Update the checkout, then run `servi
 restarts only the Control Center:
 
 ```bash
-git -C ~/box2-programming-src fetch origin claude/studio-phase3 && git -C ~/box2-programming-src checkout claude/studio-phase3 && git -C ~/box2-programming-src pull --ff-only
+git -C ~/box2-programming-src remote set-branches --add origin claude/studio-phase3 && git -C ~/box2-programming-src fetch origin && git -C ~/box2-programming-src checkout claude/studio-phase3 && git -C ~/box2-programming-src pull --ff-only
 ```
+
+The checkout was cloned with `--single-branch`, so the first part adds this branch to what it fetches; without it `checkout` cannot find the branch and nothing changes. Later updates need only `git -C ~/box2-programming-src pull --ff-only`.
 
 ```bash
 cd ~/box2-programming-src && python3 -m tools.control_center service-install
