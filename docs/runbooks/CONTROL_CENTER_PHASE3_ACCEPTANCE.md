@@ -145,12 +145,15 @@ Phase III only adds new files under `~/box2-programming/`, and the earlier versi
 
 ## Results
 
+Observed by the owner on the Jetson and pasted into the session. CP3 ran about 29 hours after CP2, not the same
+afternoon; the broadcast's process id and start time are the same, so it didn't restart at any point in between.
+
 | Check | Observed on the Jetson | Result |
 |---|---|---|
-| CP0 baseline | | |
-| CP1 Dec 13 capture (caption entries found) | | |
-| CP2 install, doctor | | |
-| CP3 broadcast unchanged | | |
+| CP0 baseline | Tue Dec 15, 3:14 PM: clock synced; broadcast active and running, 0 restarts, running since Sun Dec 13 11:44 AM (the show-start install); installed from `c74ccbb`; files ALL OK; `SHOW: READY`. The Control Center wasn't running as a service | PASS |
+| CP1 Dec 13 capture (caption entries found) | Tue Dec 15, 3:15 PM: `~/box2-p1-evidence-20261215T201518Z/` and its `.tar.gz` written; 361 caption lines in the window (text only in `private/`). Whether Monday's show trimmed the start of the night is not checked yet (first and last caption times) | PASS (captured) |
+| CP2 install, doctor | Checkout `claude/studio-phase3` at `1fea955` (`8a36c0f` after it changes only this runbook); service installed, enabled and active since Tue Dec 15 3:20:42 PM. `doctor` on Wed Dec 16, 8:32 PM: all 8 lines PASS | PASS |
+| CP3 broadcast unchanged | Wed Dec 16, 8:32 PM: `BROADCAST UNCHANGED` (same process, 0 restarts, same start time, `c74ccbb`, files ALL OK); `SHOW: READY`. Automatic starts verified at 9:00 PM on Dec 13, 14 and 15 (latency 0.0 s); Dec 15 was the first show after the install. The Control Center has 0 restarts since its install | PASS |
 | U1–U3 | | |
 | P1–P3 | | |
 | W1–W7 | | |
