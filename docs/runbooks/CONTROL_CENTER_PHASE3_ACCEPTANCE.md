@@ -51,8 +51,9 @@ It writes `~/box2-p1-evidence-<UTC>/`:
 * **`private/`:** mode 700, never packed. It holds the caption lines and any saved clips or session media from that
   night.
 
-**PASS:** the command ends without an error, and `summary.md` reports the window. Note `caption_lines_in_window` (the number of
-caption entries it found). Zero means the captions were already trimmed, which is a finding, not a failure.
+**PASS:** the command ends without an error, and `summary.md` reports the window. Read the caption count with
+`grep -h "Caption lines in the window" ~/box2-p1-evidence-*/shareable/summary.md` (in `facts.json` it is
+`caption_lines_in_window`). Zero means the captions were already trimmed, which is a finding, not a failure.
 
 **Off the Jetson, today:**
 
@@ -82,14 +83,25 @@ PASS.
 
 ## CP3: the broadcast after (read-only)
 
-Run CP0's command again with `~/cc-phase3-after.txt` in place of `~/cc-phase3-before.txt`. Then compare:
+Run CP0's command again, writing `~/cc-phase3-after.txt`:
 
 ```bash
-diff <(grep -E '^(stream |installed|c74ccbb files|SHOW:|  window:|  at the start:)' ~/cc-phase3-before.txt) <(grep -E '^(stream |installed|c74ccbb files|SHOW:|  window:|  at the start:)' ~/cc-phase3-after.txt) && echo "BROADCAST UNCHANGED"
+{ TZ=America/New_York date '+time %F %T %Z'; echo "clock synced: $(timedatectl show -p NTPSynchronized --value)"; systemctl --user show box2-stream.service -p ActiveState -p SubState -p MainPID -p NRestarts -p ActiveEnterTimestamp | sed 's/^/stream /'; echo "installed: $(head -1 ~/box2-stream/INSTALLED_FROM.txt)"; (cd ~/box2-stream && sha256sum -c --quiet ~/box2-p1/docs/hotfix/issue14/expected-after-c74ccbb.sha256 && echo "c74ccbb files: ALL OK" || echo "c74ccbb files: MISMATCH (stop)"); box2-stream show status; echo "cc checkout: $(git -C ~/box2-programming-src rev-parse --abbrev-ref HEAD) $(git -C ~/box2-programming-src rev-parse --short HEAD)"; systemctl --user show box2-control-center.service -p ActiveState -p MainPID | sed 's/^/cc /'; } 2>&1 | tee ~/cc-phase3-after.txt
 ```
 
-**PASS:** `BROADCAST UNCHANGED`. That means the same process, the same restart count, the same start time, the same
-files and the same show verdict. Any difference means stop, and send both files.
+Then compare what must not change. The show window and verdict are left out because they change with the date
+and the time of day:
+
+```bash
+diff <(grep -E '^(stream |installed|c74ccbb files)' ~/cc-phase3-before.txt) <(grep -E '^(stream |installed|c74ccbb files)' ~/cc-phase3-after.txt) && echo "BROADCAST UNCHANGED"
+```
+
+**PASS:** `BROADCAST UNCHANGED`, which means the same process, the same restart count, the same start time and
+the same files. Separately, `SHOW: READY`, or `SHOW: LIVE` during a show.
+
+If CP3 runs later than the same afternoon, a difference may come from something else (for example the
+watchdog). Then check when the process started: `systemctl --user show box2-stream.service -p
+ActiveEnterTimestamp` against the Control Center install time. Send both files before drawing a conclusion.
 
 ## CP4: acceptance in the office browser (observed)
 
