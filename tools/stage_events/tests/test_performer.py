@@ -1,0 +1,372 @@
+"""End-to-end decision tests with the actual booking, kernel, floor and Director code."""
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import unittest
+
+from stage_director.core import BookingSnapshot
+from tools.jetson.box2_authority import (AuthorityPolicy, AuthorityState, ShowSchedule,
+                                         authorities_for, resolve_mode)
+from tools.jetson.box2_stage import Entry
+from tools.stage_events.performer import Evidence, Event, Journal, PerformerSessions
+from tools.stage_occupancy.policy import FloorCalibration, Observation, PersonBox
+
+from .framing_replay import replay
+
+UTC = timezone.utc
+EPOCH = datetime(2026, 12, 21, 4, 58, tzinfo=UTC)  # Sunday, 23:58 Eastern
+FLOOR = FloorCalibration("floor", ((.1, .6), (.9, .6), (.9, .96), (.1, .96)))
+BODY = PersonBox(.4, .2, .2, .65)
+TURNED = PersonBox(.4, .5, .2, .35)
+OUTSIDE = PersonBox(.4, .1, .2, .3)
+
+
+def kernel(utc=EPOCH, **state):
+    schedule = ShowSchedule()
+    policy = AuthorityPolicy(local_recording=False, public_session_capture=False,
+                             session_transcription=False)
+    mode = resolve_mode({"desired": "on", **state}, utc, schedule, policy)
+    return AuthorityState(mode, authorities_for(mode.mode, policy), policy, schedule)
+
+
+def assignment(epoch=EPOCH, ref="A", length=600):
+    b = BookingSnapshot(ref, 1, epoch, epoch + timedelta(seconds=length),
+                        epoch - timedelta(seconds=10), epoch + timedelta(seconds=900),
+                        60, "public", True, True, True, True)
+    return Evidence(b, Entry(ref, allotted_s=60, state="checked_in", source="booking"),
+                    kernel(epoch), 0, authenticated=True, assigned_by="host", conflict_free=True,
+                    hold_clear=True, verified_mic=True, local_listening=True, successor_waiting=False)
+
+
+def intro(t=1, seq=1, **kwargs):
+    return replace(Event("introduction", "A", 1, seq, t, "local_phrase", authenticated=True,
+                         alias_match=True, confident=True), **kwargs)
+
+
+def host(kind, t=1, seq=2, **kwargs):
+    return replace(Event(kind, "A", 1, seq, t, "host", authenticated=True), **kwargs)
+
+
+class Venue:
+    def __init__(self, epoch=EPOCH, *, enabled=True, length=600):
+        self.epoch = epoch
+        self.journal = Journal()
+        self.session = PerformerSessions(epoch, (FLOOR,), self.journal, enabled=enabled)
+        self.e = assignment(epoch, length=length)
+
+    def tick(self, t, event=None, people=(BODY,), **changes):
+        evidence = replace(self.e, sampled_at=t, **changes)
+        return self.session.step(t, evidence, Observation(t, "floor", people), event)
+
+    def start(self, event=None):
+        self.tick(0)
+        self.tick(.5)
+        return self.tick(1, event or intro())
+
+    def run(self, start, end):
+        for t in range(start, end + 1):
+            result = self.tick(t)
+        return result
+
+
+class StartTests(unittest.TestCase):
+    def test_no_opt_in_no_start_no_cues(self):
+        for flag in (False, 1, "yes"):
+            v = Venue()
+            v.session = PerformerSessions(EPOCH, (FLOOR,), v.journal, enabled=flag)
+            self.assertEqual(v.start().phase, "disabled")
+            self.assertEqual(v.session.recorder.events, [])
+
+    def test_entry_is_ready_only_and_repeated_phrase_cannot_reset_elapsed(self):
+        v = Venue()
+        self.assertEqual(v.tick(0).phase, "eligible")
+        ready = v.tick(.5)
+        self.assertEqual(ready.phase, "ready")
+        self.assertFalse(ready.mic or ready.captions or ready.started)
+        self.assertEqual(v.session.recorder.events, [])
+        start = v.tick(1, intro())
+        self.assertTrue(start.started and start.mic and start.captions)
+        for t, event in enumerate((intro(), intro(3, 2), host("manual", 4, 3)), 2):
+            result = v.tick(t, event)
+            self.assertEqual(result.elapsed_s, t - 1)
+            self.assertFalse(result.started)
+        self.assertEqual(v.session.recorder.names(), ["light_on", "go"])
+
+    def test_untrusted_premature_wrong_slot_low_confidence_and_replay(self):
+        for event in (intro(ref="B"), intro(revision=2), intro(t=0), intro(t=-1),
+                      intro(t=2), intro(t=float("nan")), intro(seq=True), intro(origin="chat"),
+                      intro(kind="transcript"), intro(kind="manual"), intro(authenticated=False),
+                      intro(confident=False), intro(alias_match=False), intro(alias_match=1),
+                      host("manual", origin="audience"), host("manual", authenticated=False)):
+            with self.subTest(event=event):
+                v = Venue()
+                self.assertEqual(v.start(event).phase, "ready")
+                self.assertEqual(v.session.recorder.events, [])
+        v = Venue()
+        v.tick(0, intro(t=0))
+        v.tick(.5)
+        self.assertFalse(v.tick(1, intro()).started)
+        self.assertTrue(v.tick(1.5, intro(1.5, 2)).started)
+
+    def test_cancel_before_start_and_overlapping_queue_are_terminal(self):
+        v = Venue()
+        v.tick(0)
+        self.assertEqual(v.tick(.5, host("cancel", .5)).phase, "ended")
+        v.e = assignment(ref="B")
+        v.tick(1)
+        self.assertFalse(v.tick(2, intro(2, 3, ref="B")).started)
+        self.assertEqual(v.session.recorder.events, [])
+
+    def test_explicit_walkup_and_bounded_retry_manual_fallback(self):
+        v = Venue()
+        v.e = replace(v.e, entry=replace(v.e.entry, source="walkup"))
+        v.tick(0)
+        v.tick(.5)
+        for t in (1, 2, 3):
+            self.assertFalse(v.tick(t, intro(t, t, confident=False)).mic)
+        self.assertFalse(v.tick(4, intro(4, 4)).mic)
+        self.assertTrue(v.tick(5, host("manual", 5, 5)).started)
+        self.assertEqual(v.session.recorder.names().count("go"), 1)
+        v = Venue()
+        v.e = replace(v.e, entry=replace(v.e.entry, source="walkup"), assigned_by="")
+        self.assertFalse(v.start(host("manual")).mic)
+
+    def test_separate_listening_and_caption_permissions(self):
+        v = Venue()
+        v.e = replace(v.e, local_listening=False)
+        self.assertFalse(v.start().mic)
+        # An event captured before separate permission cannot be replayed after it.
+        self.assertFalse(v.tick(1.5, intro(1.25, 2), local_listening=True).started)
+        self.assertTrue(v.tick(2, host("manual", 2, 3)).mic)
+        v = Venue()
+        k = kernel()
+        v.e = replace(v.e, kernel=replace(k, authorities=replace(k.authorities, asr=False)))
+        self.assertFalse(v.start().mic)
+        out = v.tick(2, host("manual", 2))
+        self.assertTrue(out.mic)
+        self.assertFalse(out.captions)
+        self.assertFalse(any("record" in n for n in v.session.recorder.names()))
+        self.assertFalse(k.authorities.local_recording or k.authorities.session_capture)
+
+    def test_ineligible_bookings_never_arm(self):
+        for change in ({"slot_start_utc": EPOCH + timedelta(seconds=5)},
+                       {"expires_at_utc": EPOCH}, {"issued_at_utc": EPOCH + timedelta(seconds=4)},
+                       {"checked_in": False}, {"live_consent": 1}, {"tracking_consent": False},
+                       {"privacy_class": "private"}, {"capture_verified": False}):
+            with self.subTest(change=change):
+                v = Venue()
+                v.e = replace(v.e, booking=replace(v.e.booking, **change))
+                self.assertEqual(v.start(host("manual")).phase, "ended")
+                self.assertEqual(v.session.recorder.events, [])
+        for field in ({"state": "waiting"}, {"state": "removed"}, {"ref": "B"}, {"allotted_s": 90}):
+            v = Venue()
+            v.e = replace(v.e, entry=replace(v.e.entry, **field))
+            self.assertFalse(v.start().started)
+
+
+class SafetyTests(unittest.TestCase):
+    def assertClosed(self, result, v):
+        self.assertEqual((result.phase, result.cue), ("ended", "clear"))
+        self.assertFalse(result.mic or result.captions or result.started)
+        self.assertEqual(v.session.recorder.names(), ["light_on", "go", "light_off"])
+
+    def test_replay_with_independent_floor_survives_face_loss_and_pauses(self):
+        v = Venue()
+        rows = list(replay(background=16, shirt=21))
+        self.assertTrue(any(r["gated"] and r["floor"] == "occupied" for r in rows))
+        for row in rows:
+            t = row["t"]
+            people = () if t < 23.85 else (TURNED if t >= 37.5 else BODY,)
+            out = v.tick(t, intro(t) if t == 24.5 else None, people)
+            if t < 24.5:
+                self.assertFalse(out.mic)
+            else:
+                self.assertTrue(out.mic and out.captions, row)
+                self.assertEqual(out.elapsed_s, t - 24.5)
+        self.assertEqual(v.session.recorder.names(), ["light_on", "go"])
+
+    def test_actual_exit_debounces_timer_but_blocks_mic_immediately(self):
+        for people, delay in (((), 2), ((OUTSIDE,), .5)):
+            v = Venue()
+            v.start()
+            self.assertFalse(v.tick(1.5, people=people).mic)
+            for i in range(1, int(delay * 2) + 1):
+                out = v.tick(1.5 + i / 2, people=people)
+            self.assertClosed(out, v)
+            self.assertFalse(v.tick(4, intro(4, 2)).started)
+
+    def test_missing_stale_unmeasured_or_ambiguous_body_never_latches(self):
+        for obs in (None, Observation(2, "unknown", (BODY,)), Observation(2, "floor", (), True),
+                    Observation(.9, "floor", (BODY,)), Observation(2.1, "floor", (BODY,)),
+                    Observation(2, "floor", (BODY, BODY)),
+                    Observation(2, "floor", (replace(BODY, confidence=float("nan")),)),
+                    Observation(2, "floor", (replace(BODY, h=-1),))):
+            v = Venue()
+            v.start()
+            self.assertClosed(v.session.step(2, replace(v.e, sampled_at=2), obs), v)
+        v = Venue()
+        v.start()
+        self.assertClosed(v.tick(2.01), v)  # a fresh frame cannot cover a missing interval
+
+    def test_kernel_source_or_consent_loss_preempts_actions(self):
+        k, e = kernel(), assignment()
+        changes = [{"authenticated": False}, {"verified_mic": False}, {"verified_mic": "yes"},
+                   {"conflict_free": False}, {"hold_clear": None}, {"assigned_by": "chat"},
+                   {"entry": replace(e.entry, state="removed")}, {"kernel": None},
+                   {"kernel": kernel(private=True)}, {"kernel": kernel(desired="off")},
+                   {"kernel": kernel(view="privacy")}, {"kernel": kernel(view="rehearse")},
+                   {"kernel": replace(k, decision=replace(k.decision, mode="unknown"))},
+                   {"kernel": replace(k, decision=replace(k.decision, authorization="unknown"))},
+                   {"kernel": replace(k, policy=replace(k.policy, nightly_live_stage=False))},
+                   {"kernel": replace(k, authorities=replace(k.authorities, room_audio=None))},
+                   {"kernel": replace(k, authorities=replace(k.authorities, broadcast_output=False))},
+                   {"kernel": replace(k, decision=replace(k.decision, window=None))}]
+        for field in ("live_consent", "capture_verified", "tracking_consent", "checked_in"):
+            changes.append({"booking": replace(e.booking, revision=2, **{field: False})})
+        for change in changes:
+            with self.subTest(change=change):
+                v = Venue()
+                v.start()
+                self.assertClosed(v.tick(2, host("extend", 2, extra_s=60), **change), v)
+                self.assertFalse(v.tick(3, intro(3, 3)).mic)
+
+    def test_expiry_missing_evidence_and_clock_regression(self):
+        for sample in (None, assignment(), replace(assignment(), sampled_at=5),
+                       replace(assignment(), sampled_at=float("nan"))):
+            v = Venue()
+            v.start()
+            self.assertClosed(v.session.step(2, sample, Observation(2, "floor", (BODY,))), v)
+        for t in (0, float("nan"), float("inf")):
+            v = Venue()
+            v.start()
+            self.assertClosed(v.tick(t), v)
+        v = Venue()
+        v.e = replace(v.e, booking=replace(v.e.booking, expires_at_utc=EPOCH + timedelta(seconds=2)))
+        v.start()
+        self.assertClosed(v.tick(2), v)
+
+    def test_stop_cancel_and_kill_clear_cues_and_block_replay(self):
+        for kind in ("stop", "cancel", "kill"):
+            v = Venue()
+            v.start()
+            if kind == "kill":
+                out = v.session.step(1, None, None, kill=True)
+            else:
+                out = v.tick(2, host(kind, 2))
+            self.assertClosed(out, v)
+            self.assertFalse(v.tick(3, intro(3, 4)).started)
+
+    def test_restart_restores_no_output_and_cannot_repeat_slot(self):
+        v = Venue()
+        v.start()
+        self.assertClosed(v.session.restart(), v)
+        v.session = PerformerSessions(EPOCH, (FLOOR,), replace(v.journal), enabled=True)
+        v.tick(1.1, people=())
+        v.tick(1.5)
+        self.assertFalse(v.tick(2, intro(2, 2)).mic)
+        self.assertEqual(v.session.recorder.events, [])
+
+    def test_revisions_and_immutable_slot_identity(self):
+        for change in ({"revision": 1}, {"revision": 2, "expires_at_utc": EPOCH + timedelta(hours=1)},
+                       {"revision": 3, "slot_end_utc": EPOCH + timedelta(hours=1)},
+                       {"revision": 3, "slot_start_utc": EPOCH - timedelta(seconds=2)}):
+            v = Venue()
+            v.start()
+            updated = replace(v.e.booking, revision=2)
+            self.assertTrue(v.tick(2, booking=updated).mic)
+            self.assertClosed(v.tick(3, booking=replace(updated, **change)), v)
+
+
+class ClockTests(unittest.TestCase):
+    def test_wrap_and_checked_in_successor_wait_for_clear_and_new_start(self):
+        v = Venue(length=130)
+        v.start()
+        v.e = replace(v.e, successor_waiting=True)
+        self.assertEqual(v.run(2, 60).phase, "active")
+        self.assertEqual(v.tick(61).cue, "wrap")
+        self.assertEqual(v.tick(62, host("extend", 62, extra_s=30)).reason, "extension refused")
+        self.assertEqual(v.run(63, 120).phase, "wrap")  # +59s, across midnight
+        out = v.tick(121)
+        self.assertTrue(out.handoff_pending)
+        self.assertEqual(out.cue, "clear")
+        self.assertFalse(out.mic)
+        self.assertEqual(v.session.recorder.names(), ["light_on", "go", "light_off"])
+        v.e = assignment(EPOCH + timedelta(seconds=130), ref="B")
+        v.tick(130)
+        self.assertFalse(v.tick(131, intro(131, 3, ref="B")).started)
+        v.tick(132, people=())
+        v.tick(133, people=())
+        v.tick(134, people=())
+        v.tick(135)
+        self.assertFalse(v.tick(136, intro(136, 4)).started)
+        self.assertTrue(v.tick(137, intro(137, 5, ref="B")).started)
+
+    def test_no_automatic_overrun_even_when_nobody_waits(self):
+        v = Venue()
+        v.start()
+        self.assertEqual(v.run(2, 120).phase, "wrap")
+        self.assertEqual(v.tick(121).phase, "ended")
+        self.assertFalse(v.tick(122).mic)
+
+    def test_extension_needs_authority_space_and_known_empty_queue(self):
+        for waiting, seconds, origin in ((None, 30, "host"), (True, 30, "host"),
+                                         (False, 60, "host"), (False, 30, "local_phrase"),
+                                         (False, -1, "host")):
+            v = Venue(length=100)
+            v.start()
+            event = host("extend", 2, extra_s=seconds, origin=origin)
+            self.assertEqual(v.tick(2, event, successor_waiting=waiting).reason, "extension refused")
+            self.assertEqual(v.run(3, 61).phase, "wrap")
+
+    def test_explicit_extension_replaces_wrap_without_restarting_clock(self):
+        v = Venue(length=100)
+        v.start()
+        v.run(2, 61)
+        out = v.tick(62, host("extend", 62, extra_s=30))
+        self.assertEqual((out.reason, out.cue, out.elapsed_s), ("extended", "timer", 61))
+        self.assertEqual(v.run(63, 91).phase, "active")
+        self.assertEqual(v.tick(92).phase, "wrap")
+        self.assertFalse(v.run(93, 100).mic)
+        self.assertEqual(v.session.recorder.names().count("go"), 1)
+
+    def test_late_start_and_grace_cannot_take_next_slot(self):
+        v = Venue(length=65)
+        v.start()
+        self.assertEqual(v.run(2, 64).phase, "wrap")
+        self.assertTrue(v.tick(65, successor_waiting=True).handoff_pending)
+        v = Venue(length=60)
+        v.tick(55)
+        v.tick(56)
+        late = v.tick(57, intro(57))
+        self.assertTrue(late.mic)
+        self.assertEqual((late.remaining_s, late.slot_left_s), (3, 3))
+        self.assertFalse(v.run(58, 60).mic)
+
+    def test_exit_during_wrap_and_restart_do_not_leak_a_wrap_cue(self):
+        for restart in (False, True):
+            v = Venue()
+            v.start()
+            self.assertEqual(v.run(2, 61).cue, "wrap")
+            if restart:
+                result = v.session.restart()
+            else:
+                v.tick(62, people=(OUTSIDE,))
+                result = v.tick(62.5, people=(OUTSIDE,))
+            self.assertEqual(result.cue, "clear")
+            self.assertFalse(result.mic or result.started)
+            self.assertEqual(v.session.recorder.names(), ["light_on", "go", "light_off"])
+
+    def test_window_tuesday_exceptions_and_dst(self):
+        # A manual mode cannot extend the venue window.
+        for dt in (datetime(2026, 12, 23, 3, tzinfo=UTC), datetime(2026, 12, 21, 7, tzinfo=UTC)):
+            v = Venue(dt)
+            v.e = replace(v.e, kernel=kernel(dt, view="stage"))
+            self.assertFalse(v.start().mic)
+        v = Venue()
+        schedule = ShowSchedule(exceptions=(("2026-12-20", False),))
+        v.e = replace(v.e, kernel=replace(v.e.kernel, schedule=schedule))
+        self.assertFalse(v.start().mic)
+        for epoch in (datetime(2026, 3, 8, 6, 59, 58, tzinfo=UTC),
+                      datetime(2026, 11, 1, 6, 59, 58, tzinfo=UTC)):
+            v = Venue(epoch)
+            self.assertTrue(v.start().mic)
+            self.assertFalse(v.tick(2).mic)
