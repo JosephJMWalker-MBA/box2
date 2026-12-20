@@ -63,7 +63,7 @@ Use `python3 -m tools.m0.caption_score REFERENCE.txt FINALS.jsonl` privately on 
 
 ## Programming and ticker
 
-Keep the current engine as the single program clock. Use the existing Control Center to select an approved package, start, hold, resume, skip and end. The Friday example has opening, Newsroom, Roasts, Picture This and after-hours blocks. It is an example, never an authorization for another date. Use the existing ChessHeat and house path for standby and approved music, countdown and interstitial controls. Verify asset rights, schedule exceptions, stage starts and endings, concealed content, manual override and fallback in a rehearsal before R1 activation. Do not activate new commercial or booking copy without approval.
+Keep the current engine as the single program clock. Use the existing Control Center to select an approved package, start, hold, resume, skip and end. The Friday example has opening, Newsroom, Roasts, Picture This and after-hours blocks. It is an example, never an authorization for another date. Use the existing ChessHeat and house path for standby and approved music, countdown and interstitial controls. Standby still permits program preparation. Private, stale and withdrawn contexts block commands that would queue a reveal. On a loss of the stage view the active panel hides and holds, even immediately after starting. Restore the authorized public context and explicitly resume or choose a new item. Verify asset rights, schedule exceptions, stage starts and endings, concealed content, manual override and fallback in a rehearsal before R1 activation. Do not activate new commercial or booking copy without approval.
 
 For a reviewable edition, work on a private draft. Preview alone writes nothing.
 

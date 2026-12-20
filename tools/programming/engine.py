@@ -251,7 +251,16 @@ def apply(state: State, show: Show, command: str, now: float, ctx: Context, sour
         raise CommandRefused("the package changed during the show: end the program first")
     seg = _seg(s, show)
 
+    # Standby still permits preparation. A private, stale or withdrawn view must
+    # never queue an item that could appear when the public context returns.
+    if (not ctx.presentable and ctx.mode != "standby"
+            and command in ("start", "skip", "show", "resume", "next", "topic", "prev", "goto", "deeper")):
+        raise CommandRefused("selection refused while the stage context is unavailable")
+
     def done(last: str, *extra: Record) -> Tuple[State, List[Record]]:
+        # Revocation can be the very next tick after a manual start.
+        if ctx.presentable and _visible_now(s):
+            s["was_on_air"] = True
         _changed(s, now, source, last)
         out = recs + list(extra)
         for r in out:
@@ -431,7 +440,7 @@ def tick(state: State, show: Show, now: float, ctx: Context, steps: Sequence[Ste
     if ctx.presentable and _visible_now(s):
         if not s["was_on_air"]:
             s["was_on_air"] = True
-    elif s["was_on_air"] and not ctx.presentable:
+    elif not ctx.presentable and (s["was_on_air"] or (_visible_now(s) and ctx.mode != "standby")):
         _end_item(s, show, now, recs, "presentation lost")
         _hold(s, now)
         was_armed = s["armed_until"] is not None
@@ -513,6 +522,9 @@ def tick(state: State, show: Show, now: float, ctx: Context, steps: Sequence[Ste
                                  + ("" if ctx.presentable else f", mode {ctx.mode}, view {ctx.view}")))
                 changed = True
     if changed:
+        # A scheduled start can also lose authority before the next clock tick.
+        if ctx.presentable and _visible_now(s):
+            s["was_on_air"] = True
         _changed(s, now, "schedule", "tick")
         for r in recs:
             r["seq"] = s["seq"]

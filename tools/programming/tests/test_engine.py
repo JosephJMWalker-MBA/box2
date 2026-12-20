@@ -187,6 +187,34 @@ class RevocationTests(_Base):
         s, _ = E.tick(self.s, self.show, at(21, 0, 2), Context("public_stage", "standby"))
         self.assertFalse(E.resolve(s, self.show, at(21, 0, 2)).visible)
 
+    def test_revoked_before_first_tick_after_manual_or_scheduled_start(self):
+        manual, _ = E.apply(self.s, self.show, "start", at(21, 0), PUB, arg="roasts")
+        armed, _ = E.apply(self.s, self.show, "arm", at(20, 50), STANDBY, arg=120)
+        scheduled, _ = E.tick(armed, self.show, at(21, 0), PUB, self.steps)
+        for started in (manual, scheduled):
+            self.assertTrue(E.resolve(started, self.show, at(21, 0)).visible)
+            for context in (PRIVATE, Context("unknown", "unknown"), STANDBY):
+                state, _ = E.tick(started, self.show, at(21, 0) + 0.05, context, self.steps)
+                state, _ = E.tick(state, self.show, at(21, 1), PUB, self.steps)
+                self.assertTrue(state["hidden"])
+                self.assertIsNone(state["armed_until"])
+                self.assertEqual(state["clock"]["state"], "held")
+                for surface in (E.BROADCAST, E.PERFORMER):
+                    self.assertFalse(E.resolve(state, self.show, at(21, 1), surface).visible)
+
+    def test_private_and_stale_cannot_queue_manual_reveal(self):
+        pending, _ = E.apply(self.s, self.show, "start", at(20, 59), STANDBY, arg="roasts")
+        for context in (PRIVATE, Context("unknown", "unknown"), Context("public_stage", "privacy")):
+            state, _ = E.tick(pending, self.show, at(20, 59, 1), context)
+            self.assertTrue(state["hidden"])
+            for cmd, arg in (("start", "newsroom"), ("resume", None), ("next", None),
+                             ("goto", 1), ("show", None), ("skip", None)):
+                with self.assertRaises(CommandRefused):
+                    E.apply(state, self.show, cmd, at(21, 0), context, arg=arg)
+            self.assertFalse(E.resolve(state, self.show, at(21, 0)).visible)
+            ended, _ = E.apply(state, self.show, "end", at(21, 0), context)
+            self.assertIsNone(ended["segment"])
+
     def test_package_changed_refuses_commands(self):
         self.do("start", at(21, 0), arg="roasts")
         other = E.Show(package.load(testkit.make_package(Path(self._tmp.name) / "other", roasts=3)), self.lib)

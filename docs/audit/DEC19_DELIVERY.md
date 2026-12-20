@@ -38,6 +38,12 @@ The earlier Mac checkout has eight uncommitted files. A private binary diff pres
 - Same process, 3,717 encoded frames over 124.78 s, about 3.36 service CPU cores, 51.3 → 50.9 °C, about 4 GiB available, 2.82 Mbps sent, no new interface errors or drops. Source geometry reported 640×360. Actual FFmpeg arguments confirmed 1280×720 render at 10 fps converted to 30, 2500k target and max, 5000k buffer, no scene-cut keyframes and the codec settings above. Output frame count is not distinct camera motion. Neither lens readback nor a native 4K benchmark was taken.
 - Use the separate R2 + Q1 candidate in shadow first. It counts decoded sequence changes before normalization, reports working crop dimensions, duplicate renders, missing eligible audio pulls, input full-scale chunks, queue depth and result latency, and keeps stale repeats from becoming occupancy observations. Shadow does not open the mic. No activation with uncalibrated views, no automatic capture, no private media in tests.
 
+## Sparse history from 21:00 through 22:59 Eastern
+
+527 integrity samples span the earlier broadcast. The mic was unverified at 21:00:00, :02 and :04, verified at :07, then unverified once at 21:02:06 during recovery. From 21:02:21 through 22:59:49 all 515 samples reported a verified mic and camera. The mic interruption counter stayed at one and the video stall counter stayed at zero. The counters reset around the restart.
+
+Thirteen of those 515 samples report the exact pre-mix value −90 dBFS, including ten with a zero queue estimate. The mixer assigns this value on a missing input. A rounded level can coincide with it. These samples are leads for a buffering investigation, not an audible dropout count. Neither the complete set boundaries nor continuous audio are present in those rows. In the later controlled reading the pre-mix estimate was still 35 dB over its estimated floor near +59.5 s while the gated mic reported −90 dBFS.
+
 ## Replay cross-check on December 20
 
 The [public replay at 2:28:05](https://www.twitch.tv/videos/2963630646?t=02h28m05s) showed the room clock advance from 23:31:22 to 23:31:37 as the camera pulled wide. The performer remained on the floor looking down past the logged gate closure. Combined with the owner's report and the local mix, this confirms a false offstage decision during this test. The replay was muted. It supplies visual timing evidence only.
