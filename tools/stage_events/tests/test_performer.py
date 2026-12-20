@@ -7,7 +7,7 @@ from stage_director.core import BookingSnapshot
 from tools.jetson.box2_authority import (AuthorityPolicy, AuthorityState, ShowSchedule,
                                          authorities_for, resolve_mode)
 from tools.jetson.box2_stage import Entry
-from tools.stage_events.performer import Evidence, Event, Journal, PerformerSessions
+from tools.stage_events.performer import Evidence, Event, FloorFrame, Journal, PerformerSessions
 from tools.stage_occupancy.policy import FloorCalibration, Observation, PersonBox
 
 from .framing_replay import replay
@@ -18,6 +18,11 @@ FLOOR = FloorCalibration("floor", ((.1, .6), (.9, .6), (.9, .96), (.1, .96)))
 BODY = PersonBox(.4, .2, .2, .65)
 TURNED = PersonBox(.4, .5, .2, .35)
 OUTSIDE = PersonBox(.4, .1, .2, .3)
+
+
+def frame(t, view="floor", people=(BODY,), moving=False, *, source="fixed", frame_id=None):
+    seq = round(t * 1000) if frame_id is None and 0 <= t < 1e10 else frame_id
+    return FloorFrame(t, view, people, moving, source_id=source, frame_id=seq)
 
 
 def kernel(utc=EPOCH, **state):
@@ -33,7 +38,7 @@ def assignment(epoch=EPOCH, ref="A", length=600):
                         epoch - timedelta(seconds=10), epoch + timedelta(seconds=900),
                         60, "public", True, True, True, True)
     return Evidence(b, Entry(ref, allotted_s=60, state="checked_in", source="booking"),
-                    kernel(epoch), 0, authenticated=True, assigned_by="host", conflict_free=True,
+                    kernel(epoch), 0, authenticated=True, assigned_by="host", assigned_at=0, conflict_free=True,
                     hold_clear=True, verified_mic=True, local_listening=True, successor_waiting=False)
 
 
@@ -50,12 +55,12 @@ class Venue:
     def __init__(self, epoch=EPOCH, *, enabled=True, length=600):
         self.epoch = epoch
         self.journal = Journal()
-        self.session = PerformerSessions(epoch, (FLOOR,), self.journal, enabled=enabled)
+        self.session = PerformerSessions(epoch, FLOOR, self.journal, source_id="fixed", enabled=enabled)
         self.e = assignment(epoch, length=length)
 
     def tick(self, t, event=None, people=(BODY,), **changes):
         evidence = replace(self.e, sampled_at=t, **changes)
-        return self.session.step(t, evidence, Observation(t, "floor", people), event)
+        return self.session.step(t, evidence, frame(t, "floor", people), event)
 
     def start(self, event=None):
         self.tick(0)
@@ -72,7 +77,7 @@ class StartTests(unittest.TestCase):
     def test_no_opt_in_no_start_no_cues(self):
         for flag in (False, 1, "yes"):
             v = Venue()
-            v.session = PerformerSessions(EPOCH, (FLOOR,), v.journal, enabled=flag)
+            v.session = PerformerSessions(EPOCH, FLOOR, v.journal, source_id="fixed", enabled=flag)
             self.assertEqual(v.start().phase, "disabled")
             self.assertEqual(v.session.recorder.events, [])
 
@@ -195,17 +200,49 @@ class SafetyTests(unittest.TestCase):
             self.assertFalse(v.tick(4, intro(4, 2)).started)
 
     def test_missing_stale_unmeasured_or_ambiguous_body_never_latches(self):
-        for obs in (None, Observation(2, "unknown", (BODY,)), Observation(2, "floor", (), True),
-                    Observation(.9, "floor", (BODY,)), Observation(2.1, "floor", (BODY,)),
-                    Observation(2, "floor", (BODY, BODY)),
-                    Observation(2, "floor", (replace(BODY, confidence=float("nan")),)),
-                    Observation(2, "floor", (replace(BODY, h=-1),))):
+        for obs in (None, frame(2, "unknown", (BODY,)), frame(2, "floor", (), True),
+                    frame(.9, "floor", (BODY,)), frame(2.1, "floor", (BODY,)),
+                    frame(2, "floor", (BODY, BODY)),
+                    frame(2, "floor", (replace(BODY, confidence=float("nan")),)),
+                    frame(2, "floor", (replace(BODY, h=-1),))):
             v = Venue()
             v.start()
             self.assertClosed(v.session.step(2, replace(v.e, sampled_at=2), obs), v)
         v = Venue()
         v.start()
         self.assertClosed(v.tick(2.01), v)  # a fresh frame cannot cover a missing interval
+
+    def test_frame_provenance_and_identity_cannot_be_refreshed_by_polling(self):
+        for obs in (Observation(2, "floor", (BODY,)), frame(2, source="other"),
+                    frame(2, "tight"), frame(2, frame_id=1000), frame(2, frame_id=999),
+                    frame(1, frame_id=2000), frame(2, frame_id=True)):
+            with self.subTest(obs=obs):
+                v = Venue()
+                v.start()
+                self.assertClosed(v.session.step(2, replace(v.e, sampled_at=2), obs), v)
+
+    def test_fresh_ticks_cannot_reuse_one_entry_frame_or_replace_assignment(self):
+        v = Venue()
+        v.tick(0)
+        out = v.session.step(.5, replace(v.e, sampled_at=.5), frame(.5, frame_id=0), intro(.5))
+        self.assertEqual(out.phase, "ended")
+        self.assertFalse(out.mic)
+        v = Venue()
+        v.start()
+        self.assertClosed(v.tick(2, assigned_at=1.5), v)
+
+    def test_preassigned_successor_needs_confirmation_after_clear_floor(self):
+        v = Venue(length=60)
+        v.start()
+        v.tick(2, host("stop", 2))
+        v.e = replace(assignment(EPOCH + timedelta(seconds=60), ref="B"), assigned_at=50)
+        v.tick(60, people=())
+        v.tick(61)
+        self.assertFalse(v.tick(62, intro(62, 3, ref="B")).started)
+        self.assertFalse(v.tick(63, intro(63, 4, ref="B"), assigned_at=60).started)
+        v.e = replace(v.e, assigned_at=63.5)
+        self.assertEqual(v.tick(64).phase, "ready")
+        self.assertTrue(v.tick(65, intro(65, 5, ref="B")).started)
 
     def test_kernel_source_or_consent_loss_preempts_actions(self):
         k, e = kernel(), assignment()
@@ -234,7 +271,7 @@ class SafetyTests(unittest.TestCase):
                        replace(assignment(), sampled_at=float("nan"))):
             v = Venue()
             v.start()
-            self.assertClosed(v.session.step(2, sample, Observation(2, "floor", (BODY,))), v)
+            self.assertClosed(v.session.step(2, sample, frame(2, "floor", (BODY,))), v)
         for t in (0, float("nan"), float("inf")):
             v = Venue()
             v.start()
@@ -259,7 +296,7 @@ class SafetyTests(unittest.TestCase):
         v = Venue()
         v.start()
         self.assertClosed(v.session.restart(), v)
-        v.session = PerformerSessions(EPOCH, (FLOOR,), replace(v.journal), enabled=True)
+        v.session = PerformerSessions(EPOCH, FLOOR, replace(v.journal), source_id="fixed", enabled=True)
         v.tick(1.1, people=())
         v.tick(1.5)
         self.assertFalse(v.tick(2, intro(2, 2)).mic)
@@ -296,6 +333,7 @@ class ClockTests(unittest.TestCase):
         v.tick(132, people=())
         v.tick(133, people=())
         v.tick(134, people=())
+        v.e = replace(v.e, assigned_at=134.5)
         v.tick(135)
         self.assertFalse(v.tick(136, intro(136, 4)).started)
         self.assertTrue(v.tick(137, intro(137, 5, ref="B")).started)

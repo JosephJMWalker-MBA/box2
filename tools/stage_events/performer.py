@@ -31,6 +31,13 @@ SHOW = ShowSchedule(weekdays=frozenset({0, 2, 3, 4, 5, 6}))
 DENIED = Authority("off", False, False)
 
 
+@dataclass(frozen=True, kw_only=True)
+class FloorFrame(Observation):
+    """Mock capture metadata from one designated floor source, never a poll counter."""
+    source_id: str
+    frame_id: int
+
+
 @dataclass(frozen=True)
 class Evidence:
     """Trusted fixture boundary. No field comes from a spoken command."""
@@ -40,6 +47,7 @@ class Evidence:
     sampled_at: float               # monotonic, including source and queue verdicts
     authenticated: bool = False
     assigned_by: str = ""           # host/owner assignment, including confirmed walk-ups
+    assigned_at: float | None = None  # time of operator confirmation, not snapshot refresh
     conflict_free: bool = False
     hold_clear: bool = False        # isolation or unknown hold always wins
     verified_mic: bool = False
@@ -72,6 +80,8 @@ class Journal:
     through: datetime | None = None  # exclusive slot end already taken or cancelled
     last_seq: int = 0
     must_clear: bool = False
+    cleared_at: float | None = None
+    last_frame: tuple[str, str, int, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -95,11 +105,14 @@ def _number(value):
 class PerformerSessions:
     """One synthetic venue. UTC is anchored once to the injected monotonic clock."""
 
-    def __init__(self, epoch: datetime, floors: tuple[FloorCalibration, ...], journal: Journal,
-                 *, enabled: bool = False):
+    def __init__(self, epoch: datetime, floor: FloorCalibration, journal: Journal,
+                 *, source_id: str, enabled: bool = False):
         if epoch.utcoffset() != timedelta(0):
             raise ValueError("a UTC show clock is required")
-        self.epoch, self._floors, self._journal = epoch, floors, journal
+        if not isinstance(source_id, str) or not source_id.strip() or not isinstance(floor, FloorCalibration):
+            raise ValueError("one calibrated floor source is required")
+        self.epoch, self._floor, self._journal = epoch, floor, journal
+        self._source_id = source_id
         self._enabled = enabled is True
         self._now = 0.
         self.recorder = Recorder(lambda: self._now)
@@ -112,9 +125,10 @@ class PerformerSessions:
         self._ready_since = None
         self._listening_since = None
         self._snapshot = None
+        self._assignment = None
         self._attempts = 0
         self._last_sample = 0.
-        gate = OccupancyGate(OccupancyPolicy(self._floors), lambda _: self._authority)
+        gate = OccupancyGate(OccupancyPolicy([self._floor]), lambda _: self._authority)
         d = StageDirector(light=FakeLight(self.recorder), alarm=FakeAlarm(self.recorder),
                           presets=FakePresets(self.recorder), router=FakeRouter(self.recorder),
                           mono=lambda: self._now, wall=lambda: self.epoch.timestamp() + self._now,
@@ -143,8 +157,9 @@ class PerformerSessions:
                 not _number(e.sampled_at) or e.sampled_at < self._last_sample
                 or not 0 <= self._now - e.sampled_at <= MAX_AGE_S):
             return "missing or stale evidence"
-        if (e.assigned_by not in COMMANDERS or e.conflict_free is not True or
-                e.hold_clear is not True or e.verified_mic is not True):
+        if (not _number(e.assigned_at) or not 0 <= e.assigned_at <= e.sampled_at
+                or e.assigned_by not in COMMANDERS or e.conflict_free is not True
+                or e.hold_clear is not True or e.verified_mic is not True):
             return "assignment, queue, isolation or source denied"
         k, b, entry = e.kernel, e.booking, e.entry
         if not isinstance(k, AuthorityState) or not isinstance(b, BookingSnapshot) or not isinstance(entry, Entry):
@@ -172,6 +187,12 @@ class PerformerSessions:
         key = (b.booking_id, b.slot_start_utc, b.slot_end_utc, b.stage_seconds, entry.source)
         if self._bound is not None and key != self._bound:
             return "assignment changed"
+        assignment = (e.assigned_by, e.assigned_at)
+        if self._assignment != assignment:
+            if self._hub.director.cur is not None:
+                return "assignment replaced"
+            self._ready_since = self._listening_since = None
+            self._assignment = assignment
         if self._snapshot and b.revision == self._snapshot.revision and b != self._snapshot:
             return "conflicting revision"
         if self._hub.director.cur is None:
@@ -276,11 +297,16 @@ class PerformerSessions:
         # Check for a missing interval BEFORE a new observation could mask it.
         if d.cur and not hub.mic(now).eligible:
             return self._end("occupancy expired")
-        if (not isinstance(obs, Observation) or not _number(obs.t) or obs.t < 0
-                or not 0 <= now - obs.t <= MAX_AGE_S
-                or obs.in_transition is not False or obs.view_id not in policy.calibrations
+        if (not isinstance(obs, FloorFrame) or obs.source_id != self._source_id
+                or obs.view_id != self._floor.view_id or obs.in_transition is not False
+                or type(obs.frame_id) is not int or obs.frame_id < 0
+                or not _number(obs.t) or obs.t < 0 or not 0 <= now - obs.t <= MAX_AGE_S
                 or len(obs.persons) > 1):
             return self._end("missing, moving or ambiguous floor evidence")
+        last = self._journal.last_frame
+        if last and (last[:2] != (obs.source_id, obs.view_id) or obs.frame_id <= last[2] or obs.t <= last[3]):
+            return self._end("replayed or mismatched floor frame")
+        self._journal.last_frame = (obs.source_id, obs.view_id, obs.frame_id, obs.t)
         for p in obs.persons:
             if (not all(_number(x) and 0 <= x <= 1 for x in (p.x, p.y, p.w, p.h, p.confidence))
                     or p.w <= 0 or p.h <= 0 or p.x + p.w > 1 or p.y + p.h > 1
@@ -292,14 +318,18 @@ class PerformerSessions:
             return Decision("eligible", "require fresh entry")
         hub.gate.observe(obs)
         if policy.state == VACANT:
-            self._journal.must_clear = False
+            if self._journal.must_clear:
+                self._journal.cleared_at = now
+                self._journal.must_clear = False
             if running:
                 return self._end("confirmed exit")
         on_floor = policy.classify(obs) == INSIDE and hub.mic(now).eligible
         if not running:
-            if not on_floor or self._journal.must_clear:
+            cleared = self._journal.cleared_at
+            if (not on_floor or self._journal.must_clear
+                    or (cleared is not None and e.assigned_at <= cleared)):
                 self._ready_since = self._listening_since = None
-                return Decision("eligible", "awaiting clear floor or confirmed entry")
+                return Decision("eligible", "awaiting clear floor, fresh assignment or confirmed entry")
             if self._ready_since is None:
                 self._ready_since = now
             if e.local_listening is not True or e.kernel.authorities.asr is not True:
