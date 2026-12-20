@@ -10,7 +10,7 @@ import re
 import shutil
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import cv2
@@ -215,9 +215,9 @@ class WorkspacePageTests(Base):
         status, _, body = self.c.request("PUT", f"/workspace/upload?{query}", body=data, headers=h, origin=origin)
         return status, json.loads(body)
 
-    def make(self, name: str) -> str:
+    def make(self, name: str, night: date = NIGHT) -> str:
         self.c.page("/workspace")
-        status, hdr, _ = self.c.post("/workspace/create", name=name, date="2026-12-18", template="")
+        status, hdr, _ = self.c.post("/workspace/create", name=name, date=night.isoformat(), template="")
         self.assertEqual(status, 303)
         self.assertIn(f"/workspace/draft?name={name}", hdr["location"])
         return self.c.page(f"/workspace/draft?name={name}").decode()
@@ -236,7 +236,9 @@ class WorkspacePageTests(Base):
         self.assertIn("<a href='/workspace'>Production workspace", saved.group(1))
 
     def test_full_draft_flow_to_incoming(self):
-        page = self.make("flow")
+        # Verifying and clearing rights today must precede the performance.
+        # Keep the real date guards intact even after the old fixture's show night.
+        page = self.make("flow", max(NIGHT, date.today() + timedelta(days=7)))
         for seg in ("newsroom", "roasts", "picture-this", "improv"):
             self.assertIn(f"id='{seg}'", page)
         st, j = self.put("name=flow&segment=roasts&what=media&rights=generated&ext=.png", self.png("ROAST A"))
