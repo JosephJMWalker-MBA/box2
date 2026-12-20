@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tools.integration import build as B
+from tools.deploy.prepare_box2 import stage
 
 
 class StageQualityIntegration(unittest.TestCase):
@@ -11,5 +11,6 @@ class StageQualityIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for base in ("prod", "p1r"):
                 with self.subTest(base=base):
-                    b = B.build_stack(["r2", "q1"], base, Path(tmp), tests="candidate")
-                    self.assertTrue(b.tests_ok, b.tests_tail)
+                    receipt = stage("quality", base, Path(tmp)/base)
+                    self.assertTrue(receipt["inverse_verified"])
+                    self.assertFalse(receipt["installed"])

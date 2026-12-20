@@ -153,11 +153,20 @@ class Live:
         s["encoder_text"] = s["health_text"].replace("live", "running")
         info = raw.get("delivery")
         report, detail = "unknown", ""
+        s["publisher_text"] = "unverified"
         if s["fresh"] and isinstance(info, dict):
+            if info.get("encoder") in ("pending", "advancing", "stale"):
+                s["encoder_text"] = info["encoder"] + (f", {fps:.1f} fps" if fps is not None else "")
+                s["health_class"] = {"pending":"warn","advancing":"ok","stale":"bad"}[info["encoder"]]
+            if info.get("publisher") in ("legacy", "running", "disconnected"):
+                s["publisher_text"] = info["publisher"]
             stamp = _num(info.get("checked"))
             if stamp and 0 <= now - stamp <= 35 and info.get("platform") in ("live", "offline"):
                 report = info["platform"]
             state = info.get("status")
+            if report == "unknown" and info.get("reason") in ("authorization_required", "rate_limited",
+                                                                "provider_error", "stale_response", "stale"):
+                detail = " · " + info["reason"].replace("_", " ")
             if state in ("retry_limit", "recovering", "check_publisher", "clock_rollback",
                          "blocked", "metadata_mismatch", "await_metadata", "identity_unverified", "backoff"):
                 detail = " · " + state.replace("_", " ")

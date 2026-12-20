@@ -76,6 +76,20 @@ class Routing(unittest.TestCase):
             p.stdout.close()
         self.assertFalse(r.connected())
 
+    def test_process_writes_do_not_count_as_advancing_output(self):
+        now = 1800000000
+        w = worker()
+        dest = P.Destination(".", {"mode":"observe"}, "", "", lambda:False, mock.Mock(),
+                             worker=w, now=lambda:now)
+        self.addCleanup(dest.close)
+        w.sample = P.H.Sample(now,"offline")
+        self.assertEqual(dest.update(101)["encoder"],"pending")
+        self.assertEqual(dest.update(102)["encoder"],"advancing")
+        now += 6
+        result = dest.update(102)
+        self.assertEqual((result["encoder"],result["platform"]),("stale","offline"))
+        self.assertEqual(dest.update(1)["encoder"],"pending")
+
     def test_monitor_has_no_actuators(self):
         now, w = 1800000000, worker()
         dest = P.Destination(".", {"mode":"observe"}, "", "", lambda:False, mock.Mock(),

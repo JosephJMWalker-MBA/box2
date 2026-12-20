@@ -77,7 +77,7 @@ index e4bc271..22848b2 100644
      return lines
  
 diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
-index 65edb1e..ddb8c47 100644
+index 65edb1e..114408c 100644
 --- a/tools/jetson/box2_stream.py
 +++ b/tools/jetson/box2_stream.py
 @@ -142,4 +142,9 @@ except ImportError:
@@ -159,6 +159,13 @@ index 65edb1e..ddb8c47 100644
 +            self.audit.record("show_start_verified", scope="local_stage", mode=d.mode.value, reason=d.reason, window_start=win_key,
                                latency_s=round(cur_mono - w['requested_mono'], 1))
              log(f"Show start verified on this device: {d.mode.value} ({d.reason}), stage view with camera pictures")
+@@ -4064,5 +4090,5 @@ class DirectorStream:
+                 if cur_mono - self._last_view_check >= 0.5:
+                     self._last_view_check = cur_mono
+-                    self.ticker.set_refresh_hours(effective_refresh_hours(self.cfg))
++                    self.ticker.set_refresh_hours(0 if self.destination and self.destination.dual else effective_refresh_hours(self.cfg))
+                     self._poll_authority(cur_utc, cur_mono)
+                     self._watch_show_start(cur_utc, cur_mono)
 @@ -4429,4 +4455,6 @@ class DirectorStream:
      def stop(self):
          self._stop_event.set()
@@ -195,7 +202,7 @@ index 65edb1e..ddb8c47 100644
 +                destination = getattr(stream, "destination", None)
 +                dual = bool(destination and destination.dual)
 +                if destination:
-+                    stream.stats["delivery"] = destination.update()
++                    stream.stats["delivery"] = destination.update(stream.stats.get("frame"))
 +                refresh_hours = 0 if dual else effective_refresh_hours(cfg)
                  now_dt = datetime.now()
                  if (

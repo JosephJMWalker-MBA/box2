@@ -11,11 +11,21 @@
   #notes { position: absolute; left: 3vw; right: 3vw; bottom: 2vh; color: #ddd; font: 600 3.2vh/1.3 system-ui, sans-serif;
            background: rgba(0,0,0,.72); padding: 1vh 1.5vw; border-radius: 6px; display: none; }
   #state { position: absolute; right: 1vw; bottom: 1vh; width: 1vh; height: 1vh; border-radius: 50%; background: #222; }
+  #cue { position: absolute; inset: 0; background: #08151b; color: #f4f5eb; padding: 4vh 5vw;
+         font: 500 3.3vh/1.18 system-ui, sans-serif; overflow: hidden; }
+  #cue[hidden] { display: none; }
+  #cue strong { display: block; color: #ffd783; font-size: 7vh; font-variant-numeric: tabular-nums; }
+  #cue div { display: grid; grid-template-columns: 18vw 1fr; gap: 1.5vw; border-top: 1px solid #284451;
+             padding: 1.4vh 0; overflow-wrap: anywhere; }
+  #cue span { color: #8fe4d4; font-size: 2.6vh; font-weight: 700; padding-top: .4vh; }
+  #cue b { font-weight: 600; }
+  #cue div:first-of-type b { font-size: 4.2vh; }
 </style>
 </head>
 <body>
 <img id="pic" alt="">
 <div id="notes" role="note"></div>
+<div id="cue" hidden></div>
 <div id="state" aria-hidden="true"></div>
 <script>
 "use strict";
@@ -25,9 +35,28 @@
   var notes = document.getElementById("notes");
   var dot = document.getElementById("state");
   var lastBeat = Date.now();
-  var shown = -1;
+  var shown = -1, wanted = -1, generation = 0;
+  var cue = document.getElementById("cue");
+  function clearCue() { cue.hidden = true; cue.replaceChildren(); }
+  function presentCue(data) {
+    if (data.v !== wanted) return;
+    clearCue();
+    if (!data.card || document.hidden) return;
+    var clock = document.createElement("strong");
+    clock.textContent = data.card.timer + (data.card.held ? "   HOLD" : "");
+    cue.appendChild(clock);
+    data.card.lines.forEach(function (line) {
+      var row = document.createElement("div");
+      var label = document.createElement("span"), words = document.createElement("b");
+      label.textContent = line[0]; words.textContent = line[1];
+      row.append(label, words); cue.appendChild(row);
+    });
+    cue.hidden = false;
+  }
+  document.addEventListener("visibilitychange", clearCue);
 
   function blank() {
+    generation++; wanted = -1; clearCue();
     pic.style.display = "none";
     pic.removeAttribute("src");
     notes.style.display = "none";
@@ -38,22 +67,24 @@
       headers: {"Content-Type": "application/json"}, cache: "no-store"}).catch(function () {});
   }
   function view(d) {
+    clearCue(); wanted = d.v; var request = ++generation;
     if (!d.visible || !d.src) { blank(); shown = d.v; requestAnimationFrame(function () { ack(d.v); }); return; }
     var img = new Image();
     img.src = d.src + "?k=" + encodeURIComponent(key);
     img.decode().then(function () {
-      if (d.v < shown) { return; }
+      if (request !== generation || d.v !== wanted) { return; }
       pic.src = img.src;
       pic.style.display = "block";
       if (d.notes && d.notes.length) { notes.textContent = d.notes.join("  •  "); notes.style.display = "block"; }
       else { notes.style.display = "none"; notes.textContent = ""; }
       shown = d.v;
       requestAnimationFrame(function () { requestAnimationFrame(function () { ack(d.v); }); });
-    }).catch(blank);
+    }).catch(function () { if (request === generation) blank(); });
   }
   function connect() {
     var es = new EventSource("/events?k=" + encodeURIComponent(key));
     es.addEventListener("view", function (e) { lastBeat = Date.now(); view(JSON.parse(e.data)); });
+    es.addEventListener("cue", function (e) { presentCue(JSON.parse(e.data)); });
     es.addEventListener("beat", function () { lastBeat = Date.now(); });
     es.onerror = function () { blank(); };
   }

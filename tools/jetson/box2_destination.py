@@ -231,18 +231,28 @@ class Destination:
         self.cycle = D.Cycle(self.book, settings.get("gap_seconds",100))
         self.relay = (relay or Relay()) if self.dual else None
         self.previous = None
+        self.frame = self.advanced = None
         self.fault = False
         self.worker = worker or Worker(H.Helix(home), settings, authorized, notify)
 
-    def update(self):
+    def update(self, frame=None):
         now, r, w = self.now(), self.relay, self.worker
         s, slot = w.sample, D.slot(now)
         fresh = s.fresh(now)
+        # A process or input pipe write is not an advancing FFmpeg output counter.
+        if type(frame) is int:
+            if self.frame is None or frame < self.frame or (self.advanced and now < self.advanced):
+                self.advanced = None
+            elif frame > self.frame:
+                self.advanced = now
+            self.frame = frame
+        age = now - self.advanced if self.advanced is not None else None
         result = {"mode":"dual" if r else "observe", "profile":slot.profile, "phase":slot.phase,
                   "session":slot.start, "boundary":slot.end, "checked":s.at,
                   "platform":s.state if fresh else "unknown", "reason":s.reason if fresh else "stale",
                   "stream_id":s.stream if fresh and H.numeric(s.stream) else "", "status":"unknown",
                   "publisher":"legacy", "vod_id":""}
+        result["encoder"] = "pending" if age is None else "advancing" if age <= 5 else "stale"
         try:
             if not r:
                 result["status"] = result["platform"]
@@ -288,7 +298,7 @@ class Destination:
             if r:
                 r.disconnect()
             result.update(status="check_publisher",publisher="disconnected")
-        fingerprint = tuple(result[k] for k in ("session","status","platform","stream_id","vod_id","reason"))
+        fingerprint = tuple(result[k] for k in ("session","status","platform","stream_id","vod_id","reason","encoder"))
         if fingerprint != self.previous:
             self.notify("destination_status", **result)
             self.previous = fingerprint

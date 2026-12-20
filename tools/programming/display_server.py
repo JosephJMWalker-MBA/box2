@@ -71,6 +71,7 @@ class StageFeed:
         self.renderer = renderer
         self.size = size
         self.notes = notes
+        self.cue_endpoint = None
         self.clock = clock
         self.cond = threading.Condition()
         self.version = 0
@@ -149,6 +150,26 @@ class StageFeed:
             self.current = view
             self.cond.notify_all()
         return True
+
+    def cue(self, endpoint, current, address):
+        """Never put private content on shared current, JPEG, ACK, health or heartbeat."""
+        if (not self.cue_endpoint or endpoint != self.cue_endpoint or endpoint == "default"
+                or address not in ("127.0.0.1", "::1") or not current.get("visible")):
+            return None
+        try:
+            from .performer_cues import card
+            now = self.clock()
+            if not self.context(now).presentable:
+                return None
+            state = json.loads(self.state_path.read_text())
+            if state["seq"] != current.get("seq"):
+                return None
+            show = self.show()
+            p = E.resolve(state, show, now, E.PERFORMER)
+            return card(self.state_path.with_name("performer-cues.json"), now, show.fingerprint, p,
+                        E.elapsed(state, now), state["clock"]["state"] == "held")
+        except Exception:
+            return None
 
     def run(self) -> None:
         while not self._stop.is_set():
@@ -333,6 +354,7 @@ def make_handler(feed: StageFeed, key: Any, pairing: Optional[Pairing] = None):
             self.send_header("Connection", "keep-alive")
             self.end_headers()
             last = -1
+            prior_cue = None
             with feed.cond:
                 feed.streams[name] = feed.streams.get(name, 0) + 1
             try:
@@ -343,11 +365,21 @@ def make_handler(feed: StageFeed, key: Any, pairing: Optional[Pairing] = None):
                         if feed.version == last:
                             feed.cond.wait(HEARTBEAT_S)
                         cur, ver = dict(feed.current), feed.version
+                    # Recheck after waiting, before any data leaves the server.
+                    if registry.identify(key) != name:
+                        return
                     if ver != last:
+                        prior_cue = None
                         last = ver
                         self.wfile.write(f"event: view\ndata: {json.dumps(cur)}\n\n".encode())
                     else:
                         self.wfile.write(f"event: beat\ndata: {json.dumps({'t': round(time.time(), 3)})}\n\n".encode())
+                    if name == feed.cue_endpoint and registry.kind_of(name) == "browser":
+                        cue = feed.cue(name, cur, self.client_address[0])
+                        if cue != prior_cue and registry.identify(key) == name:
+                            payload = json.dumps(dict(v=ver,card=cue))
+                            self.wfile.write(f"event: cue\ndata: {payload}\n\n".encode())
+                            prior_cue = cue
                     self.wfile.flush()
                     with feed.cond:
                         feed.seen[name] = time.time()
@@ -411,8 +443,14 @@ def main(argv=None) -> int:
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--allow-lan", action="store_true", help="needed to bind anything but 127.0.0.1")
     ap.add_argument("--port", type=int, default=8766)  # 8765 is the Director Console
+    ap.add_argument("--cue-endpoint", help="one named local browser, private cards only")
+    ap.add_argument("--screen-out-of-shot", action="store_true", help="owner verified every camera and reflection")
     ap.add_argument("--notes", action="store_true", help="show performer notes (prepared segments only)")
     a = ap.parse_args(argv)
+    if a.cue_endpoint and (a.bind not in ("127.0.0.1", "::1") or a.allow_lan or a.notes
+                           or a.cue_endpoint == "default" or not a.screen_out_of_shot):
+        print("Private cues need a named loopback browser and an off-camera screen check.",file=sys.stderr)
+        return 2
     if a.bind not in ("127.0.0.1", "localhost", "::1") and not a.allow_lan:
         print("refused: serving the stage display on the network needs --allow-lan (and the owner's approval)",
               file=sys.stderr)
@@ -429,6 +467,10 @@ def main(argv=None) -> int:
             fh.write(secrets.token_urlsafe(18))
     registry = EndpointRegistry(root / ENDPOINTS_FILE, legacy_key=keyfile.read_text().strip())
     feed = StageFeed(rt.state_path, rt.show, rt.context, renderer, notes=a.notes)
+    if a.cue_endpoint:
+        if registry.kind_of(a.cue_endpoint) != "browser":
+            return 2
+        feed.cue_endpoint = a.cue_endpoint
     serve(feed, a.bind, a.port, registry, Pairing(root, registry))
     print(f"stage display on http://{a.bind}:{a.port}/?k=<key in {keyfile}>  (Ctrl-C stops it)")
     try:

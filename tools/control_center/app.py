@@ -718,6 +718,7 @@ class ControlCenter:
             return (f"<section class='tile {esc(g(cls_path) or '') if cls_path else ''}'{cls}><h2>{link}</h2>"
                     f"<p data-live='{path}'>{esc(_fmt(g(path)))}</p></section>")
         tiles = (tile("Local encoder", "stream.encoder_text", "stream.health_class", "/system")
+                 + tile("Publisher process", "stream.publisher_text", href="/system")
                  + tile("Twitch reports", "stream.platform_text", "stream.platform_class", "/system")
                  + (tile("Show", "air.show_text", href="/broadcast") if g("air.show_text") is not None else "")
                  + tile("Stage microphone", "stream.mic_text", href="/audio")

@@ -19,7 +19,7 @@
     {
       "to": "tools/jetson/box2_destination.py",
       "from": "tools/jetson/box2_destination.py",
-      "sha256": "905d3057e91027f6858b6f8a4ddd03a4a9a88be4ed6bf45a478f0ed62bf732e5"
+      "sha256": "356951e8e7ccedd6bbc9bb2f5c33585da0332f87ce85971ac0f804b71ea3fb33"
     },
     {
       "to": "tools/jetson/tests/test_delivery_helix.py",
@@ -34,7 +34,7 @@
     {
       "to": "tools/jetson/tests/test_delivery_transport.py",
       "from": "tools/jetson/tests/test_delivery_transport.py",
-      "sha256": "6f28ff258d65a5a4483ce9e6375249e9235bbeef2eb1501386e12a6df5f4b76a"
+      "sha256": "5403017c793de4e68d5705866a3c3375faeec43ced6fd78aa387bacd3c43c8a8"
     }
   ],
   "patches": [
