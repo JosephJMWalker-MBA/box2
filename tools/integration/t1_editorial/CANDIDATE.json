@@ -1,0 +1,24 @@
+{
+  "title": "Locally reviewed ticker editions",
+  "summary": "Opt in via editorial_cache in ticker.json. Hide legacy jokes and expired or unreviewed editions. No network or changes to authorization and cue surfaces.",
+  "bases": [
+    "prod",
+    "p1r"
+  ],
+  "vendored": [
+    {
+      "from": "tools/jetson/box2_editorial.py",
+      "to": "tools/jetson/box2_editorial.py",
+      "sha256": "6384a2c9654d00c10ab2e36dbecfb39dd5a0f0b98af4e7e87bc8c7e075084a69"
+    }
+  ],
+  "files": {
+    "test_t1_feed.py": "tools/jetson/tests/test_t1_feed.py"
+  },
+  "patches": [
+    "ticker.patch"
+  ],
+  "tests": [
+    "tools.jetson.tests.test_t1_feed"
+  ]
+}

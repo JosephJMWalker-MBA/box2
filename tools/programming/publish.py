@@ -144,6 +144,7 @@ def main(argv=None) -> int:
                                  description="Publish the broadcast program panel for the renderer (candidate R1)")
     ap.add_argument("--root", default=str(default_root()))
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--ticker-guide", action="store_true", help="publish only short-lived upcoming schedule lines")
     a = ap.parse_args(argv)
     root = Path(a.root)
     ctx_path = root / "context.json"
@@ -164,8 +165,16 @@ def main(argv=None) -> int:
         return r
 
     pub = Publisher(rt.state_path, rt.show, rt.context, None, root / "broadcast", ctx_path)
+    next_guide = 0
     try:
         while True:
+            if a.ticker_guide and time.monotonic() >= next_guide:
+                next_guide = time.monotonic()+20
+                try:
+                    from .editorial import publish_guide
+                    publish_guide(root, time.time())
+                except Exception:
+                    print("Ticker guide unavailable, previous guide expires automatically", file=sys.stderr)
             pub.renderer = renderer_for()
             meta = pub.step()
             if a.once:

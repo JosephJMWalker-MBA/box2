@@ -3,12 +3,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from tools.jetson import box2_stage_gate as G
+from tools.jetson import box2_stage_gate as G, box2_quality as Q
 
 
 class QualityTests(unittest.TestCase):
     def test_repeat_and_latency(self):
-        q = G.Quality()
+        q = Q.Quality()
         snap = SimpleNamespace(last_speech_mono=4, updated_mono=5.25, is_final=True)
         frame = SimpleNamespace(shape=(360, 640, 3))
         self.assertTrue(q.see(frame, 10, True))
