@@ -1,0 +1,8 @@
+{
+  "title": "Compare stage occupancy against framing and count fresh camera frames",
+  "summary": "Apply after r2. Optional shadow uses the calibrated R2 detector without handing it the microphone. Never turn a repeated decode into new evidence. Gate caption visibility with the same authority, source and presence decision and measure crop, decode cadence, input peaks and empty audio pulls.",
+  "bases": ["prod", "p1r"],
+  "files": {"test_q1_stage_quality.py": "tools/jetson/tests/test_q1_stage_quality.py"},
+  "patches": ["quality.patch"],
+  "tests": ["tools.jetson.tests.test_q1_stage_quality"]
+}

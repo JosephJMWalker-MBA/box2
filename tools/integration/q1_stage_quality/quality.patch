@@ -1,0 +1,170 @@
+diff --git a/tools/jetson/box2_stage_gate.py b/tools/jetson/box2_stage_gate.py
+index 648df38..d192f4e 100644
+--- a/tools/jetson/box2_stage_gate.py
++++ b/tools/jetson/box2_stage_gate.py
+@@ -71,4 +71,38 @@ def load_calibrations(path: Path):
+ 
+ 
++class Quality:
++    """One sample per actual acquisition, no camera I/O or saved media."""
++    def __init__(self):
++        self.previous = None
++        self.last = self.crop = self.shape = None
++        self.fresh = self.repeated = 0
++
++    def see(self, frame, seq, fresh):
++        self.crop = None
++        self.shape = list(reversed(frame.shape[:2])) if frame is not None and fresh else None
++        if self.shape is None or seq is None:
++            return False
++        if seq == self.last:
++            self.repeated += 1
++            return False
++        self.fresh += 1
++        self.last = seq
++        return True
++
++    def report(self, now, snap, visible):
++        rate = None
++        if self.shape and self.previous and self.last is not None:
++            t, seq = self.previous
++            if now > t and self.last >= seq:
++                rate = round((self.last - seq) / (now - t), 2)
++        self.previous = (now, self.last) if self.shape and self.last is not None else None
++        lag = None
++        if visible and 0 < snap.last_speech_mono <= snap.updated_mono <= now:
++            lag = round(1000 * (snap.updated_mono - snap.last_speech_mono))
++        return dict(input_px=self.shape, crop_px=self.crop if self.shape else None, decode_fps=rate,
++                    fresh_renders=self.fresh, repeated_renders=self.repeated,
++                    caption_result_ms=lag, caption_final=snap.is_final if lag is not None else None)
++
++
+ class StageGate:
+     def __init__(self, *, occupancy: bool = False, hold: bool = False, folder: Optional[Path] = None,
+@@ -76,4 +110,5 @@ class StageGate:
+                  mono: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
+                  start_thread: bool = True):
++        self.shadow = False
+         self.occupancy_on, self.hold_on = bool(occupancy), bool(hold and folder is not None)
+         self.folder = Path(folder).expanduser() if folder is not None else None
+@@ -113,7 +148,14 @@ class StageGate:
+         sc = sc if isinstance(sc, dict) else {}
+         home = Path.home() / "box2-programming"
+-        return cls(occupancy=bool(sc.get("occupancy")), hold=bool(sc.get("hold")),
++        enabled = sc.get("occupancy", False)
++        shadow = sc.get("shadow", False)
++        if type(enabled) is not bool or type(shadow) is not bool or (enabled and shadow):
++            raise ValueError("choose one stage decision source")
++        gate = cls(occupancy=enabled or shadow, hold=bool(sc.get("hold")),
+                    folder=Path(sc.get("folder") or home / "stage"),
+                    calibration=Path(sc.get("calibration") or home / "stage_floor.json"), **kw)
++        gate.shadow = shadow
++        gate.occupancy_on = enabled
++        return gate
+ 
+     # ------------------------------------------------------------------------------------ occupancy
+@@ -142,6 +184,7 @@ class StageGate:
+         if self.policy is None:
+             return "unknown"
+-        now = self.mono() if now is None else now
+         with self._lock:
++            # Renderer and mixer share the same policy. Read time after taking its lock.
++            now = self.mono() if now is None else now
+             self.policy.poll(now)
+             return self.policy.state
+@@ -218,5 +261,6 @@ class StageGate:
+     def snapshot(self) -> Dict[str, Any]:
+         out: Dict[str, Any] = {"occupancy": self.occupancy_on, "hold_switch": self.hold_on, "errors": self.errors}
+-        if self.occupancy_on:
++        out["shadow"] = self.shadow
++        if self.occupancy_on or self.shadow:
+             out.update(state=self.state(), view=self._view_now, reason=self.reason)
+             if self.sampler is not None:
+diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
+index 898dc97..c2eed34 100644
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -863,4 +863,5 @@ class BroadcastAudioMixer:
+         self._last_mic_chunk_mono = time.monotonic()
+         self._raw_pre_mix_dbfs = -90.0
++        self._missing_mic_chunks = self._hot_input_chunks = 0
+         self.mic_verdict = verify_audio_provenance(
+             self.audio_policy,
+@@ -1570,4 +1571,11 @@ class BroadcastAudioMixer:
+                     self._mic_stage_gate = 0.0
+ 
++                if self.mic_verdict.authorized and is_onstage and not isolating and self._room_audio_allowed():
++                    if mic_raw is None:
++                        self._missing_mic_chunks += 1
++                    elif np is not None:
++                        pcm = np.frombuffer(mic_raw, dtype=np.int16)
++                        if pcm.size and (pcm.min() <= -32768 or pcm.max() >= 32767):
++                            self._hot_input_chunks += 1
+                 if mic_raw is not None and np is not None:
+                     mic_i16 = np.frombuffer(mic_raw, dtype=np.int16).reshape(-1, 2)
+@@ -1705,4 +1713,7 @@ class BroadcastAudioMixer:
+                 self.stats.update(
+                     mic_dbfs=round(mic_dbfs, 1),
++                    mic_missing_chunks=self._missing_mic_chunks,
++                    mic_full_scale_chunks=self._hot_input_chunks,
++                    mic_gate_target=round(target_mic_gate, 3),
+                     mic_gated=bool(self._mic_stage_gate < 0.05),
+                     mic_authority=self.mic_verdict.status_code,
+@@ -1906,4 +1917,5 @@ class PrimaryCameraReader:
+         with self._lock:
+             age = time.monotonic() - self.last_frame_mono
++            self.delivered_seq = self.frame_seq
+             frame = self.latest_frame.copy() if self.latest_frame is not None else None
+         return frame, (age < 1.5)
+@@ -3356,4 +3368,5 @@ class DirectorStream:
+         # R2: occupancy for the stage microphone and the stage director's hold; both off unless config enables.
+         self.stage_gate = box2_stage_gate.StageGate.from_config(cfg)
++        self.quality = box2_stage_gate.Quality()
+         start_state = read_state()
+         self._decision, self.authorities, self.schedule, self.auth_policy = current_decision(
+@@ -4086,4 +4099,5 @@ class DirectorStream:
+                 frame, is_fresh = self.cam_reader.get_frame() if self.authorities.room_video else (None, False)
+                 room_frame = frame is not None
++                new_image = self.quality.see(frame, getattr(self.cam_reader, "delivered_seq", None), is_fresh)
+                 if room_frame:
+                     self._last_room_frame_mono = cur_mono
+@@ -4118,5 +4132,5 @@ class DirectorStream:
+                     onstage_count = 0
+                     # R2: body evidence for stage occupancy (5 a second, in a worker thread; off: nothing).
+-                    if is_fresh:
++                    if new_image and self.authorities.face_tracking and self.authorities.room_audio:
+                         self.stage_gate.offer(frame, cur_mono, self._ptz_target, self._active_optical_zoom_pos,
+                                               moving=cur_mono < self._ptz_slew_until)
+@@ -4306,4 +4320,5 @@ class DirectorStream:
+                         if x2 > x1 + 10 and y2 > y1 + 10:
+                             cropped = frame[y1:y2, x1:x2]
++                            self.quality.crop = [int(x2-x1), int(y2-y1)]
+                             rendered = cv2.resize(cropped, (self.out_w, self.out_h), interpolation=cv2.INTER_LINEAR)
+                         else:
+@@ -4335,5 +4350,8 @@ class DirectorStream:
+ 
+                     # Big punchy live stand-up captions at bottom-center (only when performer is onstage)
+-                    self.caption_overlay.draw(rendered, is_performer_framed=is_performer_framed, now_mono=cur_mono)
++                    captions_present = (self.authorities.asr and self.authorities.room_audio
++                                        and self.audio_mixer.mic_verdict.authorized
++                                        and self.stage_gate.onstage(is_performer_framed))
++                    self.caption_overlay.draw(rendered, is_performer_framed=captions_present, now_mono=cur_mono)
+ 
+                 if self.current_view_mode == "privacy":
+@@ -4362,4 +4380,9 @@ class DirectorStream:
+                         mic_q_ms = max(0.0, (len(self.audio_mixer._mic_queue) - 2) * 50.0)
+                     cap_snap_i = self.caption_engine.get_snapshot()
++                    quality = self.quality.report(cur_mono, cap_snap_i, self.authorities.asr and
++                                                  self.authorities.room_audio and not stage_hold)
++                    quality.update(framed=self._is_performer_framed, audio_queue_ms=mic_q_ms)
++                    self.stats["quality"] = quality
++                    # Preserve the existing watchdog's input. This legacy value is age, not result latency.
+                     asr_lag = max(0.0, (cur_mono - cap_snap_i.updated_mono) * 1000.0) if (self._is_performer_framed and cap_snap_i.updated_mono > 0) else 0.0
+                     sig_snap = self.integrity_monitor.evaluate(
+@@ -4452,4 +4475,6 @@ class DirectorStream:
+         self._stop_event.set()
+         self.cam_reader.stop()
++        if getattr(self, "stage_gate", None):
++            self.stage_gate.stop()
+         self.audio_mixer.stop()
+         self.caption_engine.stop()

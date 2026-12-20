@@ -106,5 +106,31 @@
       },
       "commit": "fa892111aea7fd026990ad8aaa0810c6e3b2f64a"
     }
+  },
+  "r2,q1": {
+    "p1r": {
+      "changed": {
+        "tools/jetson/box2_occupancy_detector.py": "fcfeae089fc04903e0683ca4664b7cbd98c1ec99a530ad5757af8df09e84493a",
+        "tools/jetson/box2_occupancy_policy.py": "bdda8fa69311ec5ee91448949e6996071f18252fa63981861e05e0a6dcbb88db",
+        "tools/jetson/box2_stage_gate.py": "0aef4868192f05b8ec39dfb551f0fa06c669e9d13d6700c32941393ff2761c0c",
+        "tools/jetson/box2_stream.py": "47c8dfb84966fea7463dc9af26d817581b3b769a0f55c6368903341c505e1fbd",
+        "tools/jetson/install_service.sh": "e0efa8142e97d740bceaf6522d8fc17f12c34974c5b4519539a95dac2c9bf1f0",
+        "tools/jetson/tests/test_q1_stage_quality.py": "3512a572347b2c00deb97513ea1cfca6490243475dbf70b99df80707bc7148b9",
+        "tools/jetson/tests/test_r2_stage_gate.py": "e5ea7e0f6227ece63a214e8439035ffe730c14660a60222b05da2779a4ba321c"
+      },
+      "commit": "056246a42a1ce7ce95af6e3e2b734adbdfada67f"
+    },
+    "prod": {
+      "changed": {
+        "tools/jetson/box2_occupancy_detector.py": "fcfeae089fc04903e0683ca4664b7cbd98c1ec99a530ad5757af8df09e84493a",
+        "tools/jetson/box2_occupancy_policy.py": "bdda8fa69311ec5ee91448949e6996071f18252fa63981861e05e0a6dcbb88db",
+        "tools/jetson/box2_stage_gate.py": "0aef4868192f05b8ec39dfb551f0fa06c669e9d13d6700c32941393ff2761c0c",
+        "tools/jetson/box2_stream.py": "7c5b99b197f70b4e6eb7cff25ef30d38c404036cb3e8ff9344f0d70ffcd005fe",
+        "tools/jetson/install_service.sh": "e0efa8142e97d740bceaf6522d8fc17f12c34974c5b4519539a95dac2c9bf1f0",
+        "tools/jetson/tests/test_q1_stage_quality.py": "3512a572347b2c00deb97513ea1cfca6490243475dbf70b99df80707bc7148b9",
+        "tools/jetson/tests/test_r2_stage_gate.py": "e5ea7e0f6227ece63a214e8439035ffe730c14660a60222b05da2779a4ba321c"
+      },
+      "commit": "85dc30cd011249b0f1ba0646e9b90952aec00034"
+    }
   }
 }
