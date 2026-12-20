@@ -7,7 +7,8 @@ from stage_director.core import BookingSnapshot
 from tools.jetson.box2_authority import (AuthorityPolicy, AuthorityState, ShowSchedule,
                                          authorities_for, resolve_mode)
 from tools.jetson.box2_stage import Entry
-from tools.stage_events.performer import Evidence, Event, FloorFrame, Journal, PerformerSessions
+from tools.stage_events.performer import (Evidence, Event, ExtensionReservation, FloorFrame, Journal,
+                                          PerformerSessions)
 from tools.stage_occupancy.policy import FloorCalibration, Observation, PersonBox
 
 from .framing_replay import replay
@@ -33,13 +34,19 @@ def kernel(utc=EPOCH, **state):
     return AuthorityState(mode, authorities_for(mode.mode, policy), policy, schedule)
 
 
-def assignment(epoch=EPOCH, ref="A", length=600):
+def assignment(epoch=EPOCH, ref="A", length=600, setup_s=0, turnover_s=0):
     b = BookingSnapshot(ref, 1, epoch, epoch + timedelta(seconds=length),
                         epoch - timedelta(seconds=10), epoch + timedelta(seconds=900),
                         60, "public", True, True, True, True)
     return Evidence(b, Entry(ref, allotted_s=60, state="checked_in", source="booking"),
                     kernel(epoch), 0, authenticated=True, assigned_by="host", assigned_at=0, conflict_free=True,
-                    hold_clear=True, verified_mic=True, local_listening=True, successor_waiting=False)
+                    hold_clear=True, verified_mic=True, local_listening=True, successor_waiting=False,
+                    setup_s=setup_s, turnover_s=turnover_s)
+
+
+def reserved(start, extra=30, seq=2):
+    return ExtensionReservation("A", 1, seq, EPOCH + timedelta(seconds=start),
+                                EPOCH + timedelta(seconds=start + extra), confirmed=True)
 
 
 def intro(t=1, seq=1, **kwargs):
@@ -52,10 +59,11 @@ def host(kind, t=1, seq=2, **kwargs):
 
 
 class Venue:
-    def __init__(self, epoch=EPOCH, *, enabled=True, length=600):
+    def __init__(self, epoch=EPOCH, *, enabled=True, length=600, max_set_s=3600):
         self.epoch = epoch
         self.journal = Journal()
-        self.session = PerformerSessions(epoch, FLOOR, self.journal, source_id="fixed", enabled=enabled)
+        self.session = PerformerSessions(epoch, FLOOR, self.journal, source_id="fixed",
+                                         enabled=enabled, max_set_s=max_set_s)
         self.e = assignment(epoch, length=length)
 
     def tick(self, t, event=None, people=(BODY,), **changes):
@@ -173,6 +181,9 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual((result.phase, result.cue), ("ended", "clear"))
         self.assertFalse(result.mic or result.captions or result.started)
         self.assertEqual(v.session.recorder.names(), ["light_on", "go", "light_off"])
+        self.assertFalse(result.illumination_on)
+        self.assertEqual(result.indicator, "clear")
+        self.assertEqual(v.session.indications.names()[-1], "clear")
 
     def test_replay_with_independent_floor_survives_face_loss_and_pauses(self):
         v = Venue()
@@ -230,6 +241,16 @@ class SafetyTests(unittest.TestCase):
         v = Venue()
         v.start()
         self.assertClosed(v.tick(2, assigned_at=1.5), v)
+
+    def test_departure_before_go_invalidates_the_prior_assignment(self):
+        v = Venue()
+        v.tick(0)
+        self.assertEqual(v.tick(.5).phase, "ready")
+        v.tick(1, people=(OUTSIDE,))
+        v.tick(1.5, people=(OUTSIDE,))
+        v.tick(2)
+        self.assertFalse(v.tick(2.5, intro(2.5)).started)
+        self.assertTrue(v.tick(3, host("manual", 3), assigned_at=2.75).started)
 
     def test_preassigned_successor_needs_confirmation_after_clear_floor(self):
         v = Venue(length=60)
@@ -320,7 +341,7 @@ class ClockTests(unittest.TestCase):
         v.e = replace(v.e, successor_waiting=True)
         self.assertEqual(v.run(2, 60).phase, "active")
         self.assertEqual(v.tick(61).cue, "wrap")
-        self.assertEqual(v.tick(62, host("extend", 62, extra_s=30)).reason, "extension refused")
+        self.assertEqual(v.tick(62, host("extend", 62, extra_s=30), extension=reserved(62)).reason, "extension refused")
         self.assertEqual(v.run(63, 120).phase, "wrap")  # +59s, across midnight
         out = v.tick(121)
         self.assertTrue(out.handoff_pending)
@@ -352,14 +373,15 @@ class ClockTests(unittest.TestCase):
             v = Venue(length=100)
             v.start()
             event = host("extend", 2, extra_s=seconds, origin=origin)
-            self.assertEqual(v.tick(2, event, successor_waiting=waiting).reason, "extension refused")
+            self.assertEqual(v.tick(2, event, successor_waiting=waiting,
+                                        extension=reserved(61, seconds)).reason, "extension refused")
             self.assertEqual(v.run(3, 61).phase, "wrap")
 
     def test_explicit_extension_replaces_wrap_without_restarting_clock(self):
         v = Venue(length=100)
         v.start()
         v.run(2, 61)
-        out = v.tick(62, host("extend", 62, extra_s=30))
+        out = v.tick(62, host("extend", 62, extra_s=30), extension=reserved(62))
         self.assertEqual((out.reason, out.cue, out.elapsed_s), ("extended", "timer", 61))
         self.assertEqual(v.run(63, 91).phase, "active")
         self.assertEqual(v.tick(92).phase, "wrap")
@@ -373,11 +395,20 @@ class ClockTests(unittest.TestCase):
         self.assertTrue(v.tick(65, successor_waiting=True).handoff_pending)
         v = Venue(length=60)
         v.tick(55)
-        v.tick(56)
+        preview = v.tick(56)
+        self.assertEqual((preview.phase, preview.cue, preview.remaining_s), ("ready", "shortened", 4))
+        self.assertTrue(preview.shortened)
+        self.assertFalse(preview.mic or preview.started)
+        self.assertEqual(v.session.indications.events, [])
         late = v.tick(57, intro(57))
         self.assertTrue(late.mic)
         self.assertEqual((late.remaining_s, late.slot_left_s), (3, 3))
+        self.assertEqual(late.end_utc, preview.end_utc)
+        self.assertEqual(late.cue, "wrap_soon")
+        self.assertEqual(v.session._hub.director.cur.expires_at, 60)
+        self.assertEqual(v.session._hub.display_cue["remaining_s"], 3)
         self.assertFalse(v.run(58, 60).mic)
+        self.assertEqual(v.session.indications.names(), ["go", "clear"])
 
     def test_exit_during_wrap_and_restart_do_not_leak_a_wrap_cue(self):
         for restart in (False, True):
@@ -408,3 +439,166 @@ class ClockTests(unittest.TestCase):
             v = Venue(epoch)
             self.assertTrue(v.start().mic)
             self.assertFalse(v.tick(2).mic)
+
+
+class ReservationTests(unittest.TestCase):
+    def test_first_short_tick_is_only_a_preview_even_for_manual_start(self):
+        for start in (intro(2), host("manual", 2, 1)):
+            v = Venue(length=61)
+            v.tick(0)
+            self.assertFalse(v.tick(1).shortened)
+            offer = v.tick(2, start)
+            self.assertEqual((offer.cue, offer.remaining_s), ("shortened", 59))
+            self.assertEqual(v.session.recorder.events, [])
+            self.assertFalse(v.tick(2.25, start).started)
+            self.assertFalse(v.tick(2.5, intro(2, 2)).started)  # captured before notice
+            run = v.tick(3, intro(3, 3))
+            self.assertEqual((run.started, run.remaining_s, run.end_utc), (True, 58, offer.end_utc))
+
+    def test_changed_deadline_needs_another_notice_and_a_fresh_event(self):
+        v = Venue(length=60)
+        v.tick(50)
+        v.tick(51)
+        v.e = replace(v.e, booking=replace(v.e.booking, revision=2,
+                                          expires_at_utc=EPOCH + timedelta(seconds=56)))
+        out = v.tick(52, intro(52, revision=2))
+        self.assertEqual((out.cue, out.remaining_s, out.started), ("shortened", 4, False))
+        self.assertTrue(v.tick(53, intro(53, 2, revision=2)).started)
+        self.assertFalse(v.run(54, 56).mic)
+
+    def test_setup_and_turnover_are_reserved_separately(self):
+        v = Venue()
+        v.e = assignment(length=75, setup_s=5, turnover_s=10)
+        v.tick(3)
+        self.assertEqual(v.tick(4, intro(4)).phase, "eligible")
+        start = v.tick(5, intro(5, 2))
+        self.assertEqual((start.remaining_s, start.slot_left_s), (60, 70))
+        self.assertFalse(start.shortened)
+        self.assertEqual(v.run(6, 49).cue, "timer")
+        self.assertEqual(v.tick(50).cue, "wrap_soon")
+        self.assertEqual(v.run(51, 64).remaining_s, 1)
+        stop = v.tick(65, host("extend", 65, 3, extra_s=30), successor_waiting=True)
+        self.assertTrue(stop.handoff_pending)
+        self.assertEqual((stop.phase, stop.cue, stop.indicator), ("ended", "clear", "clear"))
+        self.assertEqual(v.journal.through, EPOCH + timedelta(seconds=75))
+        self.assertFalse(v.tick(66, intro(66, 4)).mic)
+
+    def test_missing_or_insufficient_capacity_never_borrows_the_next_slot(self):
+        for setup, turnover in ((5, 6), (None, 1), (2, None), (0, -1), (True, 0)):
+            v = Venue()
+            v.e = assignment(length=70, setup_s=setup, turnover_s=turnover)
+            self.assertEqual(v.start().phase, "ended")
+            self.assertEqual(v.session.indications.events, [])
+        v = Venue(length=60)
+        v.tick(58)
+        v.tick(59)
+        self.assertFalse(v.tick(59.25, intro(59.25)).started)
+        self.assertFalse(v.tick(60, intro(60, 2)).mic)
+        self.assertEqual(v.session.recorder.events, [])
+
+    def test_grace_ends_at_protected_turnover_and_cannot_be_extended_into_it(self):
+        v = Venue()
+        v.e = assignment(length=100, turnover_s=10)
+        v.start()
+        out = v.tick(2, host("extend", 2, extra_s=30), extension=reserved(61))
+        self.assertEqual(out.reason, "extension refused")  # 91 fits gross time only
+        self.assertEqual(v.run(3, 89).indicator, "wrap")
+        self.assertEqual(v.session.indications.events[-1], (61, "wrap", 90))
+        self.assertFalse(v.tick(90).mic)
+        self.assertEqual(v.session.indications.names()[-1], "clear")
+
+    def test_receipt_must_match_booking_revision_request_and_exact_span(self):
+        valid = reserved(61)
+        for receipt in (None, replace(valid, confirmed=False), replace(valid, ref="B"),
+                        replace(valid, revision=2), replace(valid, request_seq=7),
+                        reserved(60), reserved(62), reserved(61, 31)):
+            with self.subTest(receipt=receipt):
+                v = Venue()
+                v.start()
+                denied = v.tick(2, host("extend", 2, extra_s=30), extension=receipt)
+                self.assertEqual((denied.reason, denied.remaining_s), ("extension refused", 59))
+                replay = v.tick(2.5, host("extend", 2, extra_s=30), extension=valid)
+                self.assertEqual(replay.remaining_s, 58.5)
+
+    def test_reserved_increment_ends_at_exclusive_limit_and_never_restarts_go(self):
+        v = Venue(length=91)
+        v.start()
+        out = v.tick(2, host("extend", 2, extra_s=30), extension=reserved(61))
+        self.assertEqual((out.reason, out.remaining_s), ("extended", 89))
+        self.assertEqual(out.end_utc, EPOCH + timedelta(seconds=91))
+        self.assertEqual(v.run(3, 90).cue, "wrap_soon")
+        self.assertEqual(v.tick(91).phase, "ended")
+        self.assertEqual(v.session.indications.names(), ["go", "clear"])
+
+    def test_exact_expiry_authorization_does_not_toggle_illumination(self):
+        v = Venue()
+        v.start()
+        v.run(2, 60)
+        out = v.tick(61, host("extend", 61, extra_s=30), extension=reserved(61))
+        self.assertEqual((out.phase, out.remaining_s, out.elapsed_s), ("active", 30, 60))
+        self.assertEqual(v.session.indications.names(), ["go", "clear"])
+        self.assertEqual(v.session.recorder.names(), ["light_on", "go"])
+
+    def test_change_to_reserved_margins_cannot_move_the_fence(self):
+        v = Venue()
+        v.e = assignment(length=100, turnover_s=15)
+        v.start()
+        out = v.tick(2, turnover_s=0, booking=replace(v.e.booking, revision=2))
+        self.assertEqual((out.phase, out.indicator, out.mic), ("ended", "clear", False))
+        self.assertEqual(v.session.indications.names(), ["go", "clear"])
+
+    def test_maximum_is_bounded_and_includes_grace(self):
+        for cap in (59, 3601, True, 60.5):
+            with self.assertRaises(ValueError):
+                Venue(max_set_s=cap)
+        v = Venue(max_set_s=75)
+        v.start()
+        out = v.tick(2, host("extend", 2, extra_s=30), extension=reserved(61))
+        self.assertEqual(out.reason, "extension refused")
+        self.assertEqual(v.run(3, 75).phase, "wrap")
+        self.assertEqual(v.tick(76).phase, "ended")
+        v = Venue(length=4000)
+        v.e = replace(v.e, booking=replace(v.e.booking, stage_seconds=3601),
+                      entry=replace(v.e.entry, allotted_s=3601))
+        self.assertFalse(v.start().started)
+
+    def test_one_hour_allotment_even_if_the_reservation_has_more_space(self):
+        v = Venue(length=4000)
+        v.e = replace(v.e, booking=replace(v.e.booking, stage_seconds=3600,
+                                          expires_at_utc=EPOCH + timedelta(seconds=4000)),
+                      entry=replace(v.e.entry, allotted_s=3600))
+        self.assertEqual(v.start().remaining_s, 3600)
+        request = host("extend", 2, extra_s=30)
+        self.assertEqual(v.tick(2, request, extension=reserved(3601)).reason, "extension refused")
+        self.assertEqual(v.run(3, 3600).cue, "wrap_soon")
+        self.assertEqual(v.tick(3601).phase, "ended")
+
+    def test_semantic_acknowledgements_are_independent_of_illumination(self):
+        v = Venue()
+        start = v.start()
+        self.assertTrue(start.illumination_on)
+        self.assertEqual(start.indicator, "go")
+        self.assertEqual(v.tick(1.5, intro(1.5, 2)).indicator, "go")
+        active = v.tick(2)
+        self.assertEqual((active.indicator, active.illumination_on), ("clear", True))
+        self.assertEqual(v.run(3, 60).cue, "wrap_soon")
+        wrap = v.tick(61)
+        self.assertEqual((wrap.indicator, wrap.illumination_on), ("wrap", False))
+        ext = v.tick(62, host("extend", 62, 3, extra_s=30), extension=reserved(62, seq=3))
+        self.assertEqual((ext.indicator, ext.illumination_on), ("clear", True))
+        self.assertEqual(v.session.indications.events,
+                         [(1, "go", 2), (2, "clear", None), (61, "wrap", 121), (62, "clear", None)])
+
+    def test_stop_revocation_and_restart_clear_wrap_acknowledgement(self):
+        for why in ("stop", "authority", "restart"):
+            v = Venue()
+            v.start()
+            self.assertEqual(v.run(2, 61).indicator, "wrap")
+            if why == "restart":
+                out = v.session.restart()
+            elif why == "authority":
+                out = v.tick(62, kernel=kernel(private=True))
+            else:
+                out = v.tick(62, host("stop", 62))
+            self.assertEqual((out.indicator, out.cue, out.mic), ("clear", "clear", False))
+            self.assertEqual(v.session.indications.names(), ["go", "clear", "wrap", "clear"])

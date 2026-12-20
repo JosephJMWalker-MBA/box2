@@ -17,7 +17,7 @@ from tools.jetson.box2_authority import (OWNER_DECISION_REF, Authorities, Author
                                          ModeDecision, OperatingMode, ShowSchedule, authorities_for)
 from tools.jetson.box2_stage import Entry
 from tools.occupancy_integration.gate import OccupancyGate
-from tools.stage_occupancy.policy import (INSIDE, VACANT, Authority, FloorCalibration,
+from tools.stage_occupancy.policy import (INSIDE, OCCUPIED, VACANT, Authority, FloorCalibration,
                                           Observation, OccupancyPolicy)
 
 from .actuators import FakeAlarm, FakeLight, FakePresets, FakeRouter, Recorder
@@ -27,6 +27,8 @@ from .hub import StageHub
 # Proposed bounds for this simulation. No change to the kernel or live config.
 MAX_AGE_S = 1.0
 MAX_ATTEMPTS = 3
+GO_S = 1.0
+WRAP_WARNING_S = 15
 SHOW = ShowSchedule(weekdays=frozenset({0, 2, 3, 4, 5, 6}))
 DENIED = Authority("off", False, False)
 
@@ -36,6 +38,17 @@ class FloorFrame(Observation):
     """Mock capture metadata from one designated floor source, never a poll counter."""
     source_id: str
     frame_id: int
+
+
+@dataclass(frozen=True)
+class ExtensionReservation:
+    """Synthetic queue receipt for one exact increment inside the original reservation."""
+    ref: str
+    revision: int
+    request_seq: int
+    start_utc: datetime
+    end_utc: datetime
+    confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,6 +66,9 @@ class Evidence:
     verified_mic: bool = False
     local_listening: bool = False   # separate permission to evaluate an introduction
     successor_waiting: bool | None = None
+    setup_s: int | None = None       # explicitly booked, including explicit zero
+    turnover_s: int | None = None
+    extension: ExtensionReservation | None = None
 
 
 @dataclass(frozen=True)
@@ -95,7 +111,11 @@ class Decision:
     started: bool = False           # edge, never a queued or repeatable GO
     handoff_pending: bool = False
     remaining_s: float = 0           # allotted time, capped by the hard slot fence
-    slot_left_s: float = 0
+    slot_left_s: float = 0          # gross reservation, including protected turnover
+    shortened: bool = False
+    end_utc: datetime | None = None  # effective performance deadline, excludes grace
+    illumination_on: bool = False    # inherited fake stage light
+    indicator: str = "clear"         # independent acknowledgement: go | wrap | clear
 
 
 def _number(value):
@@ -106,22 +126,36 @@ class PerformerSessions:
     """One synthetic venue. UTC is anchored once to the injected monotonic clock."""
 
     def __init__(self, epoch: datetime, floor: FloorCalibration, journal: Journal,
-                 *, source_id: str, enabled: bool = False):
+                 *, source_id: str, enabled: bool = False, max_set_s: int = int(MAX_SET_S)):
         if epoch.utcoffset() != timedelta(0):
             raise ValueError("a UTC show clock is required")
         if not isinstance(source_id, str) or not source_id.strip() or not isinstance(floor, FloorCalibration):
             raise ValueError("one calibrated floor source is required")
+        if type(max_set_s) is not int or not 60 <= max_set_s <= MAX_SET_S:
+            raise ValueError("the offline limit must be 60–3600 whole seconds")
+        self._max_set_s = max_set_s
         self.epoch, self._floor, self._journal = epoch, floor, journal
         self._source_id = source_id
         self._enabled = enabled is True
         self._now = 0.
         self.recorder = Recorder(lambda: self._now)
+        self.indications = Recorder(lambda: self._now)
+        self._indicator = "clear"
         self._reset()
+
+    def _indicate(self, state, until=None):
+        """Record an immediate fake acknowledgement with an exclusive expiry."""
+        if state != self._indicator:
+            self.indications.add(state, until)
+            self._indicator = state
 
     def _reset(self):
         self._authority = DENIED
         self._booking = BookingDirector()
         self._bound = None
+        self._indicate("clear")
+        self._offer = None
+        self._hard_stop = None
         self._ready_since = None
         self._listening_since = None
         self._snapshot = None
@@ -149,7 +183,8 @@ class PerformerSessions:
 
     def restart(self):
         """Drop all transient state. The caller retains only the synthetic journal."""
-        self._journal.must_clear = True
+        if isinstance(self._journal, Journal):
+            self._journal.must_clear = True
         return self._end("restart")
 
     def _check(self, e, utc):
@@ -179,16 +214,21 @@ class PerformerSessions:
             return "outside public authority"
         if (not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", b.booking_id)
                 or type(b.revision) is not int or type(b.stage_seconds) is not int
-                or not 60 <= b.stage_seconds <= MAX_SET_S
+                or not 60 <= b.stage_seconds <= self._max_set_s
                 or entry.source not in ("booking", "walkup") or entry.state != "checked_in"
                 or entry.ref != b.booking_id or entry.allotted_s != b.stage_seconds
                 or any(x is not True for x in (b.checked_in, b.live_consent, b.tracking_consent, b.capture_verified))):
             return "check-in, consent or assignment denied"
-        key = (b.booking_id, b.slot_start_utc, b.slot_end_utc, b.stage_seconds, entry.source)
+        if (any(type(x) is not int or x < 0 for x in (e.setup_s, e.turnover_s))
+                or e.setup_s + b.stage_seconds + e.turnover_s > (b.slot_end_utc - b.slot_start_utc).total_seconds()):
+            return "insufficient or unknown reserved capacity"
+        key = (b.booking_id, b.slot_start_utc, b.slot_end_utc, b.stage_seconds, entry.source,
+               e.setup_s, e.turnover_s)
         if self._bound is not None and key != self._bound:
             return "assignment changed"
         assignment = (e.assigned_by, e.assigned_at)
         if self._assignment != assignment:
+            self._offer = None
             if self._hub.director.cur is not None:
                 return "assignment replaced"
             self._ready_since = self._listening_since = None
@@ -222,7 +262,15 @@ class PerformerSessions:
             return None
         return event
 
-    def _start(self, e, event):
+    def _cutoff(self, e, utc):
+        """Exclusive monotonic limit. A refresh can narrow a running reservation, never refill it."""
+        end = min(e.booking.slot_end_utc - timedelta(seconds=e.turnover_s), e.booking.expires_at_utc,
+                  e.kernel.decision.window[1], e.kernel.schedule.current_window(utc)[1],
+                  SHOW.current_window(utc)[1])
+        cutoff = (end - self.epoch).total_seconds()
+        return min(cutoff, self._hard_stop) if self._hard_stop is not None else cutoff
+
+    def _start(self, e, event, deadline):
         if event is None or event.issued_at < self._ready_since:
             return False
         if event.origin == "local_phrase" and event.kind == "introduction":
@@ -240,28 +288,39 @@ class PerformerSessions:
         b = e.booking
         if not self._command("authorize", e.assigned_by, minutes=b.stage_seconds / 60, ref=b.booking_id):
             return False
+        # authorize validates the booked 1–60 minutes. Narrow the private
+        # authorized set BEFORE start emits any timer, even for sub-minute remnants.
+        c = self._hub.director.cur
+        c.minutes = (deadline - self._now) / 60
         self._journal.through = b.slot_end_utc
         self._journal.must_clear = True
         if not self._command("start", e.assigned_by):
             self._command("cancel", e.assigned_by)
             return False
+        c.expires_at = deadline  # avoid roundoff in the seconds → minutes → seconds conversion
         self.recorder.add("go")
         return True
 
-    def _extend(self, e, event, utc):
+    def _extend(self, e, event):
         c = self._hub.director.cur
         if (e.successor_waiting is not False or event.origin not in COMMANDERS
                 or type(event.extra_s) is not int or not 30 <= event.extra_s <= 1800
                 or event.issued_at < c.started_at):
             return False
-        end = max(c.expires_at, self._now) + event.extra_s
-        if end > c.started_at + MAX_SET_S:
+        start = max(c.expires_at, self._now)
+        end = start + event.extra_s
+        r = e.extension
+        if (end > self._hard_stop or not isinstance(r, ExtensionReservation) or r.confirmed is not True
+                or r.ref != e.booking.booking_id or type(r.revision) is not int or r.revision != e.booking.revision
+                or type(r.request_seq) is not int or r.request_seq != event.seq
+                or r.start_utc != self.epoch + timedelta(seconds=start)
+                or r.end_utc != self.epoch + timedelta(seconds=end)):
             return False
-        limits = (e.booking.slot_end_utc, e.booking.expires_at_utc, e.kernel.decision.window[1],
-                  e.kernel.schedule.current_window(utc)[1], SHOW.current_window(utc)[1])
-        if self.epoch + timedelta(seconds=end) > min(limits):
+        if not self._command("extend", event.origin, minutes=event.extra_s / 60):
             return False
-        return self._command("extend", event.origin, minutes=event.extra_s / 60)
+        c.expires_at = end
+        c.last_remaining = None
+        return True
 
     def step(self, t: float, evidence: Evidence | None, observation: Observation | None,
              event: Event | None = None, *, kill=False) -> Decision:
@@ -294,6 +353,10 @@ class PerformerSessions:
             self._journal.through = b.slot_end_utc
             return self._end(event.kind)
 
+        cutoff = self._cutoff(e, utc)
+        if now >= cutoff:
+            return self._end("reservation or authority limit", waiting=d.cur is not None and e.successor_waiting)
+
         # Check for a missing interval BEFORE a new observation could mask it.
         if d.cur and not hub.mic(now).eligible:
             return self._end("occupancy expired")
@@ -316,44 +379,96 @@ class PerformerSessions:
         if not running and policy.last_usable_t is not None and now - policy.last_usable_t > MAX_AGE_S:
             self._reset()
             return Decision("eligible", "require fresh entry")
+        occupied = policy.state == OCCUPIED
         hub.gate.observe(obs)
         if policy.state == VACANT:
-            if self._journal.must_clear:
+            if occupied or self._journal.must_clear:
                 self._journal.cleared_at = now
                 self._journal.must_clear = False
             if running:
                 return self._end("confirmed exit")
         on_floor = policy.classify(obs) == INSIDE and hub.mic(now).eligible
         if not running:
-            cleared = self._journal.cleared_at
-            if (not on_floor or self._journal.must_clear
-                    or (cleared is not None and e.assigned_at <= cleared)):
-                self._ready_since = self._listening_since = None
-                return Decision("eligible", "awaiting clear floor, fresh assignment or confirmed entry")
-            if self._ready_since is None:
-                self._ready_since = now
-            if e.local_listening is not True or e.kernel.authorities.asr is not True:
-                self._listening_since = None
-            elif self._listening_since is None:
-                self._listening_since = now
-            if not self._start(e, event):
-                return Decision("ready", "awaiting confirmed start")
-        c = d.cur
-        # Keep the Dec 7 grace only inside a still-authorized slot. No mock
-        # alarm or camera move here. The independent enforcement suite owns that.
+            preview = self._prepare(e, event, utc, on_floor, cutoff)
+            if preview is not None:
+                return preview
+            self._hard_stop = min(cutoff, now + self._max_set_s)
+        else:
+            self._hard_stop = cutoff
+        return self._progress(e, event, utc, on_floor, started=not running)
+
+    def _prepare(self, e, event, utc, on_floor, cutoff):
+        """Return a preview or, only on confirmed start, hand off to the single Director clock."""
+        b, now = e.booking, self._now
+        cleared = self._journal.cleared_at
+        if (not on_floor or self._journal.must_clear
+                or (cleared is not None and e.assigned_at <= cleared)
+                or utc < b.slot_start_utc + timedelta(seconds=e.setup_s)):
+            self._offer = self._ready_since = self._listening_since = None
+            return Decision("eligible", "awaiting setup, clear floor, fresh assignment or entry")
+        if self._ready_since is None:
+            self._ready_since = now
+        if e.local_listening is not True or e.kernel.authorities.asr is not True:
+            self._listening_since = None
+        elif self._listening_since is None:
+            self._listening_since = now
+
+        deadline = min(now + b.stage_seconds, cutoff)
+        remaining = deadline - now
+        if remaining < GO_S:
+            return self._end("insufficient time for GO")
+        shortened = deadline < now + b.stage_seconds
+        # Show the exact shortened end first. A trigger on that tick is
+        # consumed, never queued. A changed deadline or revision needs a new preview.
+        if shortened:
+            offer = (b.revision, deadline)
+            if not self._offer or self._offer[0] != offer:
+                self._offer = (offer, now)
+            if event and event.issued_at <= self._offer[1]:
+                event = None
+        else:
+            self._offer = None
+        if self._start(e, event, deadline):
+            return None
+        return Decision("ready", "shortened set" if shortened else "awaiting confirmed start",
+                        cue="shortened" if shortened else "clear", shortened=shortened,
+                        remaining_s=remaining, slot_left_s=(b.slot_end_utc - utc).total_seconds(),
+                        end_utc=self.epoch + timedelta(seconds=deadline))
+
+    def _progress(self, e, event, utc, on_floor, *, started):
+        now, hub = self._now, self._hub
+        d, c = hub.director, hub.director.cur
+        c.expires_at = min(c.expires_at, self._hard_stop)
+        # Never run the director's enforcement path. No alarm or preset commands.
         if now >= c.expires_at + GRACE_S:
             return self._end("grace exhausted", waiting=e.successor_waiting)
-        hub.tick(now)
-        reason = "running" if running else "confirmed start"
+        reason = "confirmed start" if started else "running"
         if event and event.kind == "extend" and on_floor:
-            if self._extend(e, event, utc):
-                c.last_remaining = None
-                hub.tick(now)  # replace a stale wrap cue immediately
-                reason = "extended"
-            else:
-                reason = "extension refused"
-        slot_left = (b.slot_end_utc - utc).total_seconds()
-        return Decision("wrap" if d.phase == GRACE else "active", reason, mic=on_floor,
+            # At exact expiry a reserved increment can still continue the set
+            # without a spurious illumination off/on pair. In grace, extend from now.
+            if now > c.expires_at and d.phase != GRACE:
+                hub.tick(now)
+            reason = "extended" if self._extend(e, event) else "extension refused"
+        hub.tick(now)
+
+        remaining = max(0., c.expires_at - now)
+        wrapping = d.phase == GRACE
+        if not on_floor:
+            self._indicate("clear")
+            cue = "clear"
+        elif wrapping:
+            self._indicate("wrap", min(self._hard_stop, c.expires_at + GRACE_S))
+            cue = "wrap"
+        else:
+            if started:
+                self._indicate("go", now + GO_S)
+            elif now >= c.started_at + GO_S:
+                self._indicate("clear")
+            cue = "wrap_soon" if remaining <= WRAP_WARNING_S else "timer"
+        return Decision("wrap" if wrapping else "active", reason, mic=on_floor,
                         captions=on_floor and e.kernel.authorities.asr is True,
-                        elapsed_s=now - c.started_at, cue=hub.display_cue["cue"], started=not running,
-                        remaining_s=max(0., min(c.expires_at - now, slot_left)), slot_left_s=slot_left)
+                        elapsed_s=now - c.started_at, cue=cue, started=started, remaining_s=remaining,
+                        slot_left_s=(e.booking.slot_end_utc - utc).total_seconds(),
+                        shortened=c.expires_at < c.started_at + e.booking.stage_seconds,
+                        end_utc=self.epoch + timedelta(seconds=c.expires_at),
+                        illumination_on=d.light_on, indicator=self._indicator)
