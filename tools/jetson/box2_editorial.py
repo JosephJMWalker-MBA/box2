@@ -37,6 +37,17 @@ def load(path):
         return json.loads(f.read(LIMIT+1))
 
 
+def active_messages(path):
+    """Recheck the exact opt-in rows locally. A withdrawn, edited or unreadable row vanishes."""
+    try:
+        rows = load(path)["messages"]
+        if not isinstance(rows, list):
+            return set()
+        return {digest(row) for row in rows if isinstance(row, dict)}
+    except Exception:
+        return set()
+
+
 def lines(folder, now):
     """An expired or corrupt cache cannot resurrect old copy, even if the publisher dies."""
     today = datetime.fromtimestamp(now, NY).date().isoformat()
@@ -49,7 +60,13 @@ def lines(folder, now):
             raise ValueError()
         if not isinstance(body["rows"], list) or len(body["rows"]) > 40:
             raise ValueError()
+        allowed = None
         for row in body["rows"]:
+            if "message_review" in row:
+                if allowed is None:
+                    allowed = active_messages(root.parent / "messages.json")
+                if row["message_review"] not in allowed:
+                    continue
             a, b = row["starts"], row["expires"]
             if not all(type(n) in (int, float) and math.isfinite(n) for n in (a,b)):
                 raise ValueError()

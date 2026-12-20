@@ -49,9 +49,18 @@ class Editorial(unittest.TestCase):
         msg["consent_ref"]="sensitive-reference"
         edition = E.prepare(self.draft,messages=[msg])
         self.assertNotIn("sensitive-reference",str(edition))
-        E.approve(self.root,edition,F.digest(edition),self.now)
-        self.assertIn(msg["text"],F.lines(self.root,self.now))
-        self.assertNotIn(msg["text"],F.lines(self.root,self.now+30))
+        editions = self.root/"editions"
+        E.approve(editions,edition,F.digest(edition),self.now)
+        path = self.root/"messages.json"
+        self.assertNotIn(msg["text"],F.lines(editions,self.now))
+        E.store(path,dict(messages=[msg]))
+        self.assertIn(msg["text"],F.lines(editions,self.now))
+        self.assertNotIn(msg["text"],F.lines(editions,self.now+30))
+        for change in (dict(consent_ref=""),dict(end_epoch=self.now),dict(text="Edited")):
+            E.store(path,dict(messages=[dict(msg,**change)]))
+            self.assertNotIn(msg["text"],F.lines(editions,self.now))
+        E.store(path,dict(messages=[]))
+        self.assertNotIn(msg["text"],F.lines(editions,self.now))
         with self.assertRaises(ValueError):
             E.prepare(dict(self.draft,announcements=[dict(kind="booking",text="Book now",expires=self.now+60)]))
 

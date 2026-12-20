@@ -162,6 +162,12 @@ class Traffic(unittest.TestCase):
         self.assertFalse(self.b.pair(first,first+1))
         self.b.archive({"71":"8","72":"9"})
         self.assertTrue(self.b.pair(first,first+1))
+        self.b.archive(None)  # provider error preserves the local historical record
+        self.assertTrue(self.b.pair(first,first+1))
+        self.b.archive({"71":"8"})
+        self.assertFalse(self.b.pair(first,first+1))
+        self.b.archive({})
+        self.assertFalse(self.b.videos)
 
     def test_corrupt_book_must_not_reset_attempts(self):
         with tempfile.TemporaryDirectory() as d:

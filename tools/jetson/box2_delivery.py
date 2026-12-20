@@ -96,10 +96,10 @@ class Book:
             Path(name).unlink(missing_ok=True)
 
     def archive(self, mapping):
-        if mapping:
-            for sid in self.streams.values():
-                if numeric(mapping.get(sid)):
-                    self.videos[sid] = mapping[sid]
+        # A successful lookup supersedes earlier IDs, including when a video
+        # disappeared or a second archive made the association ambiguous.
+        if mapping is not None:
+            self.videos = {sid: mapping[sid] for sid in self.streams.values() if numeric(mapping.get(sid))}
 
     def pair(self, first, second):
         a, b = self.streams.get(str(first)), self.streams.get(str(second))

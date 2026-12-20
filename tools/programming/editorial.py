@@ -68,6 +68,7 @@ def prepare(draft, *, include_jokes=False, messages=()):
         if not math.isfinite(a+b) or not K._active_rows([msg], a, K.TickerContext()):
             raise ValueError("promotion needs valid timing and consent")
         add(msg["text"], a=a, b=b)
+        rows[-1]["message_review"] = feed.digest(msg)
     if len(rows) > 40:
         raise ValueError("too many lines")
     return dict(v=1,date=day.isoformat(),rows=rows)

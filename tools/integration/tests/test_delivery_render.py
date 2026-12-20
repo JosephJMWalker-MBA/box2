@@ -22,6 +22,13 @@ class LocalProgram(unittest.TestCase):
                     home.mkdir()
                     (home/"ticker.json").write_text(json.dumps(dict(editorial_cache=True)))
                     env = dict(os.environ, BOX2_HOME=str(home), HOME=str(home))
+                    # Keep all confirmation, idempotence, private standby and show-start assertions.
+                    check = subprocess.run([sys.executable, "-m", "unittest",
+                                            "tools.jetson.tests.test_m5_console.ControlTests",
+                                            "tools.jetson.tests.test_i14_show_start"],
+                                           cwd=b.worktree, env=env, capture_output=True, text=True, timeout=180)
+                    self.assertEqual(check.returncode,0,check.stderr[:1200])
+                    self.assertNotIn("skipped=",check.stderr)
                     result = subprocess.run([sys.executable, str(b.worktree/"tools/jetson/box2_stream.py"),
                                              "dry-run","--seconds","8","--view","stage"],
                                             cwd=b.worktree,env=env,capture_output=True,text=True,timeout=240)

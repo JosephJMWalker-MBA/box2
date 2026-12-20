@@ -33,6 +33,16 @@ The tracks map to d1, r2 followed by q1, and t1. Here d1 means destination deliv
 
 **Installation boundary** — Keep the verified production tree and service unit, preserve settings, owner data, capture and current rollback inventory using the established guarded workflow. Reconcile a changed hash or an open recording before any cutover. The existing P1 installer accepts only its pinned targets. Never give it these candidate bundles or use the legacy rollback helper. Require a separately approved candidate-specific installation and restore rehearsal before switching production. Restore the exact pre-change files, remove only candidate additions verified by digest, preserve owner data, reverify 35 hashes, confirm effective authorities and recording recovery, then independently verify playback. Leave other tracks untouched.
 
+## Operator check before installing anything
+
+The first approved observation can run on the Mac from a checkout of this PR. Use a separate private directory with the broadcaster file described below. Keep the token on the operator machine. This probe permits only token validation, Get Streams and Get Videos. It does not need permission to change channel metadata.
+
+```sh
+python3 -m tools.m0.observe_twitch --home "$HOME/.box2-observe"
+```
+
+Compare the three samples about 15 seconds apart with contemporaneous Jetson status and a separate player. An observed archive means one public video matched that stream ID at that time. Playback and finalization always remain unverified by this check. The last platform result sets the exit status, 0 for listed, 2 for unknown, 3 for offline. Unknown includes missing credentials. Never restart on this result alone. No settings change, stream key, installation, camera, microphone, service interruption or stage participation is needed.
+
 ## Delivery acceptance sequence
 
 1. Start with observation only, separately approved. The candidate's optional `delivery.mode` is off by default. In `observe`, the legacy publisher remains in charge. Provision a dedicated broadcaster-authorized file named `delivery-oauth.json` in BOX2_HOME, owner only, mode 600, with client_id, access_token and broadcaster_id. Never put secrets in a repository, chat, screenshot or command argument. Identity must validate against CantonRefinery. Access-token renewal is an external prerequisite. Loss of API authorization cannot establish a stream outage.
@@ -61,7 +71,7 @@ For a reviewable edition, work on a private draft. Preview alone writes nothing.
 python3 -m tools.programming.editorial tools/programming/content/history_dec20.json
 ```
 
-Each fact requires a source URL, verification and the correct Eastern calendar date. Add an optional joke only to a private copy. Include `--include-jokes` to review its separate COMEDY line. The owner can rerun with the same options and `--approve-preview` followed by the exact printed digest. Any revision needs a new review. Use authorized expiring booking, music and project rows only. Reference opted-in, expiring, all-phase promotions by message_ids. Withdraw an edition on consent revocation, then review a new one. The review hash binds the preview to the saved version. It does not authenticate other users of the same operating system account.
+Each fact requires a source URL, verification and the correct Eastern calendar date. Add an optional joke only to a private copy. Include `--include-jokes` to review its separate COMEDY line. The owner can rerun with the same options and `--approve-preview` followed by the exact printed digest. Any revision needs a new review. Use authorized expiring booking, music and project rows only. Reference opted-in, expiring, all-phase promotions by message_ids. On withdrawal, expire or remove the source message immediately. The renderer rechecks the reviewed row against messages.json each refresh. Edits, removal, missing consent or an unreadable store suppress that line. For direct copy, withdraw the dated edition and review a replacement. The review hash binds the preview to the saved version. It does not authenticate other users of the same operating system account.
 
 After independent T1 approval, `editorial_cache=true` in ticker.json selects the local edition. Sponsor thanks and the house name survive a missing or expired file. Old jokes are excluded. The optional `--ticker-guide` on the existing panel publisher supplies upcoming schedule lines from program_schedule.json, expiring at the next start or within 60 seconds. No network or generation runs in the renderer.
 

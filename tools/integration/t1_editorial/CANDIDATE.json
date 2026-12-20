@@ -9,7 +9,7 @@
     {
       "from": "tools/jetson/box2_editorial.py",
       "to": "tools/jetson/box2_editorial.py",
-      "sha256": "6384a2c9654d00c10ab2e36dbecfb39dd5a0f0b98af4e7e87bc8c7e075084a69"
+      "sha256": "eb57dca15114186faa9cec87fd86146f7d9e8ab70837725976651374c776efc6"
     }
   ],
   "files": {

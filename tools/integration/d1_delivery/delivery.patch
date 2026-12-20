@@ -1,5 +1,5 @@
 diff --git a/tools/jetson/box2_console.py b/tools/jetson/box2_console.py
-index 8bd643f..b2fd085 100644
+index 8bd643f..6f996be 100644
 --- a/tools/jetson/box2_console.py
 +++ b/tools/jetson/box2_console.py
 @@ -541,5 +541,6 @@ class ConsoleApp:
@@ -10,20 +10,40 @@ index 8bd643f..b2fd085 100644
 +                                    "| Twitch reports " + show.get("twitch", "unknown")]
                                     + [b["text"] for b in show.get("blockers", [])]
                                     + ["Not verified: " + p for p in show.get("problems", [])])
-@@ -548,5 +549,5 @@ class ConsoleApp:
+@@ -548,13 +549,13 @@ class ConsoleApp:
              st["on_air_text"], st["air_class"] = "Stream off: nothing is broadcast.", "off"
          elif auths.get("room_video") and auths.get("room_audio"):
 -            st["on_air_text"], st["air_class"] = "ON AIR: stage camera and microphone (PUBLIC)", "public"
 +            st["on_air_text"], st["air_class"] = "Local stage output (PUBLIC). Check Twitch separately.", "public"
          elif auths.get("room_video"):
              # Issue #14: standby shows the wall sign without room sound; it is not the public stage.
-@@ -554,5 +555,5 @@ class ConsoleApp:
+-            st["on_air_text"], st["air_class"] = ("On air: room camera on the BOX 2 wall sign (no room sound), "
++            st["on_air_text"], st["air_class"] = ("Local output selects the BOX 2 wall sign (no room sound), "
                                                    "house programming. The stage is NOT on air."), "private"
          elif auths.get("room_audio"):
 -            st["on_air_text"], st["air_class"] = "ON AIR: room microphone (PUBLIC)", "public"
 +            st["on_air_text"], st["air_class"] = "Local room microphone output (PUBLIC). Check Twitch separately.", "public"
          else:
-             st["on_air_text"], st["air_class"] = ("On air: house programming only. Nothing from the room is broadcast.",
+-            st["on_air_text"], st["air_class"] = ("On air: house programming only. Nothing from the room is broadcast.",
++            st["on_air_text"], st["air_class"] = ("Local output selects house programming only. Nothing from the room is broadcast.",
+                                                   "private")
+         s = st.get("session")
+@@ -587,6 +588,6 @@ class ConsoleApp:
+             f"<p id=\"mode-reason\" class=\"muted\">{esc(st['reason'])}</p>"
+             "<dl class=\"facts\">"
+-            f"<dt>Room camera on air</dt><dd id=\"room-video\">{yes(st['authorities'].get('room_video'))}</dd>"
+-            f"<dt>Room microphone on air</dt><dd id=\"room-audio\">{yes(st['authorities'].get('room_audio'))}</dd>"
++            f"<dt>Room camera authorized</dt><dd id=\"room-video\">{yes(st['authorities'].get('room_video'))}</dd>"
++            f"<dt>Room microphone authorized</dt><dd id=\"room-audio\">{yes(st['authorities'].get('room_audio'))}</dd>"
+             f"<dt>Recording</dt><dd id=\"recording\">{esc(st['recording_text'])}</dd>"
+             f"<dt>Transcription</dt><dd id=\"transcript\">{esc((s or {}).get('transcript_state', '-'))}</dd>"
+@@ -615,5 +616,5 @@ class ConsoleApp:
+                 "<section id=\"start\" class=\"card\"><h2>Private rehearsal</h2>"
+                 "<p class=\"muted\">Records the stage camera's picture and sound on this device only, with a transcript. "
+-                "Twitch keeps showing house programming; nothing from the room goes on air.</p>"
++                "House programming remains selected locally and nothing from the room goes on air.</p>"
+                 f"<form method=\"post\" action=\"/action/rehearse-private\">{hidden}"
+                 f"<label for=\"minutes\">Minutes</label><input id=\"minutes\" name=\"minutes\" type=\"number\" "
 @@ -632,5 +633,5 @@ class ConsoleApp:
              f"<p id=\"show-verdict\" class=\"onair\">{esc(st.get('show_text', ''))}</p>"
              + (f"<ul>{fixes}</ul>" if fixes else "")
@@ -32,9 +52,30 @@ index 8bd643f..b2fd085 100644
              "from a phone that is not on this network.</p><div class=\"buttons\">"
              + button("show-arm", "ARM tonight's show")
 diff --git a/tools/jetson/box2_control.py b/tools/jetson/box2_control.py
-index 49a7657..a111d48 100644
+index 49a7657..caa6b05 100644
 --- a/tools/jetson/box2_control.py
 +++ b/tools/jetson/box2_control.py
+@@ -237,5 +237,5 @@ def read_status_with_age(paths: Paths, now_epoch: float) -> Tuple[Dict[str, Any]
+ # --------------------------------------------------------------------------- command layer
+ VIEW_MESSAGES = {
+-    "on": "Going live (uninterrupted broadcast + nightly stage schedule): streaming to Twitch.",
++    "on": "Broadcast requested. Check the local encoder and Twitch separately.",
+     "test": "Twitch bandwidth test: the Orin streams to Twitch without going live.",
+     "off": "Stream off.",
+@@ -386,5 +386,5 @@ class Control:
+         msg = (f"PRIVATE REHEARSAL {session['id']} until {until_str}: the stage camera's picture and sound are "
+                "recorded ON THIS DEVICE ONLY" + (" and transcribed" if policy.session_transcription else "") +
+-               ". Nothing from the room goes on air; Twitch keeps showing house programming. "
++               ". Nothing from the room goes on air; House programming remains selected locally. "
+                "Finish: \"box2-stream finish\"; cancel: \"box2-stream cancel\".")
+         if not service_alive(self.paths):
+@@ -648,5 +648,5 @@ class Control:
+                    and str(st.get("desired")) == "on" and not st.get("private") and g is None)
+         if already:
+-            note = "START SHOW: the schedule already has the stage on air (no change)."
++            note = "START SHOW: the schedule already selects the local stage (no change)."
+         else:
+             if str(st.get("desired")) == "test":
 @@ -664,5 +664,5 @@ class Control:
                           already=already)
          if res["verified"]:
@@ -235,3 +276,27 @@ index 0a9583a..1381719 100755
 +    box2_destination.py
      box2_session_cli.py
      box2_console.py
+diff --git a/tools/jetson/tests/test_i14_show_start.py b/tools/jetson/tests/test_i14_show_start.py
+index 4e46763..136b313 100644
+--- a/tools/jetson/tests/test_i14_show_start.py
++++ b/tools/jetson/tests/test_i14_show_start.py
+@@ -305,5 +305,5 @@ class OwnerControlTests(Base):
+         self.write_status()                                               # the stream recovers
+         out = self.ctl().show_start(sleep=self.advance_frames())          # retry: no second state change
+-        self.assertIn("already has the stage on air (no change)", out)
++        self.assertIn("already selects the local stage (no change)", out)
+         self.assertIn("VERIFIED on this device", out)
+         self.assertEqual(self.home.paths.state.read_text(), state_after_first)
+diff --git a/tools/jetson/tests/test_m5_console.py b/tools/jetson/tests/test_m5_console.py
+index 3484775..4e7c91b 100644
+--- a/tools/jetson/tests/test_m5_console.py
++++ b/tools/jetson/tests/test_m5_console.py
+@@ -322,5 +322,7 @@ class ControlTests(ConsoleTestBase):
+         self.assertEqual(self.home.decision().mode.value, "public_stage")
+         _, page = self.request("GET", "/")
+-        self.assertIn(b"ON AIR: stage camera and microphone (PUBLIC)", page)
++        self.assertIn(b"Local stage output (PUBLIC). Check Twitch separately.", page)
++        self.assertIn(b"Twitch reports unknown", page)
++        self.assertNotIn(b"ON AIR: stage camera and microphone (PUBLIC)", page)
+         self.post("/action/restore-standby")
+         self.assertEqual(self.home.decision().mode.value, "standby")

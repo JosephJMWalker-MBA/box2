@@ -289,7 +289,7 @@ class Destination:
                 sid = self.book.streams.get(str(slot.start))
                 result.update(status=self.cycle.state, attempts=len(self.book.attempts),
                               publisher="running" if r.connected() else "disconnected",
-                              vod_id=self.book.videos.get(sid, ""), bytes_to_publisher=r.bytes_out)
+                              vod_id=(w.archives or {}).get(sid, ""), bytes_to_publisher=r.bytes_out)
                 if action in ("disconnect","connect"):
                     self.notify("destination_"+action, session=slot.start, profile=slot.profile)
         except Exception:
