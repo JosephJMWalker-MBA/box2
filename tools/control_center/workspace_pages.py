@@ -12,8 +12,7 @@ from __future__ import annotations
 
 import os
 import secrets
-import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -477,7 +476,7 @@ class Pages:
                                     url=form.get("url", "").strip() if reported else "",
                                     published=form.get("published", "").strip() if reported else "",
                                     verified_by=form.get("verified_by", "").strip() if reported else "",
-                                    verified_at=(time.strftime("%Y-%m-%d") if reported else ""),
+                                    verified_at=(datetime.fromtimestamp(self.cc.clock(), self.cc.tz).date().isoformat() if reported else ""),
                                     summary=form.get("summary", "").strip(), image=image, rights=rights,
                                     license_=form.get("license", "").strip())
             ok, msg = True, "Added the story." if num else "Added."

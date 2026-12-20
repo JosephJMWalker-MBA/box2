@@ -669,7 +669,8 @@ class ControlCenter:
         return ("<header class='livebar' aria-label='Live status'>"
                 f"<p class='onair air-{esc(air_class)}' data-live='air.on_air_short' data-live-class='air.air_class' "
                 f"data-class-prefix='onair air-'>{esc(_fmt(g('air.on_air_short')))}</p><ul>"
-                + item("Stream", "stream.health_text", "stream.health_class", "v ")
+                + item("Local encoder", "stream.encoder_text", "stream.health_class", "v ")
+                + item("Twitch reports", "stream.platform_text", "stream.platform_class", "v ")
                 + item("Mic", "stream.mic_text") + item("Music", "stream.music_text")
                 + item("Recording", "air.recording_short") + item("Program", "program.short")
                 + item("Screens", "screens.short")
@@ -716,7 +717,8 @@ class ControlCenter:
             link = f"<a href='{href}'>{esc(title)}</a>" if href else esc(title)
             return (f"<section class='tile {esc(g(cls_path) or '') if cls_path else ''}'{cls}><h2>{link}</h2>"
                     f"<p data-live='{path}'>{esc(_fmt(g(path)))}</p></section>")
-        tiles = (tile("Broadcast stream", "stream.health_text", "stream.health_class", "/system")
+        tiles = (tile("Local encoder", "stream.encoder_text", "stream.health_class", "/system")
+                 + tile("Twitch reports", "stream.platform_text", "stream.platform_class", "/system")
                  + (tile("Show", "air.show_text", href="/broadcast") if g("air.show_text") is not None else "")
                  + tile("Stage microphone", "stream.mic_text", href="/audio")
                  + tile("Music", "stream.music_text", href="/audio")

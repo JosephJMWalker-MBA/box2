@@ -1,0 +1,230 @@
+diff --git a/tools/jetson/box2_console.py b/tools/jetson/box2_console.py
+index 8bd643f..b2fd085 100644
+--- a/tools/jetson/box2_console.py
++++ b/tools/jetson/box2_console.py
+@@ -541,5 +541,6 @@ class ConsoleApp:
+         st["now_epoch"] = self.clock()
+         show = st.get("show") or {}
+-        st["show_text"] = " ".join(["SHOW: " + str(show.get("verdict", "?"))]
++        st["show_text"] = " ".join(["SHOW: " + str(show.get("verdict", "?")),
++                                    "| Twitch reports " + show.get("twitch", "unknown")]
+                                    + [b["text"] for b in show.get("blockers", [])]
+                                    + ["Not verified: " + p for p in show.get("problems", [])])
+@@ -548,5 +549,5 @@ class ConsoleApp:
+             st["on_air_text"], st["air_class"] = "Stream off: nothing is broadcast.", "off"
+         elif auths.get("room_video") and auths.get("room_audio"):
+-            st["on_air_text"], st["air_class"] = "ON AIR: stage camera and microphone (PUBLIC)", "public"
++            st["on_air_text"], st["air_class"] = "Local stage output (PUBLIC). Check Twitch separately.", "public"
+         elif auths.get("room_video"):
+             # Issue #14: standby shows the wall sign without room sound; it is not the public stage.
+@@ -554,5 +555,5 @@ class ConsoleApp:
+                                                   "house programming. The stage is NOT on air."), "private"
+         elif auths.get("room_audio"):
+-            st["on_air_text"], st["air_class"] = "ON AIR: room microphone (PUBLIC)", "public"
++            st["on_air_text"], st["air_class"] = "Local room microphone output (PUBLIC). Check Twitch separately.", "public"
+         else:
+             st["on_air_text"], st["air_class"] = ("On air: house programming only. Nothing from the room is broadcast.",
+@@ -632,5 +633,5 @@ class ConsoleApp:
+             f"<p id=\"show-verdict\" class=\"onair\">{esc(st.get('show_text', ''))}</p>"
+             + (f"<ul>{fixes}</ul>" if fixes else "")
+-            + "<p class=\"muted\">LIVE means this device reports the stage on air. Always confirm on Twitch "
++            + "<p class=\"muted\">LOCAL STAGE means this device sees the stage output. Always confirm on Twitch "
+             "from a phone that is not on this network.</p><div class=\"buttons\">"
+             + button("show-arm", "ARM tonight's show")
+diff --git a/tools/jetson/box2_control.py b/tools/jetson/box2_control.py
+index 49a7657..a111d48 100644
+--- a/tools/jetson/box2_control.py
++++ b/tools/jetson/box2_control.py
+@@ -664,5 +664,5 @@ class Control:
+                          already=already)
+         if res["verified"]:
+-            return (f"{note} VERIFIED on this device: stage view on air, stream live, encoder advancing. "
++            return (f"{note} VERIFIED on this device: local stage view, encoder advancing. "
+                     "Confirm on Twitch from a phone that is not on this network.")
+         return (f"{note} NOT VERIFIED within {self.show_deadline_s():.0f} s: " + "; ".join(res["problems"]) +
+diff --git a/tools/jetson/box2_showstart.py b/tools/jetson/box2_showstart.py
+index e4bc271..22848b2 100644
+--- a/tools/jetson/box2_showstart.py
++++ b/tools/jetson/box2_showstart.py
+@@ -28,5 +28,5 @@ PUBLIC_MODE_VALUES = tuple(m.value for m in A.PUBLIC_MODES)
+ 
+ READY, BLOCKED, LIVE, STARTING, DELAYED, NOT_VERIFIED, NO_SHOW = (
+-    "READY", "BLOCKED", "LIVE", "STARTING", "DELAYED", "NOT VERIFIED", "NO SHOW SCHEDULED")
++    "READY", "BLOCKED", "LOCAL STAGE", "STARTING", "DELAYED", "NOT VERIFIED", "NO SHOW SCHEDULED")
+ 
+ 
+@@ -213,4 +213,13 @@ def preflight(state: Mapping[str, Any], now_utc: datetime, schedule: "A.ShowSche
+         "blockers": [], "problems": [],
+     }
++    delivery = (status or {}).get("delivery")
++    platform = "unknown"
++    if isinstance(delivery, dict) and status_age_s is not None and 0 <= status_age_s <= STATUS_FRESH_S:
++        checked = _num(delivery.get("checked"))
++        if checked and 0 <= now_utc.timestamp() - checked <= 35:
++            value = delivery.get("platform")
++            if value in ("live", "offline", "unknown"):
++                platform = value
++    out["twitch"] = platform
+     svc = service_blockers(status, status_age_s)
+     if cur:
+@@ -258,6 +267,7 @@ def preflight_lines(pf: Mapping[str, Any]) -> List[str]:
+     for p in pf.get("problems", []):
+         lines.append(f"  NOT VERIFIED: {p}")
++    lines.append("  Twitch reports " + pf.get("twitch", "unknown") + ". Verify picture and sound independently.")
+     if pf["verdict"] == LIVE:
+-        lines.append("  This device is putting the stage on air. Confirm on Twitch from a phone (not this network).")
++        lines.append("  Local stage output only. A running encoder does not verify public playback.")
+     return lines
+ 
+diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
+index 65edb1e..ddb8c47 100644
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -142,4 +142,9 @@ except ImportError:
+     from tools.jetson import box2_authority, box2_showstart
+ 
++try:
++    import box2_destination
++except ImportError:
++    from tools.jetson import box2_destination
++
+ # The data files above, for the shared command layer (state lock, audit, sessions).
+ PATHS = box2_control.Paths.from_home(HOME)
+@@ -2283,6 +2288,10 @@ class TickerOverlay:
+         if self.live_banner:
+             raw_msgs = [self.live_banner] + raw_msgs
++        # The old season check covered only the greeting. Apply it to every interleaved line.
++        today = _local_today()
++        raw_msgs = [m for m in raw_msgs if isinstance(m, str)
++                    and not box2_showstart.mentions_retired_theme(m, today)]
+         if not raw_msgs:
+-            raw_msgs = ["BOX 2 LIVE"]
++            raw_msgs = ["BOX 2 | CANTON REFINERY", "THANKS TO OUR SPONSOR YURRMOM.COM"]
+ 
+         rem_sec = test_rem_sec
+@@ -2399,5 +2408,5 @@ class TickerOverlay:
+         cv2.rectangle(frame_bgr, (20, 12), (120, 42), (30, 30, 190), -1)
+         cv2.circle(frame_bgr, (38, 27), 4, (255, 255, 255), -1)
+-        cv2.putText(frame_bgr, "LIVE", (52, 33), cv2.FONT_HERSHEY_DUPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
++        cv2.putText(frame_bgr, "BOX2", (52, 33), cv2.FONT_HERSHEY_DUPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+ 
+         # 3. Stage title (+ seasonal accent icon)
+@@ -2721,5 +2730,5 @@ class ShowtimeCountdownOverlay:
+             try:
+                 tk = json.loads(Path(self.config_path).read_text())
+-                self.theme = normalize_seasonal_theme(tk.get("seasonal_theme", "black_friday"))
++                self.theme = seasonal_theme_now(tk.get("seasonal_theme", "black_friday"))
+                 p_cfg = tk.get("privacy_placeholder", {})
+                 cam_cfg = tk.get("parking_lot_camera", {})
+@@ -3620,7 +3629,22 @@ class DirectorStream:
+         bitrate = cfg.get("bitrate_1080p", default_br) if self.out_w >= 1920 else cfg.get("bitrate", default_br)
+         bufsize = "12000k" if self.out_w >= 1920 else "5000k"
++        delivery_settings = getattr(cfg, 'delivery_settings', None)
++        self.destination = None
++        if delivery_settings and delivery_settings.get("mode") in ("observe", "dual"):
++            def permitted():
++                if self._stop_event.is_set() or desired() != "on" or not self.authorities.broadcast_output:
++                    return False
++                if self.authorities.room_audio or self.authorities.asr or self.authorities.face_tracking:
++                    now_utc = datetime.now(timezone.utc)
++                    return (self.schedule.is_live(now_utc)
++                            and box2_destination.D.slot(now_utc.timestamp()).phase == "window")
++                return True
++            self.destination = box2_destination.Destination(
++                HOME, delivery_settings, target, FFMPEG, permitted, self.audit.record)
++        relay = self.destination.relay if self.destination else None
++        destination_spec = relay.output() if relay else f"[f=flv:flvflags=no_duration_filesize]{target}"
+         if self.enable_clip_buffer:
+             tee_spec = (
+-                f"[f=flv:flvflags=no_duration_filesize]{target}|"
++                f"{destination_spec}|"
+                 f"[f=segment:onfail=ignore:segment_time={self.clip_seg_seconds}:"
+                 f"segment_wrap={self.clip_seg_wrap}:reset_timestamps=1:bsfs/v=dump_extra]"
+@@ -3628,8 +3652,10 @@ class DirectorStream:
+             )
+             output_args = ["-flags", "+global_header", "-f", "tee", tee_spec]
++        elif relay:
++            output_args = ["-flags", "+global_header", "-f", "tee", destination_spec]
+         else:
+             output_args = ["-f", "flv", "-flvflags", "no_duration_filesize", target]
+ 
+-        self.proc = subprocess.Popen(
++        self.proc = box2_destination.encoder(self.destination, subprocess.Popen,
+             [FFMPEG, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+              '-thread_queue_size', '256', '-probesize', '32768', '-analyzeduration', '0',
+@@ -3947,5 +3973,5 @@ class DirectorStream:
+         if public and on_stage and not w['verified']:
+             w['verified'] = True
+-            self.audit.record("show_start_verified", mode=d.mode.value, reason=d.reason, window_start=win_key,
++            self.audit.record("show_start_verified", scope="local_stage", mode=d.mode.value, reason=d.reason, window_start=win_key,
+                               latency_s=round(cur_mono - w['requested_mono'], 1))
+             log(f"Show start verified on this device: {d.mode.value} ({d.reason}), stage view with camera pictures")
+@@ -4429,4 +4455,6 @@ class DirectorStream:
+     def stop(self):
+         self._stop_event.set()
++        if getattr(self, "destination", None):
++            self.destination.stop_publishing()
+         self.cam_reader.stop()
+         self.audio_mixer.stop()
+@@ -4439,4 +4467,6 @@ class DirectorStream:
+             except subprocess.TimeoutExpired:
+                 os.killpg(self.proc.pid, signal.SIGKILL)
++        if getattr(self, "destination", None):
++            self.destination.close()
+         if self.cam2_overlay is not None:
+             self.cam2_overlay._running = False
+@@ -4526,8 +4556,13 @@ def _run_loop(cfg, secrets, status, backoff, stop, last_refreshed_slot):
+ 
+             stream_mode = cfg.get('stream_mode', 'director')
++            delivery_settings = box2_destination.policy(cfg) if mode == "on" else {}
++            if delivery_settings.get("mode") == "dual" and not STAGE_DIRECTOR_AVAILABLE:
++                raise RuntimeError("dual publishing requires the Director")
+             if stream_mode == 'director' and STAGE_DIRECTOR_AVAILABLE:
+                 log(f"streaming (Stage Director {'live' if mode == 'on' else 'Twitch bandwidth test'}) from NVR at {ip}")
+                 cam2_url = flv_url_ch(ip, token, 1, 'sub')
+-                stream = DirectorStream(flv_url(ip, token, cfg), rtmp_url(cfg, mode), secrets + [token], cfg, cam2_url=cam2_url, ip=ip, token=token)
++                stream = DirectorStream(flv_url(ip, token, cfg), rtmp_url(cfg, mode), secrets + [token],
++                                        box2_destination.RuntimeConfig(cfg, delivery_settings),
++                                        cam2_url=cam2_url, ip=ip, token=token)
+             else:
+                 decision = current_decision(cfg=cfg)[0]
+@@ -4549,5 +4584,9 @@ def _run_loop(cfg, secrets, status, backoff, stop, last_refreshed_slot):
+                     backoff = 3
+ 
+-                refresh_hours = effective_refresh_hours(cfg)
++                destination = getattr(stream, "destination", None)
++                dual = bool(destination and destination.dual)
++                if destination:
++                    stream.stats["delivery"] = destination.update()
++                refresh_hours = 0 if dual else effective_refresh_hours(cfg)
+                 now_dt = datetime.now()
+                 if (
+@@ -4568,6 +4607,7 @@ def _run_loop(cfg, secrets, status, backoff, stop, last_refreshed_slot):
+                     **status,
+                     **stream.stats,
+-                    'stream_cadence': 'marathon' if refresh_hours <= 0 else f'vod-{refresh_hours}h',
+-                    'next_scheduled_refresh': next_ref_str,
++                    'stream_cadence': 'dual' if dual else ('marathon' if refresh_hours <= 0 else f'vod-{refresh_hours}h'),
++                    'next_scheduled_refresh': (datetime.fromtimestamp(stream.stats["delivery"]["boundary"],
++                                              box2_destination.D.EASTERN).isoformat() if dual else next_ref_str),
+                     'updated': now(),
+                 })
+@@ -4576,4 +4616,6 @@ def _run_loop(cfg, secrets, status, backoff, stop, last_refreshed_slot):
+             if scheduled_rollover:
+                 stream.stop()
++                stream = None
++                token = None
+                 status.update(last_error=None)
+                 stop.wait(7)
+diff --git a/tools/jetson/install_service.sh b/tools/jetson/install_service.sh
+index 0a9583a..1381719 100755
+--- a/tools/jetson/install_service.sh
++++ b/tools/jetson/install_service.sh
+@@ -62,4 +62,7 @@ RUNTIME_FILES=(
+     box2_transcribe.py
+     box2_archive.py
++    box2_helix.py
++    box2_delivery.py
++    box2_destination.py
+     box2_session_cli.py
+     box2_console.py

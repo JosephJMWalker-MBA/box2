@@ -170,7 +170,11 @@ def build_stack(names: List[str], base: str, work: Path, tests: Optional[str] = 
                [sys.executable, "-m", "unittest", *modules])
         r = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, timeout=3600)
         out.tests_ok = r.returncode == 0
-        out.tests_tail = (r.stdout + r.stderr).strip()[-1500:]
+        log = (r.stdout + r.stderr).strip()
+        # An instrumented timing dump can bury the failed assertion. Retain test names
+        # without copying full assertion payloads or raising the output ceiling.
+        failures = [line[:180] for line in log.splitlines() if line.startswith(("FAIL: ", "ERROR: "))]
+        out.tests_tail = "\n".join([*failures[:8], log[-1500:]])
     return out
 
 
@@ -180,6 +184,7 @@ def maintenance_off() -> List[List[str]]:
 
 
 def export(built: Built, out: Path) -> List[Path]:
+    out = out.resolve()  # git bundle runs inside the temporary worktree
     out.mkdir(parents=True, exist_ok=True)
     stem = f"{built.candidate}-on-{built.base}"
     patch = out / f"{stem}.patch"

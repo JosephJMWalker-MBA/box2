@@ -130,19 +130,40 @@ class Live:
         raw = self.inst.read_json("status.json")
         age = self.inst.file_age_s("status.json", now)
         s = {k: raw.get(k) for k in STREAM_KEYS if k in raw}
+        # The nested signal record also contains the NVR and microphone identifiers.
+        if "signal_integrity" in s:
+            signal = s["signal_integrity"]
+            allowed = ("mic_verified", "pre_mix_isolated", "focus_sharpness", "face_luma",
+                       "jukebox_luma", "speech_snr_db", "av_drift_ms", "mic_interruptions")
+            s["signal_integrity"] = {k: signal[k] for k in allowed if isinstance(signal, dict)
+                                     and type(signal.get(k)) in (int, float, bool)}
         if s.get("last_error"):
             s["last_error"] = scrub(str(s["last_error"]))[:300]
         s["age_s"] = None if age is None else round(age, 1)
-        s["fresh"] = age is not None and age <= STALE_S
+        s["fresh"] = age is not None and 0 <= age <= STALE_S
         fps = _num(s.get("fps"))
         if age is None:
             s["health_text"], s["health_class"] = "no status file", "bad"
-        elif age > STALE_S:
+        elif age < 0 or age > STALE_S:
             s["health_text"], s["health_class"] = f"no update for {int(age)} s", "bad"
         else:
             st = str(s.get("state") or "?")
             s["health_text"] = f"{st}, {fps:.1f} fps" if fps is not None else st
             s["health_class"] = "ok" if st in ("live", "testing") else "warn"
+        s["encoder_text"] = s["health_text"].replace("live", "running")
+        info = raw.get("delivery")
+        report, detail = "unknown", ""
+        if s["fresh"] and isinstance(info, dict):
+            stamp = _num(info.get("checked"))
+            if stamp and 0 <= now - stamp <= 35 and info.get("platform") in ("live", "offline"):
+                report = info["platform"]
+            state = info.get("status")
+            if state in ("retry_limit", "recovering", "check_publisher", "clock_rollback",
+                         "blocked", "metadata_mismatch", "await_metadata", "identity_unverified", "backoff"):
+                detail = " · " + state.replace("_", " ")
+        s["platform_text"] = report + detail
+        s["platform_class"] = ("bad" if report == "offline" else
+                               "ok" if report == "live" and not detail else "warn")
         db = _num(s.get("mic_dbfs"))
         if not s["fresh"] or db is None:
             s["mic_text"] = "unknown"
@@ -171,13 +192,16 @@ class Live:
                                      "on_air_text": "Unknown: the Control Center cannot read the broadcast state.",
                                      "authorities": {}})
         if air.get("air_class") == "public":
-            air["on_air_short"] = "ON AIR: STAGE"
+            air["on_air_short"] = "PUBLIC stage output"
+            air["on_air_text"] = "Local output may expose the stage or microphone (PUBLIC). Check Twitch separately."
         elif air.get("mode") == "off":
             air["on_air_short"] = "Stream off"
         elif air.get("mode") == "unknown":
             air["on_air_short"] = "Unknown"
         else:
             air["on_air_short"] = "House programming"
+        if isinstance(air.get("show_text"), str):
+            air["show_text"] = air["show_text"].replace("SHOW: LIVE", "SHOW: LOCAL STAGE")
         sess = air.get("session") or {}
         air["recording_short"] = ("recording" if air.get("recording") else
                                   "session open, not recording" if sess else "not recording")
