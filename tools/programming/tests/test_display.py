@@ -118,6 +118,33 @@ class DisplayServerTests(unittest.TestCase):
         self.feed.stop()
         self._tmp.cleanup()
 
+    def test_private_card_never_in_shared_view_and_revocation(self):
+        self.rt.command("start","roasts",now=self.now)
+        self.feed.step()
+        self.feed.cue_endpoint = "monitor"
+        state = json.loads(self.rt.state_path.read_text())
+        p = E.resolve(state,self.rt.show(),self.now,E.PERFORMER)
+        path = self.rt.state_path.with_name("performer-cues.json")
+        path.write_text(json.dumps(dict(version=1,package=self.rt.show().fingerprint,
+                       starts=self.now-1,expires=self.now+60,
+                       cards=[dict(segment=p.segment,item=p.item,recall="PRIVATE-MARKER")])))
+        path.chmod(0o600)
+        get = lambda name,ip="127.0.0.1": self.feed.cue(name,self.feed.current,ip)
+        self.assertIn("PRIVATE-MARKER",str(get("monitor")))
+        self.assertNotIn("PRIVATE-MARKER",str(self.feed.current))
+        self.assertNotIn(b"PRIVATE-MARKER",self.feed.jpeg)
+        self.assertIsNone(get("default"))
+        self.assertIsNone(get("monitor","192.0.2.5"))
+        self.assertIsNone(get("second"))
+        self.ctx = PRIV
+        self.assertIsNone(get("monitor"))
+
+    def test_cues_require_loopback_named_browser_and_physical_check(self):
+        for args in [[],["--screen-out-of-shot","--bind","0.0.0.0","--allow-lan"],
+                     ["--screen-out-of-shot","--notes"]]:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(D.main(["--cue-endpoint","monitor"]+args),2)
+
     def test_feed_publishes_changes_and_blanks_on_revocation(self):
         self.assertTrue(self.feed.step())
         self.assertFalse(self.feed.current["visible"])

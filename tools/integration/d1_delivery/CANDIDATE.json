@@ -1,0 +1,52 @@
+{
+  "title": "Isolated Twitch delivery and two Eastern sessions",
+  "summary": "One Director, one encoder, one SSD ring. Separate local output and fresh platform status. Optional serial publisher with a persistent retry budget, overnight boundaries and observed archive identities.",
+  "bases": [
+    "prod",
+    "p1r"
+  ],
+  "vendored": [
+    {
+      "to": "tools/jetson/box2_helix.py",
+      "from": "tools/jetson/box2_helix.py",
+      "sha256": "8bcda040a5bc262430c3b9327646184f060d05c06d3af773666048e1eb57fa8a"
+    },
+    {
+      "to": "tools/jetson/box2_delivery.py",
+      "from": "tools/jetson/box2_delivery.py",
+      "sha256": "93cf45a59ce705dda1aa4cbef7a7bc43348b46777c5b218ad79492a497111a0c"
+    },
+    {
+      "to": "tools/jetson/box2_destination.py",
+      "from": "tools/jetson/box2_destination.py",
+      "sha256": "8a87f8963d709fb326d672a5ad7a74b6a2dceda3f0dac6ef07da02f2e2dab281"
+    },
+    {
+      "to": "tools/jetson/tests/test_delivery_helix.py",
+      "from": "tools/jetson/tests/test_delivery_helix.py",
+      "sha256": "9a300e25c23ab1b94d790bd8b9463424b27caee2bb7cab2d9f7045000169a345"
+    },
+    {
+      "to": "tools/jetson/tests/test_delivery_cycle.py",
+      "from": "tools/jetson/tests/test_delivery_cycle.py",
+      "sha256": "e6055dcbb71e8a137f28aa2322a8ba543940243e1ccfe34726b33538ac2f4790"
+    },
+    {
+      "to": "tools/jetson/tests/test_delivery_transport.py",
+      "from": "tools/jetson/tests/test_delivery_transport.py",
+      "sha256": "5403017c793de4e68d5705866a3c3375faeec43ced6fd78aa387bacd3c43c8a8"
+    }
+  ],
+  "patches": [
+    "delivery.patch"
+  ],
+  "files": {
+    "test_delivery_runtime.py": "tools/jetson/tests/test_delivery_runtime.py"
+  },
+  "tests": [
+    "tools.jetson.tests.test_delivery_helix",
+    "tools.jetson.tests.test_delivery_cycle",
+    "tools.jetson.tests.test_delivery_transport",
+    "tools.jetson.tests.test_delivery_runtime"
+  ]
+}

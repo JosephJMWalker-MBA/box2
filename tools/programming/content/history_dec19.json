@@ -1,0 +1,9 @@
+{
+  "date": "2026-12-19",
+  "events": [{
+    "occurred": "1972-12-19",
+    "fact": "The Apollo 17 crew splashed down in the Pacific Ocean.",
+    "source": "https://science.nasa.gov/resource/apollo-17-splashdown/",
+    "verified_by": "NASA mission archive review"
+  }]
+}

@@ -30,7 +30,7 @@ class MaintenancePageTests(Base):
 
     def plan_two_days(self, soon: bool = False) -> dict:
         start = (datetime.now(NY) + timedelta(hours=1) if soon else
-                 (datetime.now(NY) + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0))
+                 (datetime.now(NY) + timedelta(days=2)).replace(hour=10, minute=0, second=0, microsecond=0))
         st, _, _ = self.c.post("/maintenance/plan", **_form(start, start + timedelta(days=2)))
         self.assertEqual(st, 303)
         return self.plans()[-1]
@@ -39,7 +39,7 @@ class MaintenancePageTests(Base):
         p = self.plan_two_days()
         self.assertEqual(p["state"], "planned")
         self.assertEqual(len(p["nights"]), 2, p["nights"])          # nights of day 1 and day 2 (every night here)
-        self.assertNotIn("is not begun yet", self.c.page("/").decode())   # starts tomorrow: no reminder yet
+        self.assertNotIn("is not begun yet", self.c.page("/").decode())   # always beyond the 12-hour reminder horizon
         closed = json.loads((self.root / "maintenance" / "closed_nights.json").read_text())
         self.assertEqual([n["night"] for n in closed["nights"]], [n["night"] for n in p["nights"]])
         self.assertNotIn("floor", json.dumps(closed))

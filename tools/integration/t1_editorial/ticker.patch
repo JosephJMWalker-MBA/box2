@@ -1,0 +1,36 @@
+diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
+index 65edb1e..c20dc3e 100644
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -2263,7 +2263,18 @@ class TickerOverlay:
+             base_msgs = [m for m in base_msgs if "3-hour vod" not in m.lower()]
+ 
+-        # Interleave seasonal greeting & jokes cleanly into ticker rotation
+-        jokes = list(self.jokes_data.get("jokes", []))
+-        greeting = self.jokes_data.get("seasonal_greeting", "").strip()
++        # A reviewed edition replaces legacy copy and uncontrolled interleaving.
++        if self.data.get("editorial_cache") is True:
++            try:
++                try:
++                    import box2_editorial
++                except ImportError:
++                    from tools.jetson import box2_editorial
++                base_msgs = box2_editorial.lines(Path.home() / "box2-programming" / "editions", time.time())
++            except Exception:
++                base_msgs = ["THANKS TO OUR SPONSOR YURRMOM.COM", "BOX 2 | CANTON REFINERY"]
++            jokes, greeting = [], ""
++        else:
++            jokes = list(self.jokes_data.get("jokes", []))
++            greeting = self.jokes_data.get("seasonal_greeting", "").strip()
+         theme = seasonal_theme_now(self.data.get("seasonal_theme", "black_friday"))
+         raw_msgs = []
+diff --git a/tools/jetson/install_service.sh b/tools/jetson/install_service.sh
+index 0a9583a..d1bd981 100755
+--- a/tools/jetson/install_service.sh
++++ b/tools/jetson/install_service.sh
+@@ -56,4 +56,5 @@ RUNTIME_FILES=(
+     box2_chessheat.py
+     box2_captions.py
++    box2_editorial.py
+     box2_control.py
+     box2_sessions.py

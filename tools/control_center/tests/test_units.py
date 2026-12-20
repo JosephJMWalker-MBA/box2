@@ -186,6 +186,22 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(snap["screens"]["short"], "1 of 1 connected")
         self.assertEqual(snap["air"]["on_air_short"], "House programming")
 
+    def test_output_scope_and_provider_freshness(self):
+        p = self.tmp / "status.json"
+        now = time.time()
+        for age, delta, msg, expected in [(0, 0, "offline", "offline"), (0, 0, "live", "live"),
+                                          (6, 1, "live", "unknown"), (0, 36, "live", "unknown"),
+                                          (0, -1, "live", "unknown"), (0, 1, "sensitive", "unknown")]:
+            p.write_text(json.dumps(dict(state="live", signal_integrity=dict(camera_source="sensitive",
+                                         mic_source="sensitive", mic_verified=True),
+                                         delivery=dict(checked=now-delta, platform=msg, reason="sensitive"))))
+            os.utime(p, (now-age, now-age))
+            out = self.make(now).snapshot()["stream"]
+            self.assertEqual(out["platform_text"], expected)
+            self.assertNotIn("sensitive", str(out))
+            self.assertNotIn("live", out["encoder_text"])
+            self.assertTrue(out["signal_integrity"]["mic_verified"])
+
     def test_stale_status_is_not_reported_as_current(self):
         p = self.tmp / "status.json"
         p.write_text(json.dumps({"state": "live", "fps": 10.0, "mic_dbfs": -20, "music_mode": "on"}))
