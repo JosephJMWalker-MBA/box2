@@ -216,3 +216,20 @@ class Edges(unittest.TestCase):
             captions.append_caption_log(log, now, now+1, "Forbidden", lease=lease)
         self.assertEqual(log.read_bytes(), prior)
         self.assertFalse(any(p.name.startswith("tmp") for p in log.parent.iterdir()))
+
+    def test_caption_rename_race(self):
+        lease = self.fence(2)
+        log = self.state.parent/"captions.jsonl"
+        now = time.time()
+        captions.append_caption_log(log, now, now+1, "Allowed", lease=lease)
+        prior = log.read_bytes()
+        real = os.replace
+
+        def delayed(src, dest):
+            lease.cancel()
+            return real(src, dest)
+
+        with patch.object(os, "replace", delayed):
+            captions.append_caption_log(log, now, now+1, "Late", lease=lease)
+        self.assertIn("caption_rollback", lease.last)
+        self.assertEqual(log.read_bytes(), prior)

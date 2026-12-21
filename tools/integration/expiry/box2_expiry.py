@@ -238,3 +238,58 @@ class Encoder:
         except OSError:
             self.abort()
             raise
+
+
+class RecorderClock:
+    """For our two explicitly mapped MPEG-TS streams. Hold each PES until the
+    next presentation timestamp supplies its end. Never grant time for preload,
+    or let a sparse input grow the pending queue without bound."""
+    def __init__(self, origin):
+        from collections import deque
+        self.origin = origin
+        self.queue = deque()
+        self.open = {}
+
+    def push(self, packet):
+        if len(packet) != 188 or packet[0] != 0x47 or packet[1] & 128:
+            raise ValueError("invalid TS")
+        if len(self.queue) >= 32768:
+            raise ValueError("unresolved recorder time")
+        pid = (packet[1] & 31)*256 + packet[2]
+        span = None
+        if pid in (256, 257):
+            if packet[1] & 64:
+                i = 5+packet[4] if packet[3] & 32 else 4
+                pes = packet[i:]
+                if len(pes) < 14 or pes[:3] != b"\x00\x00\x01" or not pes[7] & 128:
+                    raise ValueError("missing PTS")
+                b = pes[9:14]
+                pts = ((b[0] & 14)<<29 | b[1]<<22 | (b[2]>>1)<<15 | b[3]<<7 | b[4]>>1)
+                stamp = self.origin + pts/90000
+                if pid in self.open:
+                    previous = self.open[pid]
+                    if stamp <= previous[0]:
+                        raise ValueError("unqualified presentation order")
+                    # Native AAC output can add priming and a padded tail.
+                    previous[1] = stamp + (2048/48000 if pid == 257 else 0)
+                self.open[pid] = [stamp, None]
+            if pid not in self.open:
+                raise ValueError("orphan TS packet")
+            span = self.open[pid]
+        self.queue.append((span, packet))
+
+    def ready(self):
+        while self.queue:
+            batch = bytearray()
+            due = 0
+            while self.queue and len(batch) < 188*21:
+                span, packet = self.queue[0]
+                if span and span[1] is None:
+                    break
+                if span:
+                    due = max(due, span[1])
+                self.queue.popleft()
+                batch.extend(packet)
+            if not batch:
+                return
+            yield due, batch

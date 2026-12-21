@@ -352,7 +352,7 @@
          self._consumed = 0
          self._errors: List[str] = []
          self._err_thread: Optional[threading.Thread] = None
-@@ -115,10 +120,61 @@
+@@ -115,10 +120,69 @@
      def start(self) -> None:
          self.media_dir.mkdir(parents=True, exist_ok=True)
          self.started_wall = time.time()
@@ -361,7 +361,8 @@
 +        if self.lease is not None:
 +            # No direct source in the recorder. Only the fenced relay feeds its stdin.
 +            ix = cmd.index("-i")
-+            source_cmd = cmd[:ix+2] + ["-map","0:v:0","-map","0:a:0?","-c","copy","-f","mpegts","pipe:1"]
++            source_cmd = cmd[:ix+2] + ["-map","0:v:0","-map","0:a:0?","-c","copy","-f","mpegts",
++                        "-mpegts_start_pid","256","-muxdelay","0","-muxpreload","0","pipe:1"]
 +            cmd = cmd[:5]+["-nostdin","-f","mpegts","-probesize","32768","-analyzeduration","0",
 +                           "-i","pipe:0"]+cmd[ix+2:]
 +            if not self.lease.valid():
@@ -394,6 +395,7 @@
 +
 +    def _relay(self):
 +        try:
++            clock = expiry.RecorderClock(self.source_start)
 +            pending = b""
 +            while self.lease.valid() and not self.closing.is_set():
 +                chunk = self.source.stdout.read(188*21)
@@ -401,11 +403,17 @@
 +                    break
 +                pending += chunk
 +                size = len(pending) // 188 * 188
-+                if size and not expiry.send(self.proc.stdin.fileno(), pending[:size], self.lease, "record"):
-+                    break
++                for i in range(0, size, 188):
++                    clock.push(pending[i:i+188])
 +                pending = pending[size:]
-+        except OSError:
-+            pass
++                for due, batch in clock.ready():
++                    while due > time.monotonic():
++                        if not self.lease.valid() or self.closing.wait(min(.025, max(0, due-time.monotonic()))):
++                            return
++                    if self.closing.is_set() or not expiry.send(self.proc.stdin.fileno(), batch, self.lease, "record"):
++                        return
++        except (OSError, ValueError) as exc:
++            self._errors.append(f"relay stopped: {type(exc).__name__}")
 +        finally:
 +            self.stop_input()
 +            self.proc.stdin.close()
@@ -415,7 +423,7 @@
 
      def _read_errors(self) -> None:
          try:
-@@ -164,10 +220,18 @@
+@@ -164,10 +228,18 @@
      def stop(self, timeout: float = 8.0) -> None:
          if self.proc is None:
              return
@@ -436,7 +444,7 @@
              except (OSError, ValueError):
                  pass
              try:
-@@ -262,6 +326,8 @@
+@@ -262,6 +334,8 @@
              self._thread.join(timeout=15)
          # A service stop is an interruption, not an end: the request stays, so a restart resumes.
          sid = self.active_session
@@ -445,7 +453,7 @@
          self._stop_recorder()
          if sid:
              self.store.event(sid, "capture_interrupted", {"reason": reason})
-@@ -426,7 +492,16 @@
+@@ -426,7 +500,16 @@
              self.log(f"capture: source interrupted for {sid} ({self.last_error}); retrying")
          if now < self._next_start:
              return
@@ -463,7 +471,7 @@
 
      def _start_run(self, session: Dict[str, Any], now: float) -> None:
          sid = session["id"]
-@@ -444,6 +519,7 @@
+@@ -444,6 +527,7 @@
                                segment_seconds=self.settings["segment_seconds"], ffmpeg=self.ffmpeg,
                                realtime=self.realtime_source, loop_source=self.loop_source,
                                audio_bitrate=self.settings["audio_bitrate"], secrets=self.secrets)
@@ -471,7 +479,7 @@
          try:
              rec.start()
          except OSError as exc:
-@@ -516,6 +592,8 @@
+@@ -516,6 +600,8 @@
 
      def _close_session(self, sid: Optional[str], reason: str, now: float) -> None:
          """Stop the recorder (if any) and finalize the session this controller was working on."""
@@ -482,7 +490,7 @@
              self._finish(sid, reason, now)
 --- a/tools/jetson/box2_captions.py
 +++ b/tools/jetson/box2_captions.py
-@@ -229,10 +229,46 @@
+@@ -229,10 +229,67 @@
      return "\n".join(blocks)
 
 
@@ -515,8 +523,29 @@
 +            current = path.stat() if path.exists() else None
 +            if current != original or not lease.valid():
 +                return
-+            os.replace(staged, path)
-+            lease.last["caption_commit"] = time.monotonic()
++            # Keep the original inode until the publication syscall returns.
++            # If its outcome straddles cancellation, restore only our own inode.
++            backup = staged.with_suffix(".previous")
++            if original:
++                os.link(path, backup)
++            try:
++                inode = staged.stat().st_ino
++                if not lease.valid():
++                    return
++                os.replace(staged, path)
++                stamp = time.monotonic()
++                if not lease.valid():
++                    if path.lstat().st_ino != inode:
++                        raise RuntimeError("caption log changed during rollback")
++                    if original:
++                        os.replace(backup, path)
++                    else:
++                        path.unlink()
++                    lease.last["caption_rollback"] = stamp
++                    return
++                lease.last["caption_commit"] = stamp
++            finally:
++                backup.unlink(missing_ok=True)
 +    finally:
 +        staged.unlink(missing_ok=True)
 +
@@ -530,7 +559,7 @@
          return
      p = Path(log_path)
      p.parent.mkdir(parents=True, exist_ok=True)
-@@ -241,8 +277,15 @@
+@@ -241,8 +298,15 @@
          "end_epoch": round(max(float(start_epoch) + 0.4, float(end_epoch)), 3),
          "text": cleaned,
      }
@@ -548,7 +577,7 @@
 
      # Lightweight periodic prune (~1 in 64 writes) so captions.jsonl stays compact over multi-day marathons
      if int(rec["end_epoch"] * 10) % 64 == 0:
-@@ -409,6 +452,7 @@
+@@ -409,6 +473,7 @@
          self._lock = threading.Lock()
          self._in_chunks: collections.deque = collections.deque(maxlen=120)  # ~6s of 50ms chunks
          self._preroll: collections.deque = collections.deque(maxlen=7)      # 350ms pre-speech ring
@@ -556,7 +585,7 @@
          self._snapshot = CaptionSnapshot()
          self._utterance_seq = 0
          self._model = None
-@@ -418,8 +462,17 @@
+@@ -418,8 +483,17 @@
          self._worker = threading.Thread(target=self._asr_loop, daemon=True)
          self._worker.start()
 
@@ -574,7 +603,7 @@
              return CaptionSnapshot(
                  text=self._snapshot.text,
                  updated_mono=self._snapshot.updated_mono,
-@@ -439,7 +492,7 @@
+@@ -439,7 +513,7 @@
              "last_caption": snap.text,
          }
 
@@ -583,7 +612,7 @@
          """Non-blocking (<0.02ms) 48kHz -> 16kHz decimation and enqueue from `BroadcastAudioMixer`."""
          if not self.enabled or not HAS_NUMPY or mono_48k_f32 is None or mono_48k_f32.size < 3:
              return
-@@ -450,6 +503,12 @@
+@@ -450,6 +524,12 @@
          ts_epoch = float(now_epoch if now_epoch is not None else time.time())
          ts_mono = time.monotonic()
          with self._lock:
@@ -596,7 +625,7 @@
              self._in_chunks.append((decimated, ts_epoch, ts_mono))
 
      def _ensure_model(self) -> bool:
-@@ -508,6 +567,7 @@
+@@ -508,6 +588,7 @@
          last_voice_epoch = 0.0
          last_voice_mono = 0.0
          last_decode_mono = 0.0
@@ -604,7 +633,7 @@
 
          while not self._stop_event.is_set():
              if not self.enabled or not HAS_NUMPY:
-@@ -523,6 +583,14 @@
+@@ -523,6 +604,14 @@
 
              drained = []
              with self._lock:
@@ -619,7 +648,7 @@
                  while self._in_chunks:
                      drained.append(self._in_chunks.popleft())
 
-@@ -531,9 +599,15 @@
+@@ -531,9 +620,15 @@
                  # If performer stopped speaking or stepped off stage, commit pending utterance after pause_commit_s
                  if utt_active and (now_mono - last_voice_mono) >= self.pause_commit_s:
                      full_pcm = np.concatenate(utt_samples) if utt_samples else np.zeros(0, dtype=np.float32)
@@ -635,7 +664,7 @@
                              self._snapshot = CaptionSnapshot(
                                  text=final_txt,
                                  updated_mono=time.monotonic(),
-@@ -541,7 +615,7 @@
+@@ -541,7 +636,7 @@
                                  is_final=True,
                                  utterance_id=self._utterance_seq,
                              )
@@ -644,7 +673,7 @@
                      utt_samples.clear()
                      utt_total_len = 0
                      utt_active = False
-@@ -587,9 +661,15 @@
+@@ -587,9 +682,15 @@
              if should_commit or should_partial:
                  full_pcm = np.concatenate(utt_samples)
                  last_decode_mono = now_mono
@@ -660,7 +689,7 @@
                          self._snapshot = CaptionSnapshot(
                              text=decoded,
                              updated_mono=time.monotonic(),
-@@ -599,7 +679,7 @@
+@@ -599,7 +700,7 @@
                          )
                  if should_commit:
                      if decoded:
