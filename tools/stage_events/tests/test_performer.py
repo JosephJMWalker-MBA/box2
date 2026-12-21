@@ -440,6 +440,118 @@ class LeaseTests(ClosedCase):
             self.assertClosed(v.tick(19), v)  # even a confirmed extension needs continuing authority
 
 
+class WatchdogTests(ClosedCase):
+    def test_clock_polls_never_confirm_entry_or_refresh_a_capture(self):
+        v = Venue()
+        v.tick(0)
+        first = v.journal.last_frame
+        for i in range(1, 100):
+            self.assertIsNone(v.session.watchdog(i / 100))
+        self.assertEqual((v.journal.last_frame, v.session._hub.gate.policy.last_usable_t), (first, 0))
+        self.assertIsNone(v.session._ready_since)
+        self.assertEqual(v.session.watchdog(1).phase, "ended")
+        self.assertFalse(v.tick(1, intro()).started)
+        self.assertEqual(v.session.recorder.events, [])
+
+    def test_silent_detector_expires_from_capture_even_with_faster_polls(self):
+        v = Venue()
+        v.start()
+        # Capture at 1.25, delivery and independent authority sample at 1.75.
+        self.assertTrue(v.session.step(1.75, replace(v.e, sampled_at=1.75), frame(1.25)).mic)
+        for t in (1.8, 1.95, 2, 2.1, 2.249):
+            self.assertIsNone(v.session.watchdog(t))
+        self.assertEqual(v.session.indications.names(), ["go", "clear"])
+        self.assertEqual(v.journal.last_frame[-1], 1.25)
+        self.assertClosed(v.session.watchdog(2.25), v)
+        self.assertFalse(v.tick(2.25, intro(2.25, 2)).mic)
+
+    def test_authority_freshness_expires_independently_of_capture_and_lease(self):
+        for poll in (False, True):
+            v = Venue()
+            v.start()
+            self.assertTrue(v.session.step(1.75, replace(v.e, sampled_at=1.25), frame(1.75)).mic)
+            self.assertIsNone(v.session.watchdog(2.249))
+            self.assertClosed(v.session.watchdog(2.25) if poll else v.tick(2.251), v)
+
+    def test_watchdog_stops_on_lease_permission_grace_or_kill_without_a_frame(self):
+        for limit in ("lease", "permission", "grace", "kill"):
+            with self.subTest(limit=limit):
+                v = Venue()
+                end = 121 if limit == "grace" else 62
+                deadline = EPOCH + timedelta(seconds=end)
+                if limit == "lease":
+                    v.e = replace(v.e, booking=replace(v.e.booking, expires_at_utc=deadline))
+                if limit == "permission":
+                    v.e = replace(v.e, permission_end_utc=deadline)
+                v.start()
+                v.run(2, end - 1)
+                self.assertEqual(v.tick(end - .25).indicator, "wrap")
+                self.assertIsNone(v.session.watchdog(end - .001))
+                self.assertClosed(v.session.watchdog(end, kill=limit == "kill"), v)
+                self.assertFalse(v.tick(end, host("manual", end, 2)).mic)
+
+    def test_invalid_frames_do_not_advance_accepted_capture_or_confirm_entry(self):
+        for obs in (frame(.5, frame_id=0), frame(.5, source="other-generation"),
+                    frame(.5, people=(replace(BODY, confidence=0),)), frame(0, frame_id=3)):
+            v = Venue()
+            v.tick(0)
+            policy = v.session._hub.gate.policy
+            out = v.session.step(.5, replace(v.e, sampled_at=.5), obs, intro(.5))
+            self.assertEqual((out.phase, out.mic, policy.last_usable_t), ("ended", False, 0))
+            self.assertIsNone(v.session._hub.gate.policy.last_usable_t)
+            self.assertFalse(v.tick(.75, intro(.75, 2)).started)
+
+    def test_rejected_payload_burns_identity_without_establishing_presence(self):
+        v = Venue()
+        v.tick(0)
+        rejected = frame(.5, people=(replace(BODY, confidence=0),))
+        self.assertEqual(v.session.step(.5, replace(v.e, sampled_at=.5), rejected).phase, "ended")
+        self.assertEqual(v.session.step(.6, replace(v.e, sampled_at=.6), frame(.5)).phase, "ended")
+        self.assertFalse(v.tick(1, intro()).mic)
+
+    def test_clock_can_drop_illumination_but_cannot_start_wrap_indication(self):
+        v = Venue()
+        v.start()
+        v.run(2, 60)
+        v.tick(60.5)
+        self.assertIsNone(v.session.watchdog(61))
+        self.assertEqual(v.session.recorder.names(), ["light_on", "go", "light_off"])
+        self.assertEqual(v.session.indications.names(), ["go", "clear"])
+        self.assertEqual(v.tick(61.25).indicator, "wrap")
+
+    def test_expired_on_arrival_is_never_a_fresh_replacement(self):
+        for delayed in ("capture", "sample"):
+            v = Venue()
+            obs = frame(0 if delayed == "capture" else 1)
+            e = replace(v.e, sampled_at=0 if delayed == "sample" else 1)
+            self.assertEqual(v.session.step(1, e, obs).phase, "ended")
+            self.assertIsNone(v.journal.last_frame)
+
+    def test_reset_cannot_rebase_a_source_or_reuse_an_uncertain_clock(self):
+        v = Venue()
+        v.tick(0)
+        v.tick(.5)
+        v.session.restart()
+        v.session = PerformerSessions(EPOCH, FLOOR, v.journal, source_id="new-generation", enabled=True)
+        out = v.session.step(1, replace(v.e, sampled_at=1), frame(1, source="new-generation"))
+        self.assertEqual(out.phase, "ended")
+        for shift, t in ((1, 2), (0, .25), (None, 1)):
+            v = Venue()
+            v.tick(0)
+            v.tick(.5)
+            v.session.restart()
+            if shift is None:
+                v.journal.epoch_utc = None
+            v.session = PerformerSessions(EPOCH + timedelta(seconds=shift or 0), FLOOR, v.journal,
+                                          source_id="fixed", enabled=True)
+            self.assertIn(v.tick(t).phase, ("ended", "disabled"))
+            self.assertEqual(v.tick(3).phase, "disabled")
+        v = Venue()
+        v.start()
+        self.assertClosed(v.session.watchdog(.5), v)
+        self.assertEqual(v.tick(2).phase, "disabled")
+
+
 class ClockTests(unittest.TestCase):
     def test_wrap_and_checked_in_successor_wait_for_clear_and_new_start(self):
         v = Venue(length=130)

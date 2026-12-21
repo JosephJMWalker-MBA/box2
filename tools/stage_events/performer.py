@@ -1,6 +1,6 @@
 """#27 offline only. Exercise explicit starts with synthetic inputs and fake devices.
 
-One caller supplies a coherent, authenticated snapshot on each tick. No raw
+One caller supplies a coherent, authenticated snapshot on each new frame. No raw
 utterance, recognizer, queue writes, capture, command gateway or device wiring.
 Only the returned decision describes eligibility for this tick. Never feed it
 back to a renderer. The StageHub underneath is deliberately private.
@@ -36,7 +36,7 @@ DENIED = Authority("off", False, False)
 @dataclass(frozen=True, kw_only=True)
 class FloorFrame(Observation):
     """Mock capture metadata from one designated floor source, never a poll counter."""
-    source_id: str
+    source_id: str                 # pinned opaque identity including capture generation
     frame_id: int
 
 
@@ -99,6 +99,9 @@ class Journal:
     must_clear: bool = False
     cleared_at: float | None = None
     last_frame: tuple[str, str, int, float] | None = None
+    epoch_utc: datetime | None = None  # synthetic clock domain, never a restored timer
+    last_tick: float = 0.
+    clock_fault: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +141,11 @@ class PerformerSessions:
         self.epoch, self._floor, self._journal = epoch, floor, journal
         self._source_id = source_id
         self._enabled = enabled is True
+        if self._enabled and isinstance(journal, Journal):
+            if journal == Journal():  # only a pristine journal can acquire a clock domain
+                journal.epoch_utc = epoch
+            else:
+                journal.must_clear = True  # a new process never inherits readiness
         self._now = 0.
         self.recorder = Recorder(lambda: self._now)
         self.indications = Recorder(lambda: self._now)
@@ -191,7 +199,7 @@ class PerformerSessions:
     def _check(self, e, utc):
         if (not isinstance(e, Evidence) or e.authenticated is not True or
                 not _number(e.sampled_at) or e.sampled_at < self._last_sample
-                or not 0 <= self._now - e.sampled_at <= MAX_AGE_S):
+                or not 0 <= self._now - e.sampled_at < MAX_AGE_S):
             return "missing or stale evidence"
         if (not _number(e.assigned_at) or not 0 <= e.assigned_at <= e.sampled_at
                 or e.assigned_by not in COMMANDERS or e.conflict_free is not True
@@ -241,10 +249,6 @@ class PerformerSessions:
             return "snapshot issued after evidence was sampled"
         prior = self._snapshot
         if prior is not None:
-            # Check the old lease BEFORE refresh. A late delivery cannot bridge a gap,
-            # even when the replacement was issued during the previous lease.
-            if utc >= prior.expires_at_utc:
-                return "authorization lease expired"
             if b.revision == prior.revision and b != prior:
                 return "conflicting revision"
             renewing = b.expires_at_utc > prior.expires_at_utc
@@ -340,20 +344,72 @@ class PerformerSessions:
         c.last_remaining = None
         return True
 
+    def _clock(self, t):
+        j = self._journal
+        if not self._enabled or not isinstance(j, Journal) or j.clock_fault:
+            return Decision("disabled", "offline opt-in and trusted clock required")
+        if (not _number(t) or not _number(j.last_tick) or t < max(self._now, j.last_tick)
+                or j.epoch_utc != self.epoch):
+            j.clock_fault = True
+            return self._end("clock fault")
+        self._now = j.last_tick = t
+        return None
+
+    def _lapse(self, *, polling):
+        """Check the old inputs before any replacement can hide a missing interval."""
+        if self._snapshot is None:
+            return ""
+        if self._now >= (self._snapshot.expires_at_utc - self.epoch).total_seconds():
+            return "authorization lease expired"
+        captured = self._hub.gate.policy.last_usable_t
+        if captured is None:
+            return "missing floor evidence"
+        deadline = min(captured, self._last_sample) + MAX_AGE_S
+        # At the exact sampling boundary a distinct fresh step may arrive first.
+        # A clock tick with no replacement expires then. Lease expiry always wins.
+        if self._now > deadline or (polling and self._now == deadline):
+            return "floor or authority evidence expired"
+        return ""
+
+    def watchdog(self, t: float, *, kill=False) -> Decision | None:
+        """Synthetic timer input only. None means no decision, never permission.
+
+        This never ingests an observation, refreshes authority or issues a grant.
+        A real independent cutoff remains unimplemented.
+        """
+        fault = self._clock(t)
+        if fault is not None:
+            return fault
+        if kill is not False:
+            return self._end("operator kill")
+        problem = self._lapse(polling=True)
+        if problem:
+            return self._end(problem)
+        if self._hard_stop is not None and t >= self._hard_stop:
+            return self._end("reservation or authority limit")
+        d = self._hub.director
+        c = d.cur
+        if c is not None:
+            if t >= c.expires_at + GRACE_S:
+                return self._end("grace exhausted")
+            if self._indicator == "go" and t >= c.started_at + GO_S:
+                self._indicate("clear")
+            if t >= c.expires_at and d.phase != GRACE:
+                d.step(t)  # drop fake illumination, never enter enforcement
+        return None
+
     def step(self, t: float, evidence: Evidence | None, observation: Observation | None,
              event: Event | None = None, *, kill=False) -> Decision:
         """Single-threaded replay. No callbacks from audio, tracking, ASR or transport."""
-        if not self._enabled or not isinstance(self._journal, Journal):
-            return Decision("disabled", "offline opt-in required")
-        if not _number(t) or t < self._now:
-            return self._end("clock fault")
-        self._now = t
+        fault = self._clock(t)
+        if fault is not None:
+            return fault
         event = self._consume(event)
         if kill is not False:
             return self._end("operator kill")
         try:
             utc = self.epoch + timedelta(seconds=t)
-            problem = self._check(evidence, utc)
+            problem = self._lapse(polling=False) or self._check(evidence, utc)
             if problem:
                 handoff = (problem == "slot_has_ended" and self._hub.director.cur is not None
                            and evidence.successor_waiting is True)
@@ -381,12 +437,14 @@ class PerformerSessions:
         if (not isinstance(obs, FloorFrame) or obs.source_id != self._source_id
                 or obs.view_id != self._floor.view_id or obs.in_transition is not False
                 or type(obs.frame_id) is not int or obs.frame_id < 0
-                or not _number(obs.t) or obs.t < 0 or not 0 <= now - obs.t <= MAX_AGE_S
+                or not _number(obs.t) or obs.t < 0 or not 0 <= now - obs.t < MAX_AGE_S
                 or len(obs.persons) > 1):
             return self._end("missing, moving or ambiguous floor evidence")
         last = self._journal.last_frame
         if last and (last[:2] != (obs.source_id, obs.view_id) or obs.frame_id <= last[2] or obs.t <= last[3]):
             return self._end("replayed or mismatched floor frame")
+        # Burn the identity even if the payload fails. Only the occupancy
+        # policy records the last usable capture, never this replay fence.
         self._journal.last_frame = (obs.source_id, obs.view_id, obs.frame_id, obs.t)
         for p in obs.persons:
             if (not all(_number(x) and 0 <= x <= 1 for x in (p.x, p.y, p.w, p.h, p.confidence))
@@ -394,9 +452,6 @@ class PerformerSessions:
                     or p.confidence < policy.config.min_confidence):
                 return self._end("invalid body evidence")
         running = d.cur is not None
-        if not running and policy.last_usable_t is not None and now - policy.last_usable_t > MAX_AGE_S:
-            self._reset()
-            return Decision("eligible", "require fresh entry")
         occupied = policy.state == OCCUPIED
         hub.gate.observe(obs)
         if policy.state == VACANT:
