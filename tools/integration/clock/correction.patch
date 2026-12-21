@@ -1,0 +1,57 @@
+diff --git a/tools/jetson/box2_stream.py b/tools/jetson/box2_stream.py
+index 11e54c1..180bf6e 100644
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -1669,7 +1669,9 @@ class BroadcastAudioMixer:
+     def _mixer_loop(self):
+         zero_stereo = np.zeros((self.CHUNK_FRAMES, 2), dtype=np.float32)
+         zero_bytes = b"\x00" * self.CHUNK_BYTES
+-        next_tick = time.monotonic()
++        # Separate mixer deadlines from nominal receiver wakeups by half a chunk.
++        # No prefetch, no change to the authorization or freshness checks.
++        next_tick = time.monotonic() + self.CHUNK_SEC / 2
+         timing = self.timing
+         timing.mark("mixer_thread_started")
+         catchup_worst = None          # P1 revision: lateness of the stall being caught up (None: on time)
+@@ -1930,6 +1932,7 @@ class BroadcastAudioMixer:
+                         first_write = False
+                     timing.add("audio_write", waited)
+                     self.audio_health["samples_written"] += len(out_bytes) // (2 * self.CHANNELS)
++                    self.last_audio_edge = (self.audio_health["samples_written"], tick_t)
+                     if waited > self.CHUNK_SEC:
+                         # The encoder is not taking audio as fast as it is made (it waits for video or output),
+                         # or this thread did not get to run again after the write (see scheduler_wake_late).
+@@ -2243,10 +2246,11 @@ class AudioMasterClock(FrameClock):
+                 self._capping = False
+             self.audio_paced += 1
+             self.next_due = now + lead
+-            behind = -lead
+-            if behind < self.interval:
+-                return 0
+-            repeats = min(self.max_repeats, int(behind // self.interval))
++            # Count in sample units, including half-frame ties. Keep the cap
++            # and the wall fallback. Never credit unwritten audio.
++            frame_samples = round(self.interval * 48000)
++            behind = round(-lead * 48000)
++            repeats = min(self.max_repeats, max(0, (behind + frame_samples // 2) // frame_samples))
+             self.next_due += repeats * self.interval
+             self.repeated += repeats
+             return repeats
+@@ -5003,6 +5007,17 @@ class DirectorStream:
+                     last_timing_snapshot = now_snap
+                     self.stats['p1_timing'] = timing.snapshot()
+
++                # On the experimental 10 fps path, align the next render to a
++                # completed 50 ms audio tick instead of accumulating pipe latency.
++                # Ignore stale or inconsistent edges and keep the original fallback.
++                edge = getattr(self.audio_mixer, "last_audio_edge", None)
++                if frame_interval == 0.1 and frame_clock.mode == "audio" and edge is not None:
++                    samples, scheduled = edge
++                    now_edge = time.monotonic()
++                    if samples == health["samples_written"] and 0 <= now_edge - scheduled < 0.050:
++                        delay = (round(video_s * 48000) - samples) / 48000 + 0.060
++                        if 0 <= delay <= 0.160:
++                            frame_clock.next_due = scheduled + delay
+                 sleep_needed = frame_clock.sleep_s()
+                 if sleep_needed > 0.002:
+                     t_sleep = time.monotonic()
