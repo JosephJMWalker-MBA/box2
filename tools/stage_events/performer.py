@@ -69,6 +69,7 @@ class Evidence:
     setup_s: int | None = None       # explicitly booked, including explicit zero
     turnover_s: int | None = None
     extension: ExtensionReservation | None = None
+    permission_end_utc: datetime | None = None  # explicit non-renewable authority limit
 
 
 @dataclass(frozen=True)
@@ -233,8 +234,23 @@ class PerformerSessions:
                 return "assignment replaced"
             self._ready_since = self._listening_since = None
             self._assignment = assignment
-        if self._snapshot and b.revision == self._snapshot.revision and b != self._snapshot:
-            return "conflicting revision"
+        if e.permission_end_utc is not None and (not isinstance(e.permission_end_utc, datetime)
+                                                 or e.permission_end_utc.utcoffset() != timedelta(0)):
+            return "invalid permission deadline"
+        if b.issued_at_utc > self.epoch + timedelta(seconds=e.sampled_at):
+            return "snapshot issued after evidence was sampled"
+        prior = self._snapshot
+        if prior is not None:
+            # Check the old lease BEFORE refresh. A late delivery cannot bridge a gap,
+            # even when the replacement was issued during the previous lease.
+            if utc >= prior.expires_at_utc:
+                return "authorization lease expired"
+            if b.revision == prior.revision and b != prior:
+                return "conflicting revision"
+            renewing = b.expires_at_utc > prior.expires_at_utc
+            if (b.issued_at_utc < prior.issued_at_utc
+                    or (renewing and b.issued_at_utc == prior.issued_at_utc)):
+                return "stale issuance"
         if self._hub.director.cur is None:
             if self._journal.through is not None and b.slot_start_utc < self._journal.through:
                 return "slot consumed"
@@ -263,10 +279,12 @@ class PerformerSessions:
         return event
 
     def _cutoff(self, e, utc):
-        """Exclusive monotonic limit. A refresh can narrow a running reservation, never refill it."""
-        end = min(e.booking.slot_end_utc - timedelta(seconds=e.turnover_s), e.booking.expires_at_utc,
+        """Non-renewable fences only. Snapshot freshness is checked separately on every step."""
+        end = min(e.booking.slot_end_utc - timedelta(seconds=e.turnover_s),
                   e.kernel.decision.window[1], e.kernel.schedule.current_window(utc)[1],
                   SHOW.current_window(utc)[1])
+        if e.permission_end_utc is not None:
+            end = min(end, e.permission_end_utc)
         cutoff = (end - self.epoch).total_seconds()
         return min(cutoff, self._hard_stop) if self._hard_stop is not None else cutoff
 
@@ -388,13 +406,12 @@ class PerformerSessions:
             if running:
                 return self._end("confirmed exit")
         on_floor = policy.classify(obs) == INSIDE and hub.mic(now).eligible
+        self._hard_stop = cutoff  # preserve a narrowed fence even during preparation
         if not running:
             preview = self._prepare(e, event, utc, on_floor, cutoff)
             if preview is not None:
                 return preview
             self._hard_stop = min(cutoff, now + self._max_set_s)
-        else:
-            self._hard_stop = cutoff
         return self._progress(e, event, utc, on_floor, started=not running)
 
     def _prepare(self, e, event, utc, on_floor, cutoff):

@@ -176,7 +176,7 @@ class StartTests(unittest.TestCase):
             self.assertFalse(v.start().started)
 
 
-class SafetyTests(unittest.TestCase):
+class ClosedCase(unittest.TestCase):
     def assertClosed(self, result, v):
         self.assertEqual((result.phase, result.cue), ("ended", "clear"))
         self.assertFalse(result.mic or result.captions or result.started)
@@ -185,6 +185,8 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(result.indicator, "clear")
         self.assertEqual(v.session.indications.names()[-1], "clear")
 
+
+class SafetyTests(ClosedCase):
     def test_replay_with_independent_floor_survives_face_loss_and_pauses(self):
         v = Venue()
         rows = list(replay(background=16, shirt=21))
@@ -334,6 +336,110 @@ class SafetyTests(unittest.TestCase):
             self.assertClosed(v.tick(3, booking=replace(updated, **change)), v)
 
 
+class LeaseTests(ClosedCase):
+    @staticmethod
+    def lease(v, revision, issued, lifetime=10):
+        return replace(v.e.booking, revision=revision, issued_at_utc=EPOCH + timedelta(seconds=issued),
+                       expires_at_utc=EPOCH + timedelta(seconds=issued + lifetime))
+
+    def venue(self, **changes):
+        v = Venue()
+        v.e = replace(v.e, booking=self.lease(v, 1, 0), **changes)
+        return v
+
+    def test_ten_second_leases_keep_one_countdown_and_never_borrow_turnover(self):
+        v = self.venue(turnover_s=10)
+        v.e = replace(v.e, booking=replace(v.e.booking, slot_end_utc=EPOCH + timedelta(seconds=75)))
+        v.tick(0)
+        preview = v.tick(.5)
+        self.assertEqual((preview.shortened, preview.remaining_s), (False, 60))
+        for t in range(1, 65):
+            if t % 9 == 0:
+                v.e = replace(v.e, booking=self.lease(v, v.e.booking.revision + 1, t))
+            out = v.tick(t, intro() if t == 1 else None)
+            self.assertTrue(out.mic and out.captions, t)
+            self.assertEqual((out.started, out.elapsed_s, out.end_utc),
+                             (t == 1, t - 1, EPOCH + timedelta(seconds=61)))
+            self.assertEqual(out.remaining_s, max(0, 61 - t))
+            if t < 61:
+                self.assertEqual(v.session._hub.display_cue["remaining_s"], 61 - t)
+                self.assertEqual(out.cue, "timer" if t < 46 else "wrap_soon")
+            else:
+                self.assertEqual(out.indicator, "wrap")
+        self.assertClosed(v.tick(65), v)
+        self.assertEqual(v.session.indications.names(), ["go", "clear", "wrap", "clear"])
+
+    def test_dropped_and_late_renewals_cannot_bridge_expiry_or_revive(self):
+        for arrival in (None, 10, 10.25):
+            with self.subTest(arrival=arrival):
+                v = self.venue()
+                self.assertTrue(v.start().started)
+                self.assertTrue(v.run(2, 9).mic)
+                self.assertTrue(v.tick(9.75).mic)
+                fresh = self.lease(v, 2, 9)
+                if arrival is not None:
+                    v.e = replace(v.e, booking=fresh)
+                self.assertClosed(v.tick(arrival or 10), v)
+                v.e = replace(v.e, booking=fresh)
+                self.assertFalse(v.tick(10.5, intro(10.5, 2, revision=2)).mic)
+                v.session.restart()
+                self.assertFalse(v.tick(11, host("manual", 11, 3, revision=2)).started)
+
+    def test_replacement_lease_may_shorten_and_expire_during_go(self):
+        v = self.venue()
+        self.assertTrue(v.start().started)
+        v.e = replace(v.e, booking=self.lease(v, 2, 1.25, .5))
+        self.assertTrue(v.tick(1.25).mic)
+        self.assertClosed(v.tick(1.75), v)
+
+    def test_renewal_requires_fresh_ordered_authority_for_the_same_assignment(self):
+        for change in ({"revision": 1}, {"issued_at_utc": EPOCH}, {"issued_at_utc": EPOCH - timedelta(seconds=1)},
+                       {"issued_at_utc": EPOCH + timedelta(seconds=9.5)},
+                       {"expires_at_utc": EPOCH + timedelta(seconds=9)},
+                       {"live_consent": False}, {"capture_verified": False}, {"privacy_class": "private"},
+                       {"slot_end_utc": EPOCH + timedelta(seconds=601)}):
+            with self.subTest(change=change):
+                v = self.venue()
+                v.start()
+                v.run(2, 8)
+                b = replace(self.lease(v, 2, 8), **change)
+                self.assertClosed(v.tick(9, booking=b), v)
+        for changes in ({"sampled_at": 8.75}, {"verified_mic": False}, {"hold_clear": False},
+                        {"booking": None}, {"authenticated": False}):
+            v = self.venue()
+            v.start()
+            v.run(2, 8)
+            e = replace(v.e, sampled_at=9, booking=self.lease(v, 2, 9))
+            self.assertClosed(v.session.step(9, replace(e, **changes), frame(9)), v)
+
+    def test_renewal_cannot_remove_or_widen_a_permission_deadline(self):
+        for new_limit in (None, 30, 11):
+            v = self.venue(permission_end_utc=EPOCH + timedelta(seconds=12))
+            self.assertEqual(v.start().remaining_s, 11)
+            v.run(2, 8)
+            v.e = replace(v.e, booking=self.lease(v, 2, 9),
+                          permission_end_utc=EPOCH + timedelta(seconds=new_limit) if new_limit else None)
+            end = min(new_limit or 12, 12)
+            self.assertEqual(v.tick(9).end_utc, EPOCH + timedelta(seconds=end))
+            self.assertTrue(v.run(10, end - 1).mic)
+            self.assertClosed(v.tick(end), v)
+
+    def test_renewal_alone_never_grants_an_increment(self):
+        exact = replace(reserved(61), revision=2)
+        for receipt, turnover, accepted in ((None, 9, False), (reserved(61), 9, False),
+                                            (exact, 10, False), (exact, 9, True)):
+            v = self.venue(turnover_s=turnover)
+            v.e = replace(v.e, booking=replace(v.e.booking, slot_end_utc=EPOCH + timedelta(seconds=100)))
+            v.start()
+            v.run(2, 8)
+            v.e = replace(v.e, booking=self.lease(v, 2, 9))
+            out = v.tick(9, host("extend", 9, revision=2, extra_s=30), extension=receipt)
+            self.assertEqual((out.reason, out.elapsed_s, out.remaining_s),
+                             ("extended" if accepted else "extension refused", 8, 82 if accepted else 52))
+            self.assertTrue(v.run(10, 18).mic)
+            self.assertClosed(v.tick(19), v)  # even a confirmed extension needs continuing authority
+
+
 class ClockTests(unittest.TestCase):
     def test_wrap_and_checked_in_successor_wait_for_clear_and_new_start(self):
         v = Venue(length=130)
@@ -459,8 +565,8 @@ class ReservationTests(unittest.TestCase):
         v = Venue(length=60)
         v.tick(50)
         v.tick(51)
-        v.e = replace(v.e, booking=replace(v.e.booking, revision=2,
-                                          expires_at_utc=EPOCH + timedelta(seconds=56)))
+        v.e = replace(v.e, booking=replace(v.e.booking, revision=2),
+                      permission_end_utc=EPOCH + timedelta(seconds=56))
         out = v.tick(52, intro(52, revision=2))
         self.assertEqual((out.cue, out.remaining_s, out.started), ("shortened", 4, False))
         self.assertTrue(v.tick(53, intro(53, 2, revision=2)).started)
