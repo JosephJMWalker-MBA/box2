@@ -20,11 +20,12 @@ def build(tmp,profile):
     subprocess.run(["git","apply",str(HERE/"guard.patch")],cwd=tree,check=True)
     shutil.copyfile(HERE/"box2_expiry.py",base/"box2_expiry.py")
     shutil.copyfile(HERE/"checks.py",base/"tests/test_expiry_edges.py")
+    shutil.copyfile(HERE/"persisted.py",base/"tests/persisted.py")
     stream = base/"box2_stream.py"
     # Give the frozen probes their original injection points, then put the
     # guarded sends back inside the instrumentation before compiling or running.
     code = stream.read_text()
-    edge = '''if not expiry.transfer(self.write_fd, out_bytes, audio_lease, "audio"):
+    edge = '''if not self.encoder_guard.write(self.write_fd, out_bytes, audio_lease, "audio"):
                         mic_raw = None'''
     send = 'self._write_video(payload, video_lease)'
     code = patch(code,edge,AUDIO).replace(send,VIDEO)
@@ -77,6 +78,8 @@ def adapters(base):
     s = patch(p.read_text(),'        print("RECORDER-END close/stop/return",','''        print("PROTECTED-RECORDER", {k:round((t-end)*1000,2) for k,t in rec.lease.last.items()},flush=True)
         self.assertLess(rec.lease.last["record"], min(end,rec.lease.end))
         self.assertTrue(rec.lease.closed.is_set())
+        from tools.jetson.tests.persisted import persisted
+        persisted(self, rec, end, sid)
         print("RECORDER-END close/stop/return",''')
     p.write_text(s)
 
@@ -102,9 +105,14 @@ def clock(tree):
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        profile = sys.argv[1]=="edges"
+        profile = sys.argv[1] in ("edges", "target")
         tree = build(tmp,profile)
-        if profile:
+        if sys.argv[1]=="target":
+            subprocess.run([sys.executable, "-m", "unittest", "-v",
+                            "tools.jetson.tests.test_expiry_edges",
+                            "tools.jetson.tests.test_m5_capture.CaptureTests.test_grant_expiry_finishes_and_returns_to_standby"],
+                           cwd=tree,timeout=90,check=True)
+        elif profile:
             subprocess.run([sys.executable,"-m","unittest","-v",
                             "tools.jetson.tests.test_expiry_edges",
                             "tools.jetson.tests.test_m5_private_rehearsal",

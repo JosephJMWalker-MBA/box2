@@ -103,3 +103,116 @@ class Edges(unittest.TestCase):
         self.assertFalse(engine._in_chunks)
         self.assertFalse(engine.get_snapshot().text)
         self.assertFalse(log.exists())
+
+    def test_staging_straddle(self):
+        r, w = self.pipe()
+        lease = self.fence(3)
+        real = os.write
+
+        def late(fd, data):
+            if data == b"secret":
+                lease.end = time.monotonic()
+            return real(fd, data)
+
+        with patch.object(os, "write", late):
+            self.assertFalse(expiry.transfer(w, b"secret", lease, "video"))
+        self.assertEqual(os.read(r, 6), bytes(6))
+        self.assertNotIn("video", lease.last)
+
+    def test_torn_session_recovery(self):
+        from unittest.mock import Mock
+        r, w = self.pipe()
+        lease = self.fence(.18)
+        session = expiry.Encoder()
+        proc = Mock()
+        proc.poll.return_value = None
+        session.attach(proc)
+        with self.assertRaises(BrokenPipeError):
+            session.write(w, b"x" * 2097152, lease, "video")
+        proc.kill.assert_called_once()
+        self.assertTrue(lease.closed.is_set())
+        with self.assertRaises(BrokenPipeError):
+            session.write(w, bytes(64), None, "audio")
+        r2, w2 = self.pipe()
+        fresh = expiry.Encoder()
+        self.assertTrue(fresh.write(w2, b"house", None, "video"))
+        self.assertEqual(os.read(r2, 5), b"house")
+
+    def test_ambiguous_kernel_return(self):
+        r, w = self.pipe()
+        lease = self.fence(3)
+        real = os.splice
+        session = expiry.Encoder()
+
+        def late(*args, **kwargs):
+            n = real(*args, **kwargs)
+            lease.end = time.monotonic()
+            return n
+
+        with patch.object(os, "splice", late), self.assertRaises(BrokenPipeError):
+            session.write(w, b"unit", lease, "audio")
+        self.assertTrue(session.retired.is_set())
+        self.assertTrue(lease.closed.is_set())
+        self.assertNotIn("audio", lease.last)
+        # This represents completion before a delayed return. No recall claim.
+        self.assertEqual(os.read(r, 4), b"unit")
+
+    def test_bounded_silence(self):
+        r, w = self.pipe()
+        lease = self.fence()
+        lease.cancel()
+        os.set_blocking(w, False)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(w, bytes(4096))
+        start = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            expiry.transfer(w, b"sensitive", lease, "audio")
+        elapsed = time.monotonic()-start
+        print("FALLBACK", elapsed, flush=True)
+        self.assertLess(elapsed, 1)
+
+    def test_rapid_replay(self):
+        lease = self.fence(5)
+        original = self.state.read_bytes()
+        for data in (b'{"private":true}', original):
+            tmp = self.state.with_suffix(".next")
+            tmp.write_bytes(data)
+            tmp.replace(self.state)
+        self.assertTrue(lease.closed.wait(1))
+        self.assertFalse(lease.valid())
+        self.assertTrue(self.fence(2).valid())
+
+    def test_watch_loss(self):
+        lease = self.fence(5)
+        import ctypes
+        libc = ctypes.CDLL(None)
+        wd = libc.inotify_add_watch(lease.fd, os.fsencode(self.state.parent), 0xFC8)
+        self.assertGreaterEqual(wd, 0)
+        self.assertEqual(libc.inotify_rm_watch(lease.fd, wd), 0)
+        self.assertTrue(lease.closed.wait(1))
+        self.assertFalse(lease.valid())
+
+    def test_clock_step_latches(self):
+        lease = self.fence(4)
+        with patch.object(expiry.time, "time", return_value=lease.wall+5):
+            self.assertFalse(lease.valid())
+        self.assertFalse(lease.valid())
+
+    def test_rollback_cannot_extend(self):
+        lease = self.fence(.15)
+        with patch.object(expiry.time, "time", return_value=lease.wall-500):
+            self.assertTrue(lease.closed.wait(1))
+            self.assertFalse(lease.valid())
+
+    def test_caption_commit_race(self):
+        lease = self.fence(2)
+        log = self.state.parent/"captions.jsonl"
+        now = time.time()
+        captions.append_caption_log(log, now, now+1, "Allowed", lease=lease)
+        prior = log.read_bytes()
+        self.assertIn(b"Allowed", prior)
+        with patch.object(os, "fsync", side_effect=lambda _: lease.cancel()):
+            captions.append_caption_log(log, now, now+1, "Forbidden", lease=lease)
+        self.assertEqual(log.read_bytes(), prior)
+        self.assertFalse(any(p.name.startswith("tmp") for p in log.parent.iterdir()))
