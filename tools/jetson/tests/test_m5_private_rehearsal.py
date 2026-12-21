@@ -126,9 +126,11 @@ class ServiceTests(m2.AuthorityIntegrationBase):
     def setUp(self):
         super().setUp()
         self.aims = []
+        self.aim_times = []
         original = self.bs.DirectorStream._move_ptz
 
         def record(stream, target):
+            self.aim_times.append(time.monotonic())
             self.aims.append(target)
             return original(stream, target)
         p = mock.patch.object(self.bs.DirectorStream, "_move_ptz", autospec=True, side_effect=record)
@@ -174,6 +176,15 @@ class ServiceTests(m2.AuthorityIntegrationBase):
         self.assertEqual(self.rig.mic_opens, [])
         modes = [e.get("mode") for e in self.audit() if e["event"] == "mode_change"]
         self.assertEqual(modes[-2:], ["private_rehearsal", "standby"])
+        # The old failure left a scalar maximum with no phase. Report only synthetic
+        # monotonic offsets. Keep the independent maximum-gap assertion unchanged.
+        with self.rig.lock:
+            frames = [t for t, _ in self.rig.frames]
+        left, right = max(zip(frames, frames[1:]), key=lambda pair: pair[1] - pair[0])
+        print("G2-M5 offsets_ms", dict(
+            longest_gap=round((right-left)*1000, 2),
+            start=round((left-t_start)*1000), end=round((right-t_start)*1000),
+            aims=[(name, round((t-t_start)*1000)) for name, t in zip(self.aims, self.aim_times)]))
         self.assertLess(self.max_gap(), m2.MAX_GAP_S)
 
     def test_public_stage_to_private_rehearsal_revokes_on_air_room_media(self):
