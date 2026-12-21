@@ -270,8 +270,10 @@ class RecorderClock:
                     previous = self.open[pid]
                     if stamp <= previous[0]:
                         raise ValueError("unqualified presentation order")
-                    # Native AAC output can add priming and a padded tail.
-                    previous[1] = stamp + (2048/48000 if pid == 257 else 0)
+                    # Native AAC priming shifts the entire MP4 timeline by
+                    # one 1024-sample block, including the copied video track.
+                    # Also reserve encoder buffering/padding on audio itself.
+                    previous[1] = stamp + 1024/48000 + (2048/48000 if pid == 257 else 0)
                 self.open[pid] = [stamp, None]
             if pid not in self.open:
                 raise ValueError("orphan TS packet")

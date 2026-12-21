@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [faults]
+        case: [edges]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,3 +27,4 @@ jobs:
           git config --global maintenance.auto false
           git config --global gc.auto 0
       - run: python -m tools.integration.expiry.exercise "${{ matrix.case }}"
+      - run: python -m tools.integration.expiry.exercise faults

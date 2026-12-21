@@ -270,3 +270,18 @@ class Edges(unittest.TestCase):
             output, _ = clean.communicate(timeout=3)
             self.assertEqual(clean.returncode, 0)
             self.assertEqual(output, frame)
+
+    def test_priming_shifts_video_past_raw_end(self):
+        def packet(pts):
+            field = bytes([0x21 | ((pts >> 29) & 14), (pts >> 22) & 255,
+                           1 | ((pts >> 14) & 254), (pts >> 7) & 255,
+                           1 | ((pts << 1) & 254)])
+            header = bytes.fromhex("47 41 00 10 00 00 01 e0 00 00 80 80 05")
+            return (header + field).ljust(188, b"Z")
+        clock = expiry.RecorderClock(0)
+        clock.push(packet(415620))
+        clock.push(packet(424920))
+        [(due, data)] = list(clock.ready())
+        self.assertEqual(len(data), 188)
+        self.assertGreater(due, 4.73965572361962)
+        self.assertAlmostEqual(due, 4.742666666666667)
