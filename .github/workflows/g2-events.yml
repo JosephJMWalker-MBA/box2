@@ -1,0 +1,32 @@
+name: G2 event coverage and expiry
+on:
+  pull_request:
+    branches: [codex/g2-clock-correction]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [audio, visual, expiry]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          python -m pip install -r tools/jetson/requirements-ci.txt
+          git config --global maintenance.auto false
+          git config --global gc.auto 0
+      - run: python -m tools.integration.clock.expiry_probe
+        if: matrix.case == 'expiry'
+      - run: python -m tools.integration.clock.coverage_probe "${{ matrix.case }}"
+        if: matrix.case != 'expiry'
