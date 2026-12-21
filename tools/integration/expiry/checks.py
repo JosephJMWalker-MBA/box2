@@ -87,6 +87,7 @@ class Edges(unittest.TestCase):
         def decode(_):
             entered.set()
             release.wait(2)
+            print("ASR-RETURN ms", round((time.monotonic()-lease.end)*1000, 3), flush=True)
             return "Synthetic speech"
 
         engine._run_whisper = decode
@@ -97,6 +98,7 @@ class Edges(unittest.TestCase):
         release.set()
         engine.push_mic_pcm48_mono(pcm, True, lease=lease)
         engine.stop()
+        engine._worker.join(timeout=1)
         self.assertFalse(engine._worker.is_alive())
         self.assertFalse(engine._in_chunks)
         self.assertFalse(engine.get_snapshot().text)

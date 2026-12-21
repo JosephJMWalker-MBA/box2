@@ -95,7 +95,15 @@
                      w1 = time.monotonic()
                      waited = w1 - w0
                      if first_write:
-@@ -2350,6 +2368,7 @@
+@@ -2323,6 +2341,7 @@
+             raise RuntimeError("PrimaryCameraReader: Failed to read initial frame from camera")
+
+         self._cap = cap
++        self._cap_epoch = 0
+         self.latest_frame = frame.copy()
+         self.last_frame_mono = time.monotonic()
+         self.frame_seq = 1
+@@ -2350,6 +2369,7 @@
          """Stop acquiring room video now: drop the latest frame; the worker releases the capture."""
          self._paused.set()
          with self._lock:
@@ -103,15 +111,19 @@
              self.latest_frame = None
              self.last_frame_mono = 0.0
 
-@@ -2372,6 +2391,7 @@
+@@ -2372,7 +2392,11 @@
                  continue
              if self._cap is None and self.last_frame_mono == 0.0:
                  fail_count = 99  # resumed (or never opened): open immediately
 +            epoch = getattr(self,"_generation",0)
              cap = self._cap
++            if cap is not None and getattr(self,"_cap_epoch",0) != epoch:
++                cap.release()
++                self._cap = cap = None
              if cap is None or not cap.isOpened():
                  fail_count = 99
-@@ -2384,6 +2404,10 @@
+             else:
+@@ -2384,6 +2408,10 @@
                  if ret and frame is not None and not self._paused.is_set():
                      fail_count = 0
                      with self._lock:
@@ -122,8 +134,11 @@
                          self.latest_frame = frame
                          self.last_frame_mono = time.monotonic()
                          self.frame_seq += 1
-@@ -2414,6 +2438,10 @@
+@@ -2412,8 +2440,13 @@
+                         ret, frame = new_cap.read()
+                         if ret and frame is not None:
                              self._cap = new_cap
++                            self._cap_epoch = epoch
                              fail_count = 0
                              with self._lock:
 +                                if self._paused.is_set() or epoch != getattr(self,"_generation",0):
@@ -133,7 +148,7 @@
                                  self.latest_frame = frame
                                  self.last_frame_mono = time.monotonic()
                                  self.frame_seq += 1
-@@ -3895,6 +3923,8 @@
+@@ -3895,6 +3928,8 @@
          start_state = read_state()
          self._decision, self.authorities, self.schedule, self.auth_policy = current_decision(
              state_data=start_state, cfg=cfg)
@@ -142,7 +157,28 @@
          self.current_mode = self._decision.mode
          self.current_view_mode = self._decision.view
          self._ptz_target = self._ptz_target_for(self._decision)
-@@ -4142,7 +4172,8 @@
+@@ -3977,7 +4012,7 @@
+             if osd_live:
+                 cfg = dict(cfg)
+                 cfg["verified_stage_osd"] = osd_live
+-            if self.authorities.room_video:
++            if self._media_authority().room_video:
+                 probed_url, is_hi = probe_stage_video_source(self.ip, self.token, cfg)
+                 if is_hi:
+                     self._high_res_rtsp_url = probed_url
+@@ -4039,8 +4074,10 @@
+             url_getter=(self.get_cam0_url if self.ip else (lambda: source)),
+             on_reconnect=(self._renew_nvr_token if self.ip else None),
+             pace_fps=cfg.get("source_pace_fps"),
+-            start_paused=not self.authorities.room_video,
++            start_paused=not self._media_authority().room_video,
+         )
++        if not self._media_authority().room_video:
++            self.cam_reader.pause()
+         if self.cam_reader.paused:
+             # Room video not authorized: geometry from configuration; the camera is never opened.
+             src_w = int(cfg.get("stage_source_width", 640))
+@@ -4142,7 +4179,8 @@
              onstage_getter=(lambda: self.stage_gate.onstage(self._is_performer_framed)),
              caption_engine=self.caption_engine,
              secrets=secrets,
@@ -152,7 +188,7 @@
              timing=self.p1_timing,
          )
 
-@@ -4534,6 +4565,54 @@
+@@ -4534,6 +4572,54 @@
              'verified': bool(w['verified']) if public else False, 'requested_since_epoch': w.get('requested_epoch'),
          }
 
@@ -207,7 +243,7 @@
      def _poll_authority(self, cur_utc, cur_mono):
          """Re-resolve the operating mode; revoke first, then grant; audit every change."""
          st = read_state()
-@@ -4559,6 +4638,7 @@
+@@ -4559,6 +4645,7 @@
              self.audit.record("authority_change", mode=decision.mode.value,
                                changes={k: {"from": a, "to": b} for k, (a, b) in changes.items()})
          # The mixer reads self.authorities on every 50 ms tick, so room audio stops at once.
@@ -215,7 +251,7 @@
          self._decision, self.authorities, self.current_mode = decision, auths, decision.mode
          mixer = getattr(self, "audio_mixer", None)
          if mixer is not None and hasattr(mixer, "note_authorities"):
-@@ -4570,14 +4650,14 @@
+@@ -4570,14 +4657,14 @@
              log("Authority: room camera released (not authorized)")
          if self.cam2_overlay is not None and self.cam2_overlay.active != auths.exterior_camera:
              self.cam2_overlay.set_active(auths.exterior_camera)
@@ -232,7 +268,7 @@
              if live_frame is not None and live_frame.shape[:2] != (self.src_h, self.src_w):
                  live_frame = cv2.resize(live_frame, (self.src_w, self.src_h))
              if target_view == "privacy":
-@@ -4654,7 +4734,10 @@
+@@ -4654,7 +4741,10 @@
                      self._watch_show_start(cur_utc, cur_mono)
                  self._sync_director_authorization(cur_utc, cur_mono)
 
@@ -244,7 +280,7 @@
                  room_frame = frame is not None
                  if room_frame:
                      self._last_room_frame_mono = cur_mono
-@@ -4972,7 +5055,7 @@
+@@ -4972,7 +5062,7 @@
                      self.write_blocked_since = t_bytes
                      if first_video_write:
                          timing.mark("first_video_write_started", t_bytes)
@@ -253,7 +289,7 @@
                      t_written = time.monotonic()
                      if first_video_write:
                          timing.mark("first_video_write_done", t_written)
-@@ -4987,7 +5070,7 @@
+@@ -4987,7 +5077,7 @@
                      ref_s = self.audio_mixer.audio_health['samples_written'] / 48000.0
                      for _ in range(frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)):
                          t_rep = time.monotonic()
@@ -262,7 +298,7 @@
                          waited = time.monotonic() - t_rep
                          timing.add("video_write_repeat", waited)
                          if waited > 0.25:
-@@ -5024,6 +5107,8 @@
+@@ -5024,6 +5114,8 @@
                      time.sleep(sleep_needed)
                      timing.add("render_sleep_late", time.monotonic() - t_sleep - sleep_needed)
          finally:
@@ -380,8 +416,8 @@
              return
 -        self._start_run(session, now)
 +        if getattr(self,"_lease_sid",None) != sid:
-+            self._lease_sid = sid
 +            self._lease = expiry.Lease(self.paths,self.cfg,decision,self._revoke_input,sid)
++            self._lease_sid = sid
 +        if self._lease.valid():
 +            self._start_run(session, now)
 +
