@@ -65,11 +65,11 @@ def instrument(tree, variant):
                         round(video_s*1000), reps, round(frame_interval*1000), (t_render-loop_start)*1000,
                         (t_written-t_bytes)*1000, (time.monotonic()-t_written)*1000)
                 self.stats['audio_health'] = health""")
-    if variant == "phase":
+    if variant in ("phase", "combined"):
         s = patch(s, 'next_tick = time.monotonic()', 'next_tick = time.monotonic() + self.CHUNK_SEC/2')
     if variant == "repeat":
         s = patch(s, 'behind = -lead', 'behind = -lead + self.interval/2')
-    if variant == "ticks":
+    if variant in ("ticks", "combined"):
         s = patch(s, "behind = -lead", "behind = (round(-lead*48000)+round(self.interval*24000))/48000")
         # Only the audio-paced branch. Preserve the original wall fallback.
         old = "repeats = min(self.max_repeats, int(behind // self.interval))"
@@ -121,8 +121,14 @@ class Probe(unittest.TestCase):
             self.assertGreater(r["frame_clock"]["repeated"], 0)
             self.assertEqual(r["frame_clock"]["resets"], 0)
             self.assertEqual(r["output"]["gap_runs"], 0)
+            if variant == "combined":
+                self.assertEqual(phases["startup"]["misses"] + phases["steady"]["misses"], 0)
+                self.assertEqual(r["mic_chunks_dropped"], 0)
+                self.assertLessEqual(r["writer_offset_sampled"]["spread_ms"], 100)
+                self.assertEqual(r["writer_offset_sampled"]["outside_150"], 0)
 
     def test_matched(self):
-        for variant in ("baseline", "phase", "repeat", "ticks", "ticks", "repeat", "phase", "baseline"):
+        for variant in ("baseline", "phase", "repeat", "ticks", "combined",
+                        "combined", "ticks", "repeat", "phase", "baseline"):
             with self.subTest(variant=variant):
                 self.run_case(variant)
