@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [reference, jitter, pressure, extended, sync, sync-load]
+        case: [reference, jitter, pressure, extended, sync, sync-load, privacy]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,4 +28,7 @@ jobs:
           git config --global gc.auto 0
       - run: python -m tools.integration.clock.origin
         if: matrix.case == 'reference'
+      - run: python -m tools.integration.clock.privacy
+        if: matrix.case == 'privacy'
       - run: python -m tools.integration.clock.trial "${{ matrix.case }}"
+        if: matrix.case != 'privacy'
