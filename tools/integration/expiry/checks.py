@@ -181,7 +181,14 @@ class Edges(unittest.TestCase):
             tmp.replace(self.state)
         self.assertTrue(lease.closed.wait(1))
         self.assertFalse(lease.valid())
-        self.assertTrue(self.fence(2).valid())
+        decision = control.current_decision(lease.paths, cfg=lease.cfg)[0]
+        new = expiry.Lease(lease.paths, lease.cfg, decision, lambda _: None)
+        self.addCleanup(new.cancel)
+        self.assertTrue(new.valid())
+        r, w = self.pipe()
+        self.assertFalse(expiry.send(w, b"old", lease, "audio"))
+        self.assertTrue(expiry.send(w, b"new", new, "audio"))
+        self.assertEqual(os.read(r, 6), b"new")
 
     def test_watch_loss(self):
         lease = self.fence(5)
@@ -233,3 +240,33 @@ class Edges(unittest.TestCase):
             captions.append_caption_log(log, now, now+1, "Late", lease=lease)
         self.assertIn("caption_rollback", lease.last)
         self.assertEqual(log.read_bytes(), prior)
+
+    def test_real_encoder_generation_after_tear(self):
+        import subprocess
+        cmd = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray",
+               "-s", "1024x1024", "-i", "pipe:0", "-f", "rawvideo", "pipe:1"]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as old:
+            session = expiry.Encoder()
+            session.attach(old)
+            lease = self.fence(2)
+            real = os.splice
+
+            def torn(*args, **kwargs):
+                n = real(*args, **kwargs)
+                self.assertLess(n, 1024**2)
+                lease.cancel()
+                return n
+
+            with patch.object(os, "splice", torn), self.assertRaises(BrokenPipeError):
+                session.write(old.stdin.fileno(), b"x"*1024**2, lease, "video")
+            output, _ = old.communicate(timeout=3)
+            self.assertLess(old.returncode, 0)
+            self.assertEqual(output, b"")
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as clean:
+            fresh = expiry.Encoder()
+            fresh.attach(clean)
+            frame = bytes(1024**2)
+            self.assertTrue(fresh.write(clean.stdin.fileno(), frame, None, "video"))
+            output, _ = clean.communicate(timeout=3)
+            self.assertEqual(clean.returncode, 0)
+            self.assertEqual(output, frame)
