@@ -159,6 +159,44 @@ class ServiceTests(m2.AuthorityIntegrationBase):
         self.assertFalse(s.authorities.asr)
 
     def test_standby_to_private_rehearsal_to_expiry(self):
+        self._transition(False)
+
+    def test_repeat_unforced_transition(self):
+        self._transition(False)
+
+    def test_detect_blocked_fake_sink_at_expiry(self):
+        self._transition(True)
+
+    def _transition(self, inject):
+        spans = []
+        blocked = []
+
+        def trace(cls, name):
+            original = getattr(cls, name)
+
+            def call(obj, *args, **kwargs):
+                start = time.monotonic()
+                cpu = time.thread_time()
+                try:
+                    if inject and name == "write" and self.aims[-2:] == ["stage", "privacy"] and not blocked:
+                        with self.rig.lock:
+                            last = self.rig.frames[-1][0]
+                        blocked.append(last)
+                        time.sleep(max(0, last + 1.253702453 - time.monotonic()))
+                    return original(obj, *args, **kwargs)
+                finally:
+                    spans.append((start, time.monotonic(), time.thread_time()-cpu, name))
+
+            patcher = mock.patch.object(cls, name, call)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        for method in ("_poll_authority", "_render_private_canvas", "_sync_director_authorization"):
+            trace(self.bs.DirectorStream, method)
+        for method in ("pause", "resume"):
+            trace(self.bs.PrimaryCameraReader, method)
+        trace(self.bs.box2_authority.AuditLog, "record")
+        trace(m2.FakeEncoderStdin, "write")
         self.write_state(desired="on", view="privacy")
         s = self.start(self.cfg())
         self.assertTrue(m2.wait_for(lambda: len(self.rig.room_opens()) == 1, 3.0), "standby opens the wall-sign camera")
@@ -176,15 +214,36 @@ class ServiceTests(m2.AuthorityIntegrationBase):
         self.assertEqual(self.rig.mic_opens, [])
         modes = [e.get("mode") for e in self.audit() if e["event"] == "mode_change"]
         self.assertEqual(modes[-2:], ["private_rehearsal", "standby"])
+        self.assertTrue(m2.wait_for(lambda: self.rig.frames[-1][0] > self.aim_times[-1], 3.0))
         # The old failure left a scalar maximum with no phase. Report only synthetic
         # monotonic offsets. Keep the independent maximum-gap assertion unchanged.
         with self.rig.lock:
             frames = [t for t, _ in self.rig.frames]
         left, right = max(zip(frames, frames[1:]), key=lambda pair: pair[1] - pair[0])
+        stage, expiry = self.aim_times[-2:]
+
+        def phase(t):
+            return "standby" if t < stage else "private" if t < expiry else "expiry"
+
+        def ms(t):
+            return round(t*1000, 2)
+
+        print("G2-M5 phases", "injected" if inject else "natural",
+              {label: max((ms(b-a) for a,b in zip(frames, frames[1:]) if phase(b) == label), default=None)
+               for label in ("standby", "private", "expiry")},
+              (phase(left), phase(right)),
+              [(name, ms(a-left), ms(b-a), ms(cpu)) for a,b,cpu,name in spans if a < right and b > left])
         print("G2-M5 offsets_ms", dict(
             longest_gap=round((right-left)*1000, 2),
             start=round((left-t_start)*1000), end=round((right-t_start)*1000),
             aims=[(name, round((t-t_start)*1000)) for name, t in zip(self.aims, self.aim_times)]))
+        if inject:
+            self.assertEqual(blocked, [left])
+            self.assertGreaterEqual(right-left, 1.2537)
+            self.assertGreater(self.max_gap(), m2.MAX_GAP_S)
+            self.assertTrue(any(name == "write" and b-a > m2.MAX_GAP_S and a < right and b > left
+                                for a,b,_,name in spans))
+            return
         self.assertLess(self.max_gap(), m2.MAX_GAP_S)
 
     def test_public_stage_to_private_rehearsal_revokes_on_air_room_media(self):
