@@ -48,14 +48,15 @@ def summarize(rows):
         misses = []
         for ns, _, depth, late in group("miss")[:5]:
             nearby = [((t-ns)/1e6, k, *v) for t, k, *v in rows
-                      if abs(t-ns) < 100000000 and k in ("push", "take", "wake", "audio")]
+                      if abs(t-ns) < 100000000 and k in ("push", "take", "producer_late", "audio")]
             misses.append([round(ns/1e6, 2), depth, round(late, 2),
                            [[round(t, 2), k, *[round(x, 2) for x in v]] for t,k,*v in nearby]])
         peaks = {}
-        for kind in ("render", "video", "audio", "flush", "controls", "take_cost", "wake", "late", "age"):
+        for kind in ("render", "video", "audio", "flush", "controls", "take_cost", "wake", "late", "age", "producer_late"):
             peak = max(group(kind), key=lambda r: r[2])
             peaks[kind] = [round(peak[0]/1e6), *[round(v, 2) for v in peak[2:]]]
-        result[phase] = dict(frames=len(frames), polls=len(samples), misses=len(group("miss")),
+        first = {k: round(group(k)[0][0]/1e6, 2) for k in ("producer_late", "push", "take", "audio", "frame")}
+        result[phase] = dict(first=first, frames=len(frames), polls=len(samples), misses=len(group("miss")),
                              depth=max(r[2] for r in group("push")), peak=peaks, context=misses,
                              extremes=[explain(f(observed, key=lambda r: r[3])) for f in (min, max)])
     return result

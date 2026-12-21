@@ -69,8 +69,16 @@ def instrument(tree, variant):
         s = patch(s, 'next_tick = time.monotonic()', 'next_tick = time.monotonic() + self.CHUNK_SEC/2')
     if variant == "repeat":
         s = patch(s, 'behind = -lead', 'behind = -lead + self.interval/2')
+    if variant == "ticks":
+        s = patch(s, "behind = -lead", "behind = (round(-lead*48000)+round(self.interval*24000))/48000")
+        # Only the audio-paced branch. Preserve the original wall fallback.
+        old = "repeats = min(self.max_repeats, int(behind // self.interval))"
+        s = patch(s, old+"\n            self.next_due",
+                  "repeats = min(self.max_repeats, round(behind*48000) // round(self.interval*48000))"
+                  "\n            self.next_due")
     stream.write_text(s)
     b = patch(bench.read_text(), 'import box2_stream as b2s', 'import box2_stream as b2s\n    import clock_probe as cp')
+    b = patch(b, "chunk_t = next_t", 'chunk_t = next_t\n            cp.mark("producer_late", (now-next_t)*1000)')
     b = patch(b, 'time.sleep(args.warmup)', 'time.sleep(args.warmup)\n        cp.mark("boundary")')
     b = patch(b, 'off = (stream.stats.get("audio_health") or {}).get("av_writer_offset_ms")',
               '''snapshot = stream.stats.get("audio_health") or {}
@@ -106,7 +114,7 @@ class Probe(unittest.TestCase):
             for k,v in phases.items():
                 print("G2-TRACE", variant, k, json.dumps(v, separators=(",", ":")))
             print("G2-MEDIA", variant, r["speed"], r["frame_clock"]["resets"], r["mic_chunks_dropped"],
-                  r["writer_offset_sampled"], r["whole"], r["output"]["gap_runs"])
+                  r["writer_offset_sampled"], r["warmup_media_s"], r["whole"], r["output"]["gap_runs"])
             self.assertEqual(phases["steady"]["polls"], r["writer_offset_sampled"]["n"])
             self.assertGreater(r["whole"]["audio_s"], 0)
             self.assertGreater(r["speed"], 0.97)
@@ -115,6 +123,6 @@ class Probe(unittest.TestCase):
             self.assertEqual(r["output"]["gap_runs"], 0)
 
     def test_matched(self):
-        for variant in ("baseline", "phase", "repeat", "repeat", "phase", "baseline"):
+        for variant in ("baseline", "phase", "repeat", "ticks", "ticks", "repeat", "phase", "baseline"):
             with self.subTest(variant=variant):
                 self.run_case(variant)
