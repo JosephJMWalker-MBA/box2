@@ -21,6 +21,7 @@ def build(tmp,profile):
     shutil.copyfile(HERE/"box2_expiry.py",base/"box2_expiry.py")
     shutil.copyfile(HERE/"checks.py",base/"tests/test_expiry_edges.py")
     shutil.copyfile(HERE/"persisted.py",base/"tests/persisted.py")
+    shutil.copyfile(HERE/"faults.py",base/"tests/test_expiry_faults.py")
     stream = base/"box2_stream.py"
     # Give the frozen probes their original injection points, then put the
     # guarded sends back inside the instrumentation before compiling or running.
@@ -105,9 +106,14 @@ def clock(tree):
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        profile = sys.argv[1] in ("edges", "target")
+        profile = sys.argv[1] in ("edges", "target", "faults")
         tree = build(tmp,profile)
-        if sys.argv[1]=="target":
+        if sys.argv[1]=="faults":
+            subprocess.run([sys.executable, "-m", "unittest", "-v",
+                            "tools.jetson.tests.test_expiry_faults",
+                            "tools.jetson.tests.test_m5_capture.CaptureTests.test_source_interruption_keeps_the_session_and_resumes"],
+                           cwd=tree, timeout=90, check=True)
+        elif sys.argv[1]=="target":
             subprocess.run([sys.executable, "-m", "unittest", "-v",
                             "tools.jetson.tests.test_expiry_edges",
                             "tools.jetson.tests.test_m5_capture.CaptureTests.test_grant_expiry_finishes_and_returns_to_standby"],
