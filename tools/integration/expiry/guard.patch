@@ -1,0 +1,598 @@
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -134,11 +134,12 @@
+     from tools.jetson import box2_stage_gate
+
+ try:
++    import box2_expiry as expiry
+     import box2_control
+     import box2_session_cli
+     import box2_sessions
+ except ImportError:  # pragma: no cover - package-style import in tests
+-    from tools.jetson import box2_control, box2_session_cli, box2_sessions
++    from tools.jetson import box2_expiry as expiry, box2_control, box2_session_cli, box2_sessions
+
+ try:
+     import box2_authority
+@@ -833,7 +834,7 @@
+         secrets=None,
+         ticker_path=str(TICKER_FILE),
+         authority_getter=None,
+-        timing=None,
++        timing=None, lease_getter=lambda: None,
+     ):
+         self.cfg = cfg or {}
+         # P1 revision: start-up timeline, write timing and events (status ``p1_timing``).
+@@ -841,6 +842,7 @@
+         self.ip = ip
+         # M2: room audio and ASR are acquired only while the current authorities grant them.
+         self.authority_getter = authority_getter or (lambda: box2_authority.DENY_ALL)
++        self.lease_getter = lease_getter
+         self.mic_open_count = 0
+         # Delivery health (P1): what a listener would hear as choppy audio.
+         self.audio_health = {"mic_chunks_dropped": 0, "mic_underruns": 0, "mixer_resyncs": 0,
+@@ -1241,6 +1243,7 @@
+                     continue
+                 with self._mic_lock:
+                     gen0 = self._room_audio_gen   # P1 revision: the authorization this process captures under
++                reader_lease = self.lease_getter()
+                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                 self.mic_open_count += 1
+                 self._mic_proc = proc
+@@ -1254,7 +1257,13 @@
+                         with self._mic_lock:
+                             self._mic_queue.clear()
+                         break
++                    if reader_lease is not self.lease_getter() or (reader_lease and not reader_lease.valid()):
++                        break
+                     buf = proc.stdout.read(self.CHUNK_BYTES)
++                    if reader_lease is not self.lease_getter() or not self._room_audio_allowed():
++                        break
++                    if reader_lease:
++                        reader_lease.last["read"] = time.monotonic()
+                     if not buf or len(buf) < self.CHUNK_BYTES:
+                         break
+                     got_audio = True
+@@ -1343,6 +1352,8 @@
+                     self.timing.event("mic_dropped", cause=cause, mixer_late_s=mixer_late_s,
+                                       since_open_s=(now - opened_at if opened_at is not None else None),
+                                       burst=getattr(self, "_mic_burst_run", 0))
++            if gen != self._room_audio_gen or not self._room_audio_allowed():
++                return False
+             self._mic_queue.append((now, gen, source_id, view, buf))
+             if len(self._mic_queue) > h["mic_queue_high_water"]:
+                 h["mic_queue_high_water"] = len(self._mic_queue)
+@@ -1719,7 +1730,10 @@
+                 self._poll_live_controls()
+
+                 # Fail-closed: only chunks captured under the current authorization, source and view.
++                audio_lease = self.lease_getter()
+                 mic_raw = self._take_mic_chunk(tick_t)
++                if audio_lease is not self.lease_getter() or (audio_lease and not audio_lease.valid()):
++                    mic_raw = None
+                 if mic_raw is None and now_mono - self._last_mic_chunk_mono < 1.0:
+                     self.audio_health["mic_underruns"] += 1  # the microphone is live but its queue ran dry
+                 if not self._room_audio_allowed():
+@@ -1781,7 +1795,7 @@
+                         # Strictly pre-mix, provenance-verified speech routed to ASR before any music track!
+                         if (self.caption_engine is not None and is_onstage and self.mic_verdict.authorized
+                                 and self._asr_allowed()):
+-                            self.caption_engine.push_mic_pcm48_mono(mono_hp * self.envelope.mic_gain, is_onstage=True)
++                            self.caption_engine.push_mic_pcm48_mono(mono_hp * self.envelope.mic_gain, is_onstage=True, lease=audio_lease)
+                     else:
+                         mic_clean = zero_stereo
+                         mic_dbfs = -90.0
+@@ -1924,7 +1938,11 @@
+                     w0 = time.monotonic()
+                     if first_write:
+                         timing.mark("mixer_first_write_started", w0)
+-                    os.write(self.write_fd, out_bytes)
++                    if audio_lease is not self.lease_getter():
++                        out_bytes = zero_bytes
++                        mic_raw = None
++                    if not expiry.transfer(self.write_fd, out_bytes, audio_lease, "audio"):
++                        mic_raw = None
+                     w1 = time.monotonic()
+                     waited = w1 - w0
+                     if first_write:
+@@ -2323,6 +2341,7 @@
+             raise RuntimeError("PrimaryCameraReader: Failed to read initial frame from camera")
+
+         self._cap = cap
++        self._cap_epoch = 0
+         self.latest_frame = frame.copy()
+         self.last_frame_mono = time.monotonic()
+         self.frame_seq = 1
+@@ -2350,6 +2369,7 @@
+         """Stop acquiring room video now: drop the latest frame; the worker releases the capture."""
+         self._paused.set()
+         with self._lock:
++            self._generation = getattr(self,"_generation",0)+1
+             self.latest_frame = None
+             self.last_frame_mono = 0.0
+
+@@ -2372,7 +2392,11 @@
+                 continue
+             if self._cap is None and self.last_frame_mono == 0.0:
+                 fail_count = 99  # resumed (or never opened): open immediately
++            epoch = getattr(self,"_generation",0)
+             cap = self._cap
++            if cap is not None and getattr(self,"_cap_epoch",0) != epoch:
++                cap.release()
++                self._cap = cap = None
+             if cap is None or not cap.isOpened():
+                 fail_count = 99
+             else:
+@@ -2384,6 +2408,10 @@
+                 if ret and frame is not None and not self._paused.is_set():
+                     fail_count = 0
+                     with self._lock:
++                        if self._paused.is_set() or epoch != getattr(self,"_generation",0):
++                            cap.release()
++                            self._cap = None
++                            continue
+                         self.latest_frame = frame
+                         self.last_frame_mono = time.monotonic()
+                         self.frame_seq += 1
+@@ -2412,8 +2440,13 @@
+                         ret, frame = new_cap.read()
+                         if ret and frame is not None:
+                             self._cap = new_cap
++                            self._cap_epoch = epoch
+                             fail_count = 0
+                             with self._lock:
++                                if self._paused.is_set() or epoch != getattr(self,"_generation",0):
++                                    new_cap.release()
++                                    self._cap = None
++                                    continue
+                                 self.latest_frame = frame
+                                 self.last_frame_mono = time.monotonic()
+                                 self.frame_seq += 1
+@@ -3895,6 +3928,8 @@
+         start_state = read_state()
+         self._decision, self.authorities, self.schedule, self.auth_policy = current_decision(
+             state_data=start_state, cfg=cfg)
++        self.media_lease = None
++        self._bind_media(self._decision)
+         self.current_mode = self._decision.mode
+         self.current_view_mode = self._decision.view
+         self._ptz_target = self._ptz_target_for(self._decision)
+@@ -3977,7 +4012,7 @@
+             if osd_live:
+                 cfg = dict(cfg)
+                 cfg["verified_stage_osd"] = osd_live
+-            if self.authorities.room_video:
++            if self._media_authority().room_video:
+                 probed_url, is_hi = probe_stage_video_source(self.ip, self.token, cfg)
+                 if is_hi:
+                     self._high_res_rtsp_url = probed_url
+@@ -4039,8 +4074,10 @@
+             url_getter=(self.get_cam0_url if self.ip else (lambda: source)),
+             on_reconnect=(self._renew_nvr_token if self.ip else None),
+             pace_fps=cfg.get("source_pace_fps"),
+-            start_paused=not self.authorities.room_video,
++            start_paused=not self._media_authority().room_video,
+         )
++        if not self._media_authority().room_video:
++            self.cam_reader.pause()
+         if self.cam_reader.paused:
+             # Room video not authorized: geometry from configuration; the camera is never opened.
+             src_w = int(cfg.get("stage_source_width", 640))
+@@ -4142,7 +4179,8 @@
+             onstage_getter=(lambda: self.stage_gate.onstage(self._is_performer_framed)),
+             caption_engine=self.caption_engine,
+             secrets=secrets,
+-            authority_getter=(lambda: self.authorities),
++            authority_getter=self._media_authority,
++            lease_getter=lambda: self.media_lease,
+             timing=self.p1_timing,
+         )
+
+@@ -4534,6 +4572,54 @@
+             'verified': bool(w['verified']) if public else False, 'requested_since_epoch': w.get('requested_epoch'),
+         }
+
++    def _media_authority(self):
++        lease = self.media_lease
++        if lease is not None and not lease.valid():
++            return box2_authority.DENY_ALL
++        if lease is None and getattr(self,"_room_quarantined",False):
++            return box2_authority.DENY_ALL
++        if self.current_mode in box2_authority.PUBLIC_MODES and lease is None:
++            return box2_authority.DENY_ALL
++        return self.authorities
++
++    def _revoke_media(self, lease):
++        if self.media_lease is not lease:
++            return
++        mixer = getattr(self, "audio_mixer", None)
++        if mixer:
++            mixer.note_authorities(box2_authority.DENY_ALL)
++            proc = mixer._mic_proc
++            if proc and proc.poll() is None:
++                try:
++                    proc.terminate()
++                except OSError:
++                    pass
++        if hasattr(self, "caption_engine"):
++            self.caption_engine.discard(lease)
++        if hasattr(self, "cam_reader"):
++            self.cam_reader.pause()
++
++    def _bind_media(self, decision):
++        old = self.media_lease
++        if old and (old.mode,old.reason)==(decision.mode,decision.reason):
++            return  # a repeated decision must never renew the same authority
++        if old:
++            old.cancel()
++            self._revoke_media(old)
++            self._held_canvas = self._last_rendered_stage_frame = None
++            self.slew_concealer = OpticalSlewConcealer()
++            self._room_quarantined = True
++        self.media_lease = (expiry.Lease(PATHS,self.cfg,decision,self._revoke_media)
++                            if decision.mode in box2_authority.PUBLIC_MODES else None)
++
++    def _write_video(self, payload, lease):
++        pipe = self.proc.stdin
++        if lease is not self.media_lease or (lease and not lease.valid()):
++            payload = bytes(len(payload))
++        if hasattr(pipe, "write_checked"):
++            return pipe.write_checked(payload, lease)
++        return expiry.transfer(pipe.fileno(),payload,lease,"video")
++
+     def _poll_authority(self, cur_utc, cur_mono):
+         """Re-resolve the operating mode; revoke first, then grant; audit every change."""
+         st = read_state()
+@@ -4559,6 +4645,7 @@
+             self.audit.record("authority_change", mode=decision.mode.value,
+                               changes={k: {"from": a, "to": b} for k, (a, b) in changes.items()})
+         # The mixer reads self.authorities on every 50 ms tick, so room audio stops at once.
++        self._bind_media(decision)
+         self._decision, self.authorities, self.current_mode = decision, auths, decision.mode
+         mixer = getattr(self, "audio_mixer", None)
+         if mixer is not None and hasattr(mixer, "note_authorities"):
+@@ -4570,14 +4657,14 @@
+             log("Authority: room camera released (not authorized)")
+         if self.cam2_overlay is not None and self.cam2_overlay.active != auths.exterior_camera:
+             self.cam2_overlay.set_active(auths.exterior_camera)
+-        if auths.room_video and self.cam_reader.paused:
++        if self._media_authority().room_video and self.cam_reader.paused:
+             self.cam_reader.resume()
+             log("Authority: room camera authorized; connecting")
+
+         target_view = decision.view
+         if target_view != self.current_view_mode:
+             log(f"Stage Director view transition: {self.current_view_mode} -> {target_view}")
+-            live_frame, _ = self.cam_reader.get_frame() if auths.room_video else (None, False)
++            live_frame, _ = self.cam_reader.get_frame() if self._media_authority().room_video else (None, False)
+             if live_frame is not None and live_frame.shape[:2] != (self.src_h, self.src_w):
+                 live_frame = cv2.resize(live_frame, (self.src_w, self.src_h))
+             if target_view == "privacy":
+@@ -4654,7 +4741,10 @@
+                     self._watch_show_start(cur_utc, cur_mono)
+                 self._sync_director_authorization(cur_utc, cur_mono)
+
+-                frame, is_fresh = self.cam_reader.get_frame() if self.authorities.room_video else (None, False)
++                video_lease = self.media_lease
++                frame, is_fresh = self.cam_reader.get_frame() if self._media_authority().room_video else (None, False)
++                if video_lease and not video_lease.valid():
++                    frame, is_fresh = None, False
+                 room_frame = frame is not None
+                 if room_frame:
+                     self._last_room_frame_mono = cur_mono
+@@ -4972,7 +5062,7 @@
+                     self.write_blocked_since = t_bytes
+                     if first_video_write:
+                         timing.mark("first_video_write_started", t_bytes)
+-                    self.proc.stdin.write(payload)
++                    self._write_video(payload, video_lease)
+                     t_written = time.monotonic()
+                     if first_video_write:
+                         timing.mark("first_video_write_done", t_written)
+@@ -4987,7 +5077,7 @@
+                     ref_s = self.audio_mixer.audio_health['samples_written'] / 48000.0
+                     for _ in range(frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)):
+                         t_rep = time.monotonic()
+-                        self.proc.stdin.write(payload)
++                        self._write_video(payload, video_lease)
+                         waited = time.monotonic() - t_rep
+                         timing.add("video_write_repeat", waited)
+                         if waited > 0.25:
+@@ -5024,6 +5114,8 @@
+                     time.sleep(sleep_needed)
+                     timing.add("render_sleep_late", time.monotonic() - t_sleep - sleep_needed)
+         finally:
++            if self.media_lease:
++                self.media_lease.cancel()
+             self._update_set_tracker(False, force_close=True)
+             self.cam_reader.stop()
+             self.audio_mixer.stop()
+--- a/tools/jetson/box2_capture.py
++++ b/tools/jetson/box2_capture.py
+@@ -40,10 +40,11 @@
+
+ try:
+     import box2_authority
++    import box2_expiry as expiry
+     import box2_control
+     import box2_sessions
+ except ImportError:  # pragma: no cover
+-    from tools.jetson import box2_authority, box2_control, box2_sessions  # type: ignore
++    from tools.jetson import box2_expiry as expiry, box2_authority, box2_control, box2_sessions  # type: ignore
+
+ M = box2_authority.OperatingMode
+ SEGMENT_PATTERN = "seg-%05d.mp4"
+@@ -91,6 +92,8 @@
+         self.list_path = self.media_dir / f"run{self.run:02d}.csv"
+         self.proc: Optional[subprocess.Popen] = None
+         self.started_wall = 0.0
++        self.lease = None
++        self.source = None
+         self._consumed = 0
+         self._errors: List[str] = []
+         self._err_thread: Optional[threading.Thread] = None
+@@ -115,10 +118,54 @@
+     def start(self) -> None:
+         self.media_dir.mkdir(parents=True, exist_ok=True)
+         self.started_wall = time.time()
+-        self.proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
++        cmd = self.command()
++        if self.lease is not None:
++            # No direct source in the recorder. Only the fenced relay feeds its stdin.
++            ix = cmd.index("-i")
++            source_cmd = cmd[:ix+2] + ["-map","0:v:0","-map","0:a:0?","-c","copy","-f","mpegts","pipe:1"]
++            cmd = cmd[:5]+["-nostdin","-f","mpegts","-probesize","32768","-analyzeduration","0",
++                           "-i","pipe:0"]+cmd[ix+2:]
++            if not self.lease.valid():
++                raise OSError("expired before capture")
++        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, start_new_session=True)
+         self._err_thread = threading.Thread(target=self._read_errors, daemon=True)
+         self._err_thread.start()
++        if self.lease is not None:
++            try:
++                if not self.lease.valid():
++                    raise OSError("expired opening recorder")
++                self.source = subprocess.Popen(source_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
++                                               stderr=subprocess.DEVNULL, start_new_session=True, bufsize=0)
++                threading.Thread(target=self._relay,daemon=True).start()
++            except Exception:
++                self.stop_input()
++                self.proc.stdin.close()
++                raise
++
++    def stop_input(self):
++        if self.source and self.source.poll() is None:
++            try:
++                self.source.kill()
++            except ProcessLookupError:
++                pass
++
++    def _relay(self):
++        try:
++            while self.lease.valid():
++                chunk = self.source.stdout.read(32768)
++                if not chunk or not self.lease.valid():
++                    break
++                if not expiry.send(self.proc.stdin.fileno(),chunk,self.lease,"record"):
++                    break
++        except OSError:
++            pass
++        finally:
++            self.stop_input()
++            self.proc.stdin.close()
++            self.source.stdout.close()
++            self.source.wait()
++            self.lease.last["relay_closed"] = time.monotonic()
+
+     def _read_errors(self) -> None:
+         try:
+@@ -166,8 +213,11 @@
+             return
+         if self.proc.poll() is None:
+             try:
+-                self.proc.stdin.write(b"q")
+-                self.proc.stdin.flush()
++                if self.lease:
++                    self.stop_input()
++                else:
++                    self.proc.stdin.write(b"q")
++                    self.proc.stdin.flush()
+             except (OSError, ValueError):
+                 pass
+             try:
+@@ -262,6 +312,8 @@
+             self._thread.join(timeout=15)
+         # A service stop is an interruption, not an end: the request stays, so a restart resumes.
+         sid = self.active_session
++        if sid and getattr(self,"_lease_sid",None)==sid:
++            self._lease.cancel()
+         self._stop_recorder()
+         if sid:
+             self.store.event(sid, "capture_interrupted", {"reason": reason})
+@@ -426,7 +478,16 @@
+             self.log(f"capture: source interrupted for {sid} ({self.last_error}); retrying")
+         if now < self._next_start:
+             return
+-        self._start_run(session, now)
++        if getattr(self,"_lease_sid",None) != sid:
++            self._lease = expiry.Lease(self.paths,self.cfg,decision,self._revoke_input,sid)
++            self._lease_sid = sid
++        if self._lease.valid():
++            self._start_run(session, now)
++
++    def _revoke_input(self, lease):
++        rec = self.recorder
++        if rec and rec.lease is lease:
++            rec.stop_input()
+
+     def _start_run(self, session: Dict[str, Any], now: float) -> None:
+         sid = session["id"]
+@@ -444,6 +505,7 @@
+                               segment_seconds=self.settings["segment_seconds"], ffmpeg=self.ffmpeg,
+                               realtime=self.realtime_source, loop_source=self.loop_source,
+                               audio_bitrate=self.settings["audio_bitrate"], secrets=self.secrets)
++        rec.lease = self._lease
+         try:
+             rec.start()
+         except OSError as exc:
+@@ -516,6 +578,8 @@
+
+     def _close_session(self, sid: Optional[str], reason: str, now: float) -> None:
+         """Stop the recorder (if any) and finalize the session this controller was working on."""
++        if sid and getattr(self,"_lease_sid",None)==sid:
++            self._lease.cancel()
+         self._stop_recorder()
+         if sid:
+             self._finish(sid, reason, now)
+--- a/tools/jetson/box2_captions.py
++++ b/tools/jetson/box2_captions.py
+@@ -229,10 +229,12 @@
+     return "\n".join(blocks)
+
+
+-def append_caption_log(log_path: Path, start_epoch: float, end_epoch: float, text: str, max_age_hours: float = 24.0) -> None:
++def append_caption_log(log_path: Path, start_epoch: float, end_epoch: float, text: str, max_age_hours: float = 24.0, lease=None) -> None:
+     """Append finalized utterance to `captions.jsonl` and periodically prune entries older than `max_age_hours`."""
+     cleaned = clean_caption_text(text)
+     if not cleaned:
++        return
++    if lease is not None and not lease.valid():
+         return
+     p = Path(log_path)
+     p.parent.mkdir(parents=True, exist_ok=True)
+@@ -241,8 +243,11 @@
+         "end_epoch": round(max(float(start_epoch) + 0.4, float(end_epoch)), 3),
+         "text": cleaned,
+     }
+-    with p.open("a", encoding="utf-8") as f:
+-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
++    with p.open("ab", buffering=0) as f:
++        line = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
++        if lease is not None and not lease.valid():
++            return
++        f.write(line)
+
+     # Lightweight periodic prune (~1 in 64 writes) so captions.jsonl stays compact over multi-day marathons
+     if int(rec["end_epoch"] * 10) % 64 == 0:
+@@ -409,6 +414,7 @@
+         self._lock = threading.Lock()
+         self._in_chunks: collections.deque = collections.deque(maxlen=120)  # ~6s of 50ms chunks
+         self._preroll: collections.deque = collections.deque(maxlen=7)      # 350ms pre-speech ring
++        self._lease = None
+         self._snapshot = CaptionSnapshot()
+         self._utterance_seq = 0
+         self._model = None
+@@ -418,8 +424,17 @@
+         self._worker = threading.Thread(target=self._asr_loop, daemon=True)
+         self._worker.start()
+
++    def discard(self, lease):
++        with self._lock:
++            if self._lease is lease:
++                self._in_chunks.clear()
++                self._snapshot = CaptionSnapshot()
++                self._lease = None
++
+     def get_snapshot(self) -> CaptionSnapshot:
+         with self._lock:
++            if self._lease is not None and not self._lease.valid():
++                return CaptionSnapshot()
+             return CaptionSnapshot(
+                 text=self._snapshot.text,
+                 updated_mono=self._snapshot.updated_mono,
+@@ -439,7 +454,7 @@
+             "last_caption": snap.text,
+         }
+
+-    def push_mic_pcm48_mono(self, mono_48k_f32: "np.ndarray", is_onstage: bool, now_epoch: Optional[float] = None) -> None:
++    def push_mic_pcm48_mono(self, mono_48k_f32: "np.ndarray", is_onstage: bool, now_epoch: Optional[float] = None, lease=None) -> None:
+         """Non-blocking (<0.02ms) 48kHz -> 16kHz decimation and enqueue from `BroadcastAudioMixer`."""
+         if not self.enabled or not HAS_NUMPY or mono_48k_f32 is None or mono_48k_f32.size < 3:
+             return
+@@ -450,6 +465,12 @@
+         ts_epoch = float(now_epoch if now_epoch is not None else time.time())
+         ts_mono = time.monotonic()
+         with self._lock:
++            if lease is not None and not lease.valid():
++                return
++            if self._lease is not lease:
++                self._in_chunks.clear()
++                self._snapshot = CaptionSnapshot()
++                self._lease = lease
+             self._in_chunks.append((decimated, ts_epoch, ts_mono))
+
+     def _ensure_model(self) -> bool:
+@@ -508,6 +529,7 @@
+         last_voice_epoch = 0.0
+         last_voice_mono = 0.0
+         last_decode_mono = 0.0
++        owner = None
+
+         while not self._stop_event.is_set():
+             if not self.enabled or not HAS_NUMPY:
+@@ -523,6 +545,14 @@
+
+             drained = []
+             with self._lock:
++                if owner is not self._lease or (owner is not None and not owner.valid()):
++                    self._preroll.clear()
++                    utt_samples.clear()
++                    utt_total_len = 0
++                    utt_active = False
++                    owner = self._lease
++                if owner is not None and not owner.valid():
++                    self._in_chunks.clear()
+                 while self._in_chunks:
+                     drained.append(self._in_chunks.popleft())
+
+@@ -531,9 +561,15 @@
+                 # If performer stopped speaking or stepped off stage, commit pending utterance after pause_commit_s
+                 if utt_active and (now_mono - last_voice_mono) >= self.pause_commit_s:
+                     full_pcm = np.concatenate(utt_samples) if utt_samples else np.zeros(0, dtype=np.float32)
++                    if owner is not None and not owner.valid():
++                        continue
+                     final_txt = self._run_whisper(full_pcm)
++                    if owner is not None and not owner.valid():
++                        continue
+                     if final_txt:
+                         with self._lock:
++                            if self._lease is not owner or (owner and not owner.valid()):
++                                continue
+                             self._snapshot = CaptionSnapshot(
+                                 text=final_txt,
+                                 updated_mono=time.monotonic(),
+@@ -541,7 +577,7 @@
+                                 is_final=True,
+                                 utterance_id=self._utterance_seq,
+                             )
+-                        append_caption_log(self.captions_log, utt_start_epoch, last_voice_epoch, final_txt)
++                        append_caption_log(self.captions_log, utt_start_epoch, last_voice_epoch, final_txt, lease=owner)
+                     utt_samples.clear()
+                     utt_total_len = 0
+                     utt_active = False
+@@ -587,9 +623,15 @@
+             if should_commit or should_partial:
+                 full_pcm = np.concatenate(utt_samples)
+                 last_decode_mono = now_mono
++                if owner is not None and not owner.valid():
++                    continue
+                 decoded = self._run_whisper(full_pcm)
++                if owner is not None and not owner.valid():
++                    continue
+                 if decoded:
+                     with self._lock:
++                        if self._lease is not owner or (owner and not owner.valid()):
++                            continue
+                         self._snapshot = CaptionSnapshot(
+                             text=decoded,
+                             updated_mono=time.monotonic(),
+@@ -599,7 +641,7 @@
+                         )
+                 if should_commit:
+                     if decoded:
+-                        append_caption_log(self.captions_log, utt_start_epoch, max(utt_start_epoch + 0.5, last_voice_epoch), decoded)
++                        append_caption_log(self.captions_log, utt_start_epoch, max(utt_start_epoch + 0.5, last_voice_epoch), decoded, lease=owner)
+                     # Keep a tiny 150ms tail if force-committed mid-sentence so continuity across 6s boundary is seamless
+                     if silence_s < 0.25 and full_pcm.size > int(0.15 * self.SAMPLE_RATE):
+                         tail = full_pcm[-int(0.15 * self.SAMPLE_RATE):].copy()
