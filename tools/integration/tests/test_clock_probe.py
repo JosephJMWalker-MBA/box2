@@ -58,8 +58,9 @@ def instrument(tree, variant):
         s = "\n".join(lines)+"\n"
     s = patch(s, 'mic_raw = self._take_mic_chunk(tick_t)',
               'mic_raw = self._take_mic_chunk(tick_t)\n                cp.mark("take", int(mic_raw is not None), len(self._mic_queue))')
-    s = patch(s, 'for _ in range(frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)):',
-              'reps = frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)\n                    for _ in range(reps):')
+    if "reps = frame_clock.after_frame(" not in s:
+        s = patch(s, 'for _ in range(frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)):',
+                  'reps = frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)\n                    for _ in range(reps):')
     s = patch(s, "self.stats['audio_health'] = health", """health['probe_serial'] = frame_clock.rendered
                 cp.mark("frame", frame_clock.rendered, health['av_writer_offset_ms'], round(ref_s*1000),
                         round(video_s*1000), reps, round(frame_interval*1000), (t_render-loop_start)*1000,
@@ -101,6 +102,10 @@ class Probe(unittest.TestCase):
             b = build.build_stack(["r1", "r2"], "p1r", Path(tmp))
             pin = json.loads((build.HERE/"EXPECTED.json").read_text())["r1,r2"]["p1r"]
             self.assertEqual((b.commit, b.changed), (pin["commit"], pin["changed"]))
+            # Run the frozen #33 schedules with the independent receipt fix.
+            # Keep construction, mirrored order and original assertions intact.
+            from tools.integration.fresh import apply
+            apply(b.worktree, legacy=True)
             instrument(b.worktree, variant)
             if not execute:
                 return

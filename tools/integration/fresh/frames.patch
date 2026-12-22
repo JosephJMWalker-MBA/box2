@@ -41,7 +41,7 @@
 +                stamp, frame = self._samples.popleft()
 +                while self._samples and self._samples[0][0]-stamp < interval*.75:
 +                    _, frame = self._samples.popleft()
-+                return frame.copy(), now-stamp <= interval
++                return frame.copy(), not self._samples and now-stamp <= interval
 +            return None, False
 +
      def resume(self):
@@ -159,9 +159,28 @@
                  self.stats.update(self.audio_mixer.stats)
                  self.stats.update(self.caption_engine.stats)
 
-@@ -5094,6 +5142,12 @@
+@@ -5092,20 +5140,40 @@
+                     # P1 revision: the audio written to the encoder is the clock; repeat the picture when the
+                     # video is behind it, wait when ahead (wall clock if the audio has stopped).
                      ref_s = self.audio_mixer.audio_health['samples_written'] / 48000.0
-                     for _ in range(frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)):
+-                    for _ in range(frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)):
++                    reps = frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)
++                    sent = 0
++                    while True:
++                        if sent == reps:
++                            self.proc.stdin.flush()
++                            health = dict(self.audio_mixer.audio_health)
++                            # Recomposition itself can cross another mixer edge.
++                            # Apply the same integer half-frame rule using the
++                            # completed samples and the original per-pass cap.
++                            if (frame_interval != .1 or frame_clock.mode != "audio"
++                                    or reps >= frame_clock.max_repeats
++                                    or health["samples_written"] < round(frame_clock.video_s()*48000) + 2400):
++                                break
++                            reps += 1
++                            frame_clock.repeated += 1
++                            frame_clock.next_due += frame_interval
++                        sent += 1
                          t_rep = time.monotonic()
 +                        if video_lease and video_lease.valid() and self.media_lease is video_lease:
 +                            # Reuse only the opaque graphic strip in this pass.
@@ -172,3 +191,15 @@
                          self._write_video(payload, video_lease)
                          waited = time.monotonic() - t_rep
                          timing.add("video_write_repeat", waited)
+                         if waited > 0.25:
+                             timing.event("video_write_stall", which="repeat", waited_s=waited)
+-                    self.proc.stdin.flush()
+                     self.write_blocked_since = None
+                     self.last_write_done = self.last_progress = time.monotonic()
+                 except (BrokenPipeError, OSError, ValueError):
+                     break
+                 self.stats['frame_clock'] = frame_clock.snapshot()
+-                health = dict(self.audio_mixer.audio_health)
+                 video_s = frame_clock.video_s()
+                 health['av_writer_offset_ms'] = round((health['samples_written'] / 48000.0 - video_s) * 1000.0)
+                 self.stats['audio_health'] = health

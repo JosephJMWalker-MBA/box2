@@ -37,7 +37,7 @@ def camera(tree):
 
 def execute(case):
     legacy = case in ("repeat", "ticks")
-    profile = "reference" if legacy else "sync-load" if case=="short" else case
+    profile = "reference" if legacy or case=="guard" else "sync-load" if case=="short" else case
     seconds, _, _, _, startup, _, every, cost, period = CASES[profile]
     with tempfile.TemporaryDirectory() as tmp:
         if legacy:
@@ -51,6 +51,11 @@ def execute(case):
         else:
             tree = build(tmp,False,profile)
             camera(tree)
+            if case=="guard":
+                seconds = 28
+                bench = tree/"tools/m0/p1_av_bench.py"
+                bench.write_text(patch(bench.read_text(), "chunk_t = next_t",
+                    "if t_index in (376*n,396*n): time.sleep(.012)\n            chunk_t = next_t"))
             if case=="short":
                 seconds = 24
         cmd = [sys.executable,"tools/m0/p1_av_bench.py","--checkout",str(tree),"--seconds",str(seconds),
@@ -75,6 +80,10 @@ def execute(case):
     if legacy:
         return (ok and r["whole"]["starts_ms"]==[0] and r["whole"]["gap_windows_10ms"]==2
                 and r["output"]["gap_runs"]==0)
+    if case=="guard":
+        return (ok and spread<=50 and max(map(abs,values))<=150 and
+                r["whole"]["starts_ms"]==[0] and r["whole"]["gap_windows_10ms"]==2 and
+                r["output"]["gap_runs"]==0)
     sync = r["output"]["sync"]
     expected = 12 if case=="short" else 62
     print("FRESH",case,"heavy",sum(x[1]=="heavy" for x in rows),"clock catchups",clock["repeated"],

@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [short, audio]
+        case: [short, guard]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,5 +28,5 @@ jobs:
           git config --global gc.auto 0
       - run: python -m tools.integration.fresh.run short
         if: matrix.case == 'short'
-      - run: python -m tools.integration.fresh.run repeat ticks
-        if: matrix.case == 'audio'
+      - run: python -m tools.integration.fresh.run guard
+        if: matrix.case == 'guard'
