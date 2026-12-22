@@ -1,0 +1,32 @@
+name: G2 fresh targeted
+on:
+  push:
+    branches: [codex/g2-fresh-media]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [short, audio]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          python -m pip install -r tools/jetson/requirements-ci.txt
+          git config --global maintenance.auto false
+          git config --global gc.auto 0
+      - run: python -m tools.integration.fresh.run short
+        if: matrix.case == 'short'
+      - run: python -m tools.integration.fresh.run repeat ticks
+        if: matrix.case == 'audio'

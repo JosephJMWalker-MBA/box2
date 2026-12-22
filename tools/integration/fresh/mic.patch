@@ -1,0 +1,27 @@
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -932,2 +932,3 @@
+         self._mic_lock = threading.Lock()
++        self._mic_ready = threading.Condition(self._mic_lock)
+         # P1 revision: microphone chunks carry (capture time, authorization generation, source, view, pcm).
+@@ -1358,2 +1359,3 @@
+             self._mic_queue.append((now, gen, source_id, view, buf))
++            self._mic_ready.notify()
+             if len(self._mic_queue) > h["mic_queue_high_water"]:
+@@ -1375,2 +1377,12 @@
+         return dropped
++
++    def _await_chunk(self, tick):
++        # Only wait within this tick. Never move a catch-up tick or consume
++        # audio here. Dequeue still verifies generation, source and view.
++        if not self._room_audio_allowed():
++            return
++        with self._mic_ready:
++            remaining = tick + .018 - time.monotonic()
++            if remaining > 0 and not self._mic_queue and not self._stop_event.is_set():
++                self._mic_ready.wait(remaining)
+
+@@ -1734,2 +1746,3 @@
+                 audio_lease = self.lease_getter()
++                self._await_chunk(tick_t)
+                 mic_raw = self._take_mic_chunk(tick_t)
