@@ -37,8 +37,16 @@ def camera(tree):
 
 def execute(case):
     legacy = case in ("repeat", "ticks")
+    exact = case.endswith("-exact")
+    case = case.removesuffix("-exact")
     profile = "reference" if legacy or case=="guard" else "sync-load" if case=="short" else case
     seconds, _, _, _, startup, _, every, cost, period = CASES[profile]
+    # The synthetic generators start before DirectorStream construction,
+    # while duration is measured after it. At 122.094 s the next beep can
+    # begin during the final render. Exercise that entire pulse and a dark
+    # tail. Do not filter a single ID or drain past revocation.
+    if period and case != "short" and not exact:
+        seconds += 1
     with tempfile.TemporaryDirectory() as tmp:
         if legacy:
             tree = prepare(tmp, False)
@@ -85,7 +93,7 @@ def execute(case):
                 r["whole"]["starts_ms"]==[0] and r["whole"]["gap_windows_10ms"]==2 and
                 r["output"]["gap_runs"]==0)
     sync = r["output"]["sync"]
-    expected = 12 if case=="short" else 62
+    expected = 12 if case=="short" else (62 if exact else 63)
     print("FRESH",case,"heavy",sum(x[1]=="heavy" for x in rows),"clock catchups",clock["repeated"],
           "onsets",len(sync["video_times"]),sync["verdict"],sync.get("estimate_range_ms"),flush=True)
     return (coverage(r,period) and ok and set(range(expected)) <= identify(sync["video_times"],period)
