@@ -7,11 +7,11 @@ permissions:
 jobs:
   synthetic:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 9
     strategy:
       fail-fast: false
       matrix:
-        case: [short, guard]
+        case: [sync, sync-load, authority]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,7 +26,9 @@ jobs:
           python -m pip install -r tools/jetson/requirements-ci.txt
           git config --global maintenance.auto false
           git config --global gc.auto 0
-      - run: python -m tools.integration.fresh.run short
-        if: matrix.case == 'short'
-      - run: python -m tools.integration.fresh.run guard
-        if: matrix.case == 'guard'
+      - run: python -m tools.integration.fresh.run "${{ matrix.case }}"
+        if: matrix.case != 'authority'
+      - run: |
+          python -m tools.integration.expiry.exercise edges
+          python -m tools.integration.expiry.exercise faults
+        if: matrix.case == 'authority'

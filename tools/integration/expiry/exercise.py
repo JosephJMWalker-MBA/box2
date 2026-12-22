@@ -128,6 +128,9 @@ if __name__=="__main__":
                             "tools.jetson.tests.test_expiry_edges",
                             "tools.jetson.tests.test_m5_private_rehearsal",
                             "tools.jetson.tests.test_m2_authority_integration.RevocationTests",
+                            "tools.jetson.tests.test_p1_revision.MicAuthorizationTests",
+                            "tools.jetson.tests.test_p1_revision.MicReaderRevocationTests",
+                            "tools.jetson.tests.test_p1_revision.MixerLoopCatchUpTests",
                             "tools.jetson.tests.test_m5_capture.CaptureTests.test_grant_expiry_finishes_and_returns_to_standby"],
                            cwd=tree,timeout=200,check=True)
         else:

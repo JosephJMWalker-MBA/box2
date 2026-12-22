@@ -1,5 +1,5 @@
 """Use the frozen probes and time windows with the integrated disposable candidate."""
-from tools.integration.clock.coverage_probe import coverage, trace_edges
+from tools.integration.clock.coverage_probe import coverage, trace_edges, identify
 from tools.integration.clock.trial import CASES, instrument, patch, prepare
 from tools.integration.expiry.exercise import build
 from tools.integration.fresh import apply
@@ -88,7 +88,7 @@ def execute(case):
     expected = 12 if case=="short" else 62
     print("FRESH",case,"heavy",sum(x[1]=="heavy" for x in rows),"clock catchups",clock["repeated"],
           "onsets",len(sync["video_times"]),sync["verdict"],sync.get("estimate_range_ms"),flush=True)
-    return (coverage(r,period) and ok and len(sync["video_times"])>=expected
+    return (coverage(r,period) and ok and set(range(expected)) <= identify(sync["video_times"],period)
             and (not every or any(x[1]=="heavy" for x in rows))
             and spread<=50 and max(map(abs,values))<=150
             and r["writer_offset_sampled"]["spread_ms"]<=100
