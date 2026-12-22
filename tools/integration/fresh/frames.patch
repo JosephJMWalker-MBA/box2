@@ -1,0 +1,205 @@
+--- a/tools/jetson/box2_stream.py
++++ b/tools/jetson/box2_stream.py
+@@ -2333,6 +2333,7 @@
+         self.latest_frame = None
+         self.last_frame_mono = 0.0
+         self.frame_seq = 0
++        self._samples = collections.deque(maxlen=5)
+         # File sources (dry run) decode faster than real time; live cameras pace themselves.
+         self.pace_s = (1.0 / float(pace_fps)) if pace_fps else 0.0
+         self.open_count = 0
+@@ -2359,6 +2360,7 @@
+         self.latest_frame = frame.copy()
+         self.last_frame_mono = time.monotonic()
+         self.frame_seq = 1
++        self._publish(self.latest_frame, self.last_frame_mono)
+         self._thread = threading.Thread(target=self._worker, daemon=True)
+         self._thread.start()
+
+@@ -2383,15 +2385,36 @@
+         """Stop acquiring room video now: drop the latest frame; the worker releases the capture."""
+         self._paused.set()
+         with self._lock:
++            self._samples.clear()
+             self._generation = getattr(self,"_generation",0)+1
+             self.latest_frame = None
+             self.last_frame_mono = 0.0
+
++    def _publish(self, frame, stamp):
++        # Called under the capture lock (or before worker start). Retain
++        # references to immutable decoded frames, never composed output.
++        self._samples.append((stamp, frame))
++
++    def take_sample(self, interval):
++        with self._lock:
++            if self._paused.is_set():
++                return None, False
++            now = time.monotonic()
++            while self._samples and now-self._samples[0][0] > 4*interval:
++                self._samples.popleft()
++            if self._samples:
++                stamp, frame = self._samples.popleft()
++                while self._samples and self._samples[0][0]-stamp < interval*.75:
++                    _, frame = self._samples.popleft()
++                return frame.copy(), not self._samples and now-stamp <= interval
++            return None, False
++
+     def resume(self):
+         self._paused.clear()
+
+     def _worker(self):
+         fail_count = 0
++        due = self.last_frame_mono
+         while not self._stop_event.is_set():
+             if self._paused.is_set():
+                 if self._cap is not None:
+@@ -2406,6 +2429,13 @@
+                 continue
+             if self._cap is None and self.last_frame_mono == 0.0:
+                 fail_count = 99  # resumed (or never opened): open immediately
++            if self.pace_s:
++                due += self.pace_s
++                if due < time.monotonic()-self.pace_s:
++                    due = time.monotonic()
++                self._stop_event.wait(max(0, due-time.monotonic()))
++                if self._paused.is_set() or self._stop_event.is_set():
++                    continue
+             epoch = getattr(self,"_generation",0)
+             cap = self._cap
+             if cap is not None and getattr(self,"_cap_epoch",0) != epoch:
+@@ -2429,8 +2459,7 @@
+                         self.latest_frame = frame
+                         self.last_frame_mono = time.monotonic()
+                         self.frame_seq += 1
+-                    if self.pace_s:
+-                        time.sleep(self.pace_s)
++                        self._publish(frame, due if self.pace_s else self.last_frame_mono)
+                     continue
+                 fail_count += 1
+
+@@ -2464,6 +2493,8 @@
+                                 self.latest_frame = frame
+                                 self.last_frame_mono = time.monotonic()
+                                 self.frame_seq += 1
++                                self._samples.clear()
++                                self._publish(frame, self.last_frame_mono)
+                             log("Stage Director: Camera connection recovered seamlessly (zero Twitch dropped frames)")
+                             continue
+                         new_cap.release()
+@@ -4626,6 +4657,9 @@
+             self._held_canvas = self._last_rendered_stage_frame = None
+             self.slew_concealer = OpticalSlewConcealer()
+             self._room_quarantined = True
++        if not old and hasattr(self, "cam_reader") and decision.mode in box2_authority.PUBLIC_MODES:
++            # Quarantine any buffered standby pixels before opening this grant.
++            self.cam_reader.pause()
+         self.media_lease = (expiry.Lease(PATHS,self.cfg,decision,self._revoke_media)
+                             if decision.mode in box2_authority.PUBLIC_MODES else None)
+
+@@ -4744,22 +4778,16 @@
+         proposal = None
+
+         try:
+-            while not self._stop_event.is_set() and self.proc.poll() is None:
+-                loop_start = time.monotonic()
+-                cur_mono = time.monotonic()
+-                cur_utc = datetime.now(timezone.utc)
+-
+-                # M2: resolve mode and authorities (every 0.5 s) BEFORE reading a frame, so a revocation
+-                # never lets one more room frame through.
+-                if cur_mono - self._last_view_check >= 0.5:
+-                    self._last_view_check = cur_mono
+-                    self.ticker.set_refresh_hours(effective_refresh_hours(self.cfg))
+-                    self._poll_authority(cur_utc, cur_mono)
+-                    self._watch_show_start(cur_utc, cur_mono)
+-                self._sync_director_authorization(cur_utc, cur_mono)
+-
++            is_fresh = room_frame = False
++            def compose(cur_mono, cur_utc, strip=None):
++                nonlocal proposal, is_fresh, room_frame
+                 video_lease = self.media_lease
+-                frame, is_fresh = self.cam_reader.get_frame() if self._media_authority().room_video else (None, False)
++                frame, is_fresh = None, False
++                if self._media_authority().room_video:
++                    if video_lease:
++                        frame, is_fresh = self.cam_reader.take_sample(frame_interval)
++                    if frame is None:
++                        frame, is_fresh = self.cam_reader.get_frame()
+                 if video_lease and not video_lease.valid():
+                     frame, is_fresh = None, False
+                 room_frame = frame is not None
+@@ -5029,9 +5057,29 @@
+                     # Only push sponsor break alerts into scrolling ticker text; song titles display in the dedicated tab below!
+                     banner_override = self.audio_mixer.stats.get("now_playing_banner", "") if self.audio_mixer.stats.get("ad_shield_active") else ""
+                     self.ticker.set_live_banner(banner_override)
+-                    self.ticker.draw(rendered, standby_mode=(self.current_view_mode == "privacy"))
++                    if strip is None:
++                        self.ticker.draw(rendered, standby_mode=(self.current_view_mode == "privacy"))
++                    else:
++                        rendered[:self.top_matte_h] = strip
+                     self.ticker.draw_now_playing_tab(rendered, self.audio_mixer.stats)
+
++                return rendered, video_lease
++
++            while not self._stop_event.is_set() and self.proc.poll() is None:
++                loop_start = time.monotonic()
++                cur_mono = time.monotonic()
++                cur_utc = datetime.now(timezone.utc)
++
++                # M2: resolve mode and authorities (every 0.5 s) BEFORE reading a frame, so a revocation
++                # never lets one more room frame through.
++                if cur_mono - self._last_view_check >= 0.5:
++                    self._last_view_check = cur_mono
++                    self.ticker.set_refresh_hours(effective_refresh_hours(self.cfg))
++                    self._poll_authority(cur_utc, cur_mono)
++                    self._watch_show_start(cur_utc, cur_mono)
++                self._sync_director_authorization(cur_utc, cur_mono)
++
++                rendered, video_lease = compose(cur_mono, cur_utc)
+                 self.stats.update(self.audio_mixer.stats)
+                 self.stats.update(self.caption_engine.stats)
+
+@@ -5092,20 +5140,40 @@
+                     # P1 revision: the audio written to the encoder is the clock; repeat the picture when the
+                     # video is behind it, wait when ahead (wall clock if the audio has stopped).
+                     ref_s = self.audio_mixer.audio_health['samples_written'] / 48000.0
+-                    for _ in range(frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)):
++                    reps = frame_clock.after_frame(t_written - loop_start, ref_s=ref_s)
++                    sent = 0
++                    while True:
++                        if sent == reps:
++                            self.proc.stdin.flush()
++                            health = dict(self.audio_mixer.audio_health)
++                            # Recomposition itself can cross another mixer edge.
++                            # Apply the same integer half-frame rule using the
++                            # completed samples and the original per-pass cap.
++                            if (frame_interval != .1 or frame_clock.mode != "audio"
++                                    or reps >= frame_clock.max_repeats
++                                    or health["samples_written"] < round(frame_clock.video_s()*48000) + 2400):
++                                break
++                            reps += 1
++                            frame_clock.repeated += 1
++                            frame_clock.next_due += frame_interval
++                        sent += 1
+                         t_rep = time.monotonic()
++                        if video_lease and video_lease.valid() and self.media_lease is video_lease:
++                            # Reuse only the opaque graphic strip in this pass.
++                            # The rest is composed anew under all stage gates.
++                            picture, owner = compose(t_rep, datetime.now(timezone.utc),
++                                                     rendered[:self.top_matte_h])
++                            payload = picture.tobytes() if owner is video_lease else bytes(len(payload))
+                         self._write_video(payload, video_lease)
+                         waited = time.monotonic() - t_rep
+                         timing.add("video_write_repeat", waited)
+                         if waited > 0.25:
+                             timing.event("video_write_stall", which="repeat", waited_s=waited)
+-                    self.proc.stdin.flush()
+                     self.write_blocked_since = None
+                     self.last_write_done = self.last_progress = time.monotonic()
+                 except (BrokenPipeError, OSError, ValueError):
+                     break
+                 self.stats['frame_clock'] = frame_clock.snapshot()
+-                health = dict(self.audio_mixer.audio_health)
+                 video_s = frame_clock.video_s()
+                 health['av_writer_offset_ms'] = round((health['samples_written'] / 48000.0 - video_s) * 1000.0)
+                 self.stats['audio_health'] = health

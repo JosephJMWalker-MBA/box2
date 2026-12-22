@@ -14,10 +14,12 @@ AUDIO = 'os.write(self.write_fd, out_bytes)'
 VIDEO = 'self.proc.stdin.write(payload)'
 
 
-def build(tmp,profile):
+def build(tmp,profile,case=None):
     tree = prepare(tmp,True)
     base = tree/"tools/jetson"
     subprocess.run(["git","apply",str(HERE/"guard.patch")],cwd=tree,check=True)
+    from tools.integration.fresh import apply
+    apply(tree)
     shutil.copyfile(HERE/"box2_expiry.py",base/"box2_expiry.py")
     shutil.copyfile(HERE/"checks.py",base/"tests/test_expiry_edges.py")
     shutil.copyfile(HERE/"persisted.py",base/"tests/persisted.py")
@@ -34,6 +36,9 @@ def build(tmp,profile):
     if profile:
         expiry_probe.profile(tree)
         adapters(base)
+    elif case:
+        from tools.integration.clock.trial import probes
+        probes(tree,case)
     else:
         instrument(tree,"baseline")
     code = patch(stream.read_text(),AUDIO,edge).replace(VIDEO,send)
@@ -123,6 +128,9 @@ if __name__=="__main__":
                             "tools.jetson.tests.test_expiry_edges",
                             "tools.jetson.tests.test_m5_private_rehearsal",
                             "tools.jetson.tests.test_m2_authority_integration.RevocationTests",
+                            "tools.jetson.tests.test_p1_revision.MicAuthorizationTests",
+                            "tools.jetson.tests.test_p1_revision.MicReaderRevocationTests",
+                            "tools.jetson.tests.test_p1_revision.MixerLoopCatchUpTests",
                             "tools.jetson.tests.test_m5_capture.CaptureTests.test_grant_expiry_finishes_and_returns_to_standby"],
                            cwd=tree,timeout=200,check=True)
         else:
